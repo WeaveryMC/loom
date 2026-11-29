@@ -1,0 +1,44 @@
+name: Feature request / 功能建议
+description: Propose a scoped capability / 提出一个范围明确的能力
+title: "[Feature] "
+labels: ["type:feature", "status:needs-triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / 要解决的问题
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior / 建议行为
+      description: Describe the observable result, not only the implementation. / 描述可观察结果，而不只是实现方式。
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria / 验收条件
+      description: List testable conditions, including failure cases. / 列出可测试条件，包括故障场景。
+    validations:
+      required: true
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Non-goals / 非目标
+      description: What is explicitly outside this issue? / 哪些内容明确不属于本 Issue？
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area / 领域
+      options:
+        - Transport / 传输
+        - Coordinator / 协调
+        - Storage / 存储
+        - Server / 服务端
+        - Proxy / 代理
+        - Operations / 运维
+        - Documentation / 文档
+    validations:
+      required: true

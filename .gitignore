@@ -1,0 +1,44 @@
+# Operating systems and editors
+.DS_Store
+.idea/
+.vscode/
+*.iml
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*id_rsa*
+secrets/
+credentials/
+
+# Go
+/bin/
+/dist/
+*.test
+*.out
+coverage.txt
+
+# Java and Gradle
+.gradle/
+build/
+out/
+*.class
+*.jar
+!gradle/wrapper/*.jar
+
+# Logs and runtime data
+logs/
+run/
+world*/
+playerdata/
+*.log
+*.db
+*.db-shm
+*.db-wal
+
+# Test artifacts
+/test-results/
+/benchmarks/results/

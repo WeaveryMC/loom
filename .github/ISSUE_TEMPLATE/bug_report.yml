@@ -1,0 +1,40 @@
+name: Bug report / 缺陷报告
+description: Report incorrect behavior / 报告不正确行为
+title: "[Bug] "
+labels: ["type:bug", "status:needs-triage"]
+body:
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Actual behavior / 实际行为
+      description: What happened? Include relevant version and commit. / 描述发生了什么，并注明版本和提交。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior / 期望行为
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction / 复现步骤
+      description: Minimal steps, test world description, plugins, and node roles. Do not include private data. / 最小步骤、测试世界说明、插件和节点角色，不要包含私有数据。
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs and evidence / 日志与证据
+      description: Redact credentials, tokens, private addresses, and player data. / 请脱敏凭据、令牌、私有地址和玩家数据。
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks / 确认
+      options:
+        - label: I can reproduce this on a disposable test world. / 我可以在一次性测试世界中复现。
+          required: false
+        - label: This report contains no secrets or private player data. / 本报告不包含秘密或私有玩家数据。
+          required: true

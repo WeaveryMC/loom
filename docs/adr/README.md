@@ -1,0 +1,17 @@
+# Architecture decision records
+
+**English** | [简体中文](README.zh-CN.md)
+
+ADRs record why Loom made significant decisions. Keep them short and link implementation issues rather than duplicating the whole design discussion.
+
+| ADR | Decision | Status |
+| --- | --- | --- |
+| [0001](0001-shreddedpaper-server-base.md) | Use ShreddedPaper as the server base | Accepted |
+| [0002](0002-region-ownership-and-fencing.md) | Region single-writer ownership with leases and epochs | Accepted |
+| [0003](0003-pluggable-cluster-transport.md) | Use a pluggable application-layer transport without permanent EasyTier dependency | Accepted |
+| [0004](0004-configurable-migratable-roles.md) | Make deployment roles configurable and migratable | Accepted |
+| [0005](0005-read-only-p2p-chunk-cache.md) | Build a versioned read-only P2P chunk cache into the first playable protocol | Accepted |
+| [0006](0006-optional-availability-profiles.md) | Support single-primary and replicated availability profiles | Accepted |
+| [0007](0007-gpl-v3-license.md) | License the main repository and server fork under GPL-3.0 | Accepted |
+
+New ADRs should include context, decision, consequences, alternatives, and verification. Mark replaced decisions as superseded and link their replacements.

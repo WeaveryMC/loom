@@ -1,0 +1,30 @@
+name: Research or experiment / 调研或实验
+description: Answer a technical question with evidence / 用证据回答技术问题
+title: "[Research] "
+labels: ["type:research", "status:needs-triage"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Question / 调研问题
+    validations:
+      required: true
+  - type: textarea
+    id: method
+    attributes:
+      label: Method / 方法与范围
+      description: Sources, workloads, environments, and measurements. / 信息来源、负载、环境和测量方式。
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected output / 期望产出
+      description: Decision, benchmark, prototype, or compatibility result. / 决策、基准、原型或兼容性结论。
+    validations:
+      required: true
+  - type: textarea
+    id: sources
+    attributes:
+      label: Initial sources / 初始来源
+      description: Official repositories and documents preferred. / 优先提供官方仓库和文档。
