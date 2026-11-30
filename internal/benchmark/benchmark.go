@@ -15,6 +15,11 @@ type Pinger interface {
 	Ping(ctx context.Context, peerAddress string) (time.Duration, error)
 }
 
+// PathObserver is implemented by transports that can report direct/relay paths.
+type PathObserver interface {
+	ConnectionPaths(peerAddress string) ([]string, error)
+}
+
 // Options controls a bounded ping run.
 type Options struct {
 	Target              string
@@ -26,10 +31,11 @@ type Options struct {
 
 // Attempt records one ping without including the target address in the report.
 type Attempt struct {
-	Index     int     `json:"index"`
-	Success   bool    `json:"success"`
-	RTTMillis float64 `json:"rtt_ms,omitempty"`
-	Error     string  `json:"error,omitempty"`
+	Index     int      `json:"index"`
+	Success   bool     `json:"success"`
+	RTTMillis float64  `json:"rtt_ms,omitempty"`
+	Error     string   `json:"error,omitempty"`
+	Paths     []string `json:"connection_paths,omitempty"`
 }
 
 // Summary aggregates successful RTTs and the full-run loss rate.
@@ -88,6 +94,11 @@ func Measure(ctx context.Context, pinger Pinger, options Options) (Report, error
 			attempt.RTTMillis = durationMS(rtt)
 			rtts = append(rtts, attempt.RTTMillis)
 			succeeded++
+		}
+		if observer, ok := pinger.(PathObserver); ok {
+			if paths, pathErr := observer.ConnectionPaths(options.Target); pathErr == nil {
+				attempt.Paths = paths
+			}
 		}
 		report.Attempts = append(report.Attempts, attempt)
 
