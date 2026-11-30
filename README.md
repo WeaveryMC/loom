@@ -51,7 +51,7 @@ Loom currently targets Minecraft Java 26.3. A future 1.21.8 integration will use
 
 Initial plugin compatibility fixtures include EssentialsX, CoreProtect, LuckPerms, and Chunky. Compatibility means tested behavior, including cross-node consistency and recovery—not merely successful plugin startup.
 
-For the current go-libp2p connectivity and benchmark prototype, see the [transport PoC guide](docs/development/transport-poc.md).
+For the current go-libp2p connectivity and benchmark prototype, see the [transport PoC guide](docs/development/transport-poc.md). The [role reconciliation guide](docs/development/role-reconciliation.md) covers declarative assignments and generation fencing.
 
 ## Security and operations
 

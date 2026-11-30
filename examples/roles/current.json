@@ -1,0 +1,19 @@
+{
+  "config_version": 1,
+  "assignments": [
+    {
+      "node_id": "node-a",
+      "role": "coordinator",
+      "generation": 1,
+      "epoch": 1,
+      "lease_expires_at": "2030-01-01T00:00:00Z"
+    },
+    {
+      "node_id": "node-old",
+      "role": "observer",
+      "generation": 1,
+      "epoch": 1,
+      "lease_expires_at": "2030-01-01T00:00:00Z"
+    }
+  ]
+}
