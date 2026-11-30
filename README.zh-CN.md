@@ -51,6 +51,8 @@ Loom 当前以 Minecraft Java 26.3 为目标。未来的 1.21.8 集成使用独�
 
 首批插件兼容测试包括 EssentialsX、CoreProtect、LuckPerms 和 Chunky。兼容性指真实行为通过测试，包括跨节点一致性和恢复，而不只是插件成功启动。
 
+当前 go-libp2p 连接与基准原型参见[传输 PoC 指南](docs/development/transport-poc.zh-CN.md)。
+
 ## 安全与运维
 
 不要提交凭据、节点授权文件、生产部署配置、玩家数据或世界备份。公开示例只使用虚构的节点 ID 和地址。
