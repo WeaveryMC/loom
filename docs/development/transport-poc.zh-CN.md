@@ -11,7 +11,7 @@
 - 输出丢包、nearest-rank P50/P95 RTT、均值和总体标准差的 JSON 摘要。
 - 真实的本机双节点集成测试。
 
-目前**尚未提供**静态 relay 配置、NAT 打洞、iroh 对照或 Java 桥接，这些仍是 M1 待办。
+静态 relay 配置和可选 DCUtR 参见 [Relay PoC 指南](relay-poc.zh-CN.md)。iroh 对照和 Java 桥接仍是 M1 待办。
 
 ## 构建
 
