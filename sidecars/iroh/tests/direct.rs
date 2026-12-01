@@ -32,7 +32,9 @@ async fn unreachable_relay_times_out() -> Result<()> {
         None,
     )
     .await?;
-    let error = wait_online(&endpoint, 50).await.expect_err("expected timeout");
+    let error = wait_online(&endpoint, 50)
+        .await
+        .expect_err("expected timeout");
     assert!(error.to_string().contains("timed out"));
     Ok(())
 }
