@@ -1,6 +1,6 @@
 use anyhow::Result;
 use iroh::{EndpointAddr, SecretKey, TransportAddr};
-use loom_iroh::{ALPN, accept_connections, build_endpoint, ping_once};
+use loom_iroh::{ALPN, accept_connections, build_endpoint, ping_once, wait_online};
 
 #[tokio::test]
 async fn direct_ping_roundtrip() -> Result<()> {
@@ -21,5 +21,18 @@ async fn direct_ping_roundtrip() -> Result<()> {
     connection.close(0u32.into(), b"done");
     client.close().await;
     server_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreachable_relay_times_out() -> Result<()> {
+    let endpoint = build_endpoint(
+        SecretKey::generate(),
+        Some("http://127.0.0.1:9".parse()?),
+        None,
+    )
+    .await?;
+    let error = wait_online(&endpoint, 50).await.expect_err("expected timeout");
+    assert!(error.to_string().contains("timed out"));
     Ok(())
 }

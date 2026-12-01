@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use loom_iroh::{
     ALPN, accept_connections, build_endpoint, identity::load_or_create, ping_once, stats::Summary,
+    wait_online,
 };
 use serde::Serialize;
 
@@ -23,9 +24,11 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Id {
+        #[arg(long)]
         identity: PathBuf,
     },
     Listen {
+        #[arg(long)]
         identity: PathBuf,
         #[arg(long)]
         relay_url: Option<RelayUrl>,
@@ -33,6 +36,7 @@ enum Command {
         relay_token: Option<String>,
     },
     Ping {
+        #[arg(long)]
         identity: PathBuf,
         #[arg(long)]
         endpoint_id: EndpointId,
@@ -92,7 +96,7 @@ async fn main() -> Result<()> {
             let endpoint =
                 build_endpoint(load_or_create(&identity)?, relay_url, relay_token).await?;
             if has_relay {
-                endpoint.online().await;
+                wait_online(&endpoint, 15000).await?;
             }
             let address = endpoint.addr();
             println!(
@@ -131,7 +135,7 @@ async fn main() -> Result<()> {
                 relay_token,
             )
             .await?;
-            endpoint.online().await;
+            wait_online(&endpoint, timeout_ms).await?;
             let target = EndpointAddr::from_parts(
                 endpoint_id,
                 addrs

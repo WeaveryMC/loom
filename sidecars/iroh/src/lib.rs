@@ -31,6 +31,13 @@ pub async fn build_endpoint(
     builder.bind().await.context("bind endpoint")
 }
 
+pub async fn wait_online(endpoint: &Endpoint, timeout_ms: u64) -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), endpoint.online())
+        .await
+        .map_err(|_| anyhow!("relay connection timed out"))?;
+    Ok(())
+}
+
 pub async fn accept_connections(endpoint: Endpoint) -> Result<()> {
     while let Some(incoming) = endpoint.accept().await {
         let mut accepting = match incoming.accept() {
