@@ -1,0 +1,41 @@
+name: iroh
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sidecars/iroh
+      - name: Check formatting
+        run: cargo fmt --manifest-path sidecars/iroh/Cargo.toml -- --check
+      - name: Clippy
+        run: cargo clippy --manifest-path sidecars/iroh/Cargo.toml --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --manifest-path sidecars/iroh/Cargo.toml
+      - name: Build release
+        run: cargo build --manifest-path sidecars/iroh/Cargo.toml --release
+      - name: Build official relay
+        run: cargo install iroh-relay --version '=1.5.0' --features server --root /tmp/loom-iroh-install
+      - name: Package binaries
+        run: |
+          mkdir -p artifacts
+          cp sidecars/iroh/target/release/loom-iroh artifacts/
+          cp /tmp/loom-iroh-install/bin/iroh-relay artifacts/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loom-iroh-linux-amd64
+          path: artifacts/
+          retention-days: 7

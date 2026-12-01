@@ -51,6 +51,8 @@ Loom currently targets Minecraft Java 26.3. A future 1.21.8 integration will use
 
 Initial plugin compatibility fixtures include EssentialsX, CoreProtect, LuckPerms, and Chunky. Compatibility means tested behavior, including cross-node consistency and recovery—not merely successful plugin startup.
 
+The [iroh guide](docs/development/iroh-poc.md) covers the Rust connectivity and relay comparison.
+
 ## Security and operations
 
 Never commit credentials, node authorization files, production deployment settings, player data, or world backups. Public examples use synthetic node IDs and addresses.
