@@ -8,7 +8,6 @@ license = "GPL-3.0-only"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-hex = "0.4"
 iroh = { version = "1.5.0", default-features = false, features = ["tls-ring"] }
 iroh-relay = { version = "1.5.0", default-features = false, features = ["tls-ring"] }
 serde = { version = "1", features = ["derive"] }

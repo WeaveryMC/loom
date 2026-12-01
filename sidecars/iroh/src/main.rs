@@ -88,9 +88,10 @@ async fn main() -> Result<()> {
             relay_url,
             relay_token,
         } => {
+            let has_relay = relay_url.is_some();
             let endpoint =
                 build_endpoint(load_or_create(&identity)?, relay_url, relay_token).await?;
-            if !endpoint.relay_map().is_empty() {
+            if has_relay {
                 endpoint.online().await;
             }
             let address = endpoint.addr();
