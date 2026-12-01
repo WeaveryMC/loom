@@ -1,13 +1,20 @@
 pub mod identity;
 pub mod stats;
 
-use anyhow::{anyhow, Context, Result};
-use iroh::{endpoint::{presets, Connection}, Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey};
+use anyhow::{Context, Result, anyhow};
+use iroh::{
+    Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey,
+    endpoint::{Connection, presets},
+};
 use iroh_relay::RelayMap;
 
 pub const ALPN: &[u8] = b"loom/iroh-poc/0.1.0";
 
-pub async fn build_endpoint(secret_key: SecretKey, relay_url: Option<RelayUrl>, relay_token: Option<String>) -> Result<Endpoint> {
+pub async fn build_endpoint(
+    secret_key: SecretKey,
+    relay_url: Option<RelayUrl>,
+    relay_token: Option<String>,
+) -> Result<Endpoint> {
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(secret_key)
         .alpns(vec![ALPN.to_vec()]);
@@ -70,5 +77,6 @@ pub async fn ping_once(connection: &Connection, timeout_ms: u64) -> Result<()> {
             return Err(anyhow!("invalid pong response"));
         }
         Ok(())
-    }).await?
+    })
+    .await?
 }

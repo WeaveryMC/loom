@@ -20,7 +20,11 @@ impl Summary {
         let mut summary = Self {
             count: attempts,
             succeeded: values.len(),
-            loss_rate: if attempts == 0 { 0.0 } else { (attempts - values.len()) as f64 / attempts as f64 },
+            loss_rate: if attempts == 0 {
+                0.0
+            } else {
+                (attempts - values.len()) as f64 / attempts as f64
+            },
             min_ms: sorted.first().copied(),
             mean_ms: None,
             p50_ms: percentile(&sorted, 0.50),
@@ -31,7 +35,14 @@ impl Summary {
         if !sorted.is_empty() {
             let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
             summary.mean_ms = Some(mean);
-            summary.stddev_ms = Some((sorted.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / sorted.len() as f64).sqrt());
+            summary.stddev_ms = Some(
+                (sorted
+                    .iter()
+                    .map(|value| (value - mean).powi(2))
+                    .sum::<f64>()
+                    / sorted.len() as f64)
+                    .sqrt(),
+            );
         }
         summary
     }

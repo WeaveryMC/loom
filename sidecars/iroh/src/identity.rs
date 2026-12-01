@@ -6,7 +6,10 @@ use iroh::SecretKey;
 pub fn load_or_create(path: &Path) -> Result<SecretKey> {
     if path.exists() {
         let raw = fs::read(path).context("read identity")?;
-        let bytes: [u8; 32] = raw.as_slice().try_into().context("identity must contain 32 bytes")?;
+        let bytes: [u8; 32] = raw
+            .as_slice()
+            .try_into()
+            .context("identity must contain 32 bytes")?;
         return Ok(SecretKey::from_bytes(&bytes));
     }
     if let Some(parent) = path.parent() {
@@ -41,7 +44,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
     }
 }
