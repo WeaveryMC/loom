@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package loom.transport.v1;
+
+option go_package = "github.com/WeaveryMC/loom/proto/loom/transport/v1;transportv1";
+option java_package = "mc.weavery.loom.transport.v1";
+option java_multiple_files = true;
+
+// TransportService exposes local sidecar capabilities to JVM processes.
+service TransportService {
+  rpc NodeInfo(NodeInfoRequest) returns (NodeInfoResponse);
+  rpc Ping(PingRequest) returns (PingResponse);
+}
+
+message NodeInfoRequest {}
+
+message NodeInfoResponse {
+  string node_id = 1;
+  repeated string listen_addresses = 2;
+}
+
+message PingRequest {
+  string peer = 1;
+  int64 timeout_ms = 2;
+}
+
+message PingResponse {
+  double rtt_ms = 1;
+  repeated string connection_paths = 2;
+}
