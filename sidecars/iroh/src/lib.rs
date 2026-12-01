@@ -3,7 +3,7 @@ pub mod stats;
 
 use anyhow::{Context, Result, anyhow};
 use iroh::{
-    Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey,
+    Endpoint, RelayMode, RelayUrl, SecretKey,
     endpoint::{Connection, presets},
 };
 use iroh_relay::RelayMap;
