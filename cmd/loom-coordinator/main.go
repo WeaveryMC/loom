@@ -1,0 +1,158 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+
+	"github.com/WeaveryMC/loom/internal/coordinator"
+	"github.com/WeaveryMC/loom/internal/roles"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(arguments []string) error {
+	if len(arguments) == 0 {
+		return errors.New("usage: loom-coordinator <init|status|update|backup|restore|promote|prepare|join|activate|complete|abort> --node-id <id> --store <path> [options]")
+	}
+	command := arguments[0]
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	nodeID := flags.String("node-id", "", "stable node ID")
+	storePath := flags.String("store", "", "metadata store path")
+	configPath := flags.String("config", "", "desired role configuration")
+	backupPath := flags.String("out", "", "backup or migration output path")
+	restorePath := flags.String("in", "", "backup input path")
+	target := flags.String("target", "", "migration target node ID")
+	migrationPath := flags.String("migration", "", "migration file path")
+	if err := flags.Parse(arguments[1:]); err != nil {
+		return err
+	}
+	if *nodeID == "" || *storePath == "" {
+		return errors.New("--node-id and --store are required")
+	}
+	store, err := coordinator.NewFileStore(*storePath)
+	if err != nil {
+		return err
+	}
+	var node *coordinator.Coordinator
+	if command == "init" {
+		node, err = coordinator.Initialize(*nodeID, store)
+	} else {
+		node, err = coordinator.Open(*nodeID, store)
+	}
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+
+	switch command {
+	case "init", "status":
+		return writeStatus(node)
+	case "update":
+		if *configPath == "" {
+			return errors.New("--config is required")
+		}
+		desired, err := roles.LoadDesiredState(*configPath)
+		if err != nil {
+			return err
+		}
+		if err := node.Update(ctx, desired); err != nil {
+			return err
+		}
+		return writeStatus(node)
+	case "backup":
+		if *backupPath == "" {
+			return errors.New("--out is required")
+		}
+		return node.Backup(ctx, *backupPath)
+	case "restore":
+		if *restorePath == "" {
+			return errors.New("--in is required")
+		}
+		if err := node.Restore(ctx, *restorePath); err != nil {
+			return err
+		}
+		return writeStatus(node)
+	case "promote":
+		if err := node.Promote(ctx); err != nil {
+			return err
+		}
+		return writeStatus(node)
+	case "prepare":
+		if *target == "" || *backupPath == "" {
+			return errors.New("--target and --out are required")
+		}
+		migration, err := node.PrepareMigration(ctx, *target)
+		if err != nil {
+			return err
+		}
+		if err := coordinator.WriteMigration(*backupPath, migration); err != nil {
+			return err
+		}
+		return writeJSON(migration)
+	case "join":
+		migration, err := coordinator.ReadMigration(*migrationPath)
+		if err != nil {
+			return err
+		}
+		if err := node.JoinMigration(ctx, migration); err != nil {
+			return err
+		}
+		return writeStatus(node)
+	case "activate":
+		migration, err := coordinator.ReadMigration(*migrationPath)
+		if err != nil {
+			return err
+		}
+		migration, err = node.ActivateMigration(ctx, migration)
+		if err != nil {
+			return err
+		}
+		if err := coordinator.WriteMigration(*migrationPath, migration); err != nil {
+			return err
+		}
+		return writeJSON(migration)
+	case "complete":
+		migration, err := coordinator.ReadMigration(*migrationPath)
+		if err != nil {
+			return err
+		}
+		if err := node.CompleteMigration(ctx, migration); err != nil {
+			return err
+		}
+		return writeStatus(node)
+	case "abort":
+		migration, err := coordinator.ReadMigration(*migrationPath)
+		if err != nil {
+			return err
+		}
+		if err := node.AbortMigration(ctx, migration); err != nil {
+			return err
+		}
+		return writeStatus(node)
+	default:
+		return fmt.Errorf("unknown command %q", command)
+	}
+}
+
+func writeStatus(node *coordinator.Coordinator) error {
+	status, err := node.Status(context.Background())
+	if err != nil {
+		return err
+	}
+	return writeJSON(status)
+}
+
+func writeJSON(value any) error {
+	encoder := json.NewEncoder(os.Stdout)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(value)
+}
