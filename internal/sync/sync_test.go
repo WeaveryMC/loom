@@ -104,7 +104,7 @@ func TestRegionSnapshotAndOrderedUpdates(t *testing.T) {
 		t.Fatal(err)
 	}
 	newServerTransport, err := transport.NewLibp2p(ctx, transport.Config{
-		IdentityPath: filepath.Join(directory, "new-server.key"),
+		IdentityPath:    filepath.Join(directory, "new-server.key"),
 		ListenAddresses: []string{"/ip4/127.0.0.1/udp/0/quic-v1"},
 	})
 	if err != nil {
