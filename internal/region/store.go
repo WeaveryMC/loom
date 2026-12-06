@@ -145,12 +145,13 @@ func (store *FileStore) UpdatesSince(_ context.Context, id ID, epoch, sequence u
 		if err := update.validate(); err != nil {
 			return nil, err
 		}
+		if update.Sequence <= sequence {
+			continue
+		}
 		if update.Region != id || update.Epoch != epoch {
 			return nil, errors.New("update region or epoch mismatch")
 		}
-		if update.Sequence > sequence {
-			updates = append(updates, update)
-		}
+		updates = append(updates, update)
 	}
 	if len(updates) == 0 || updates[0].Sequence != sequence+1 {
 		return nil, fmt.Errorf("update log has a gap after sequence %d", sequence)

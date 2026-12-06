@@ -3,10 +3,18 @@ package transport
 
 import (
 	"context"
+	"io"
 	"time"
 
 	ma "github.com/multiformats/go-multiaddr"
 )
+
+// Stream is a reliable application protocol stream with half-close support.
+type Stream interface {
+	io.ReadWriteCloser
+	CloseWrite() error
+	Reset() error
+}
 
 // Config controls how a transport node listens and identifies itself.
 type Config struct {
@@ -35,6 +43,8 @@ type Transport interface {
 	Ping(ctx context.Context, peerAddress string) (time.Duration, error)
 	ConnectionPaths(peerAddress string) ([]string, error)
 	WaitForRelayAddress(ctx context.Context) (string, error)
+	OpenStream(ctx context.Context, peerAddress, protocol string) (Stream, error)
+	SetStreamHandler(protocol string, handler func(Stream))
 	Close() error
 }
 

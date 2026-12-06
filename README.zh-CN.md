@@ -51,7 +51,7 @@ Loom 当前以 Minecraft Java 26.3 为目标。未来的 1.21.8 集成使用独�
 
 首批插件兼容测试包括 EssentialsX、CoreProtect、LuckPerms 和 Chunky。兼容性指真实行为通过测试，包括跨节点一致性和恢复，而不只是插件成功启动。
 
-当前 go-libp2p 连接与基准原型参见[传输 PoC 指南](docs/development/transport-poc.zh-CN.md)。声明式角色分配与 generation fencing 参见[角色协调指南](docs/development/role-reconciliation.zh-CN.md)。备份与计划 leader 交接参见[Coordinator 迁移指南](docs/development/coordinator-migration.zh-CN.md)。Region 的 epoch fencing、检查点与恢复参见[Region 所有权指南](docs/development/region-ownership.zh-CN.md)。
+当前 go-libp2p 连接与基准原型参见[传输 PoC 指南](docs/development/transport-poc.zh-CN.md)。声明式角色分配与 generation fencing 参见[角色协调指南](docs/development/role-reconciliation.zh-CN.md)。备份与计划 leader 交接参见[Coordinator 迁移指南](docs/development/coordinator-migration.zh-CN.md)。Region 的 epoch fencing、检查点与恢复参见[Region 所有权指南](docs/development/region-ownership.zh-CN.md)，P2P 快照和有序更新参见[Region 同步指南](docs/development/region-sync.zh-CN.md)。
 
 ## 安全与运维
 

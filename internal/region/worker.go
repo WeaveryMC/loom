@@ -70,6 +70,22 @@ func (worker *Worker) Acquire(ctx context.Context, id ID, lease time.Duration) (
 	return current, nil
 }
 
+func (worker *Worker) RestoreSnapshot(ctx context.Context, snapshot Snapshot) error {
+	if err := snapshot.validate(); err != nil {
+		return err
+	}
+	current, err := worker.store.Load(ctx, snapshot.Region)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if current.Epoch > snapshot.Epoch {
+		return errors.New("snapshot epoch is older than current epoch")
+	}
+	snapshot.Owner = worker.nodeID
+	snapshot.State = Standby
+	return worker.store.SaveSnapshot(ctx, snapshot)
+}
+
 func (worker *Worker) Write(ctx context.Context, id ID, key string, data []byte) (Update, error) {
 	current, err := worker.store.Load(ctx, id)
 	if err != nil {

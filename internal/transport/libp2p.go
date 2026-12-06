@@ -11,7 +11,9 @@ import (
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/event"
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	coreprotocol "github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/host/eventbus"
 	relayv2 "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
 	libp2pping "github.com/libp2p/go-libp2p/p2p/protocol/ping"
@@ -214,6 +216,27 @@ func (transport *libp2pTransport) ConnectionPaths(peerAddress string) ([]string,
 	}
 	sort.Strings(paths)
 	return paths, nil
+}
+
+func (transport *libp2pTransport) OpenStream(ctx context.Context, peerAddress, protocol string) (Stream, error) {
+	if protocol == "" {
+		return nil, errors.New("protocol is required")
+	}
+	if err := transport.Connect(ctx, peerAddress); err != nil {
+		return nil, err
+	}
+	info, _ := peer.AddrInfoFromString(peerAddress)
+	stream, err := transport.host.NewStream(ctx, info.ID, coreprotocol.ID(protocol))
+	if err != nil {
+		return nil, fmt.Errorf("open stream %s: %w", protocol, err)
+	}
+	return stream, nil
+}
+
+func (transport *libp2pTransport) SetStreamHandler(protocol string, handler func(Stream)) {
+	transport.host.SetStreamHandler(coreprotocol.ID(protocol), func(stream network.Stream) {
+		handler(stream)
+	})
 }
 
 func (transport *libp2pTransport) WaitForRelayAddress(ctx context.Context) (string, error) {
