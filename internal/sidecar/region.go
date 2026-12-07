@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/WeaveryMC/loom/internal/region"
@@ -19,95 +20,143 @@ const (
 	maximumLease = 5 * time.Minute
 )
 
+// WorkerFactory resolves the single node identity bound by a sidecar. The
+// initial executable permits only its configured node ID. Tests may inject
+// isolated workers for two replicas and a separately coordinated transfer.
+type WorkerFactory func(nodeID string) (*region.Worker, error)
+
 // RegionService delegates lease checks to one authority. It does not move
 // chunk or entity data, and a local Worker is not a cluster-wide authority.
 type RegionService struct {
 	regionv1.UnimplementedRegionServiceServer
-	worker *region.Worker
+	newWorker WorkerFactory
 }
 
-func NewRegionService(worker *region.Worker) (*RegionService, error) {
-	if worker == nil {
-		return nil, errors.New("region worker is required")
+func NewRegionService(newWorker WorkerFactory) (*RegionService, error) {
+	if newWorker == nil {
+		return nil, errors.New("region worker factory is required")
 	}
-	return &RegionService{worker: worker}, nil
+	return &RegionService{newWorker: newWorker}, nil
+}
+
+func (service *RegionService) worker(nodeID string) (*region.Worker, error) {
+	if nodeID == "" {
+		return nil, status.Error(codes.InvalidArgument, "node ID is required")
+	}
+	worker, err := service.newWorker(nodeID)
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, "region authority is unavailable")
+	}
+	return worker, nil
 }
 
 func (service *RegionService) Acquire(ctx context.Context, request *regionv1.AcquireRequest) (*regionv1.LeaseResponse, error) {
+	worker, err := service.worker(request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
 	id, duration, err := regionRequest(request.GetNodeId(), request.GetRegion(), request.GetLeaseDurationMs())
 	if err != nil {
 		return nil, err
 	}
-	snapshot, err := service.worker.Acquire(ctx, id, duration)
+	snapshot, err := worker.Acquire(ctx, id, duration)
 	return leaseResponse(snapshot, err)
 }
 
 func (service *RegionService) Renew(ctx context.Context, request *regionv1.RenewRequest) (*regionv1.LeaseResponse, error) {
+	worker, err := service.worker(request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
 	id, duration, err := regionRequest(request.GetNodeId(), request.GetRegion(), request.GetLeaseDurationMs())
 	if err != nil {
 		return nil, err
 	}
-	snapshot, err := service.worker.Renew(ctx, id, request.GetEpoch(), duration)
+	snapshot, err := worker.Renew(ctx, id, request.GetEpoch(), duration)
 	return leaseResponse(snapshot, err)
 }
 
 func (service *RegionService) Release(ctx context.Context, request *regionv1.ReleaseRequest) (*regionv1.LeaseResponse, error) {
-	id, err := parseRegion(request.GetRegion())
-	if err != nil || request.GetNodeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "node ID and a valid region are required")
+	worker, err := service.worker(request.GetNodeId())
+	if err != nil {
+		return nil, err
 	}
-	snapshot, err := service.worker.Release(ctx, id, request.GetEpoch())
+	id, err := parseRegion(request.GetRegion())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	snapshot, err := worker.Release(ctx, id, request.GetEpoch())
 	return leaseResponse(snapshot, err)
 }
 
 func (service *RegionService) PrepareTransfer(ctx context.Context, request *regionv1.TransferRequest) (*regionv1.TransferResponse, error) {
+	worker, err := service.worker(request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
 	id, duration, err := regionRequest(request.GetNodeId(), request.GetRegion(), request.GetLeaseDurationMs())
 	if err != nil || request.GetTargetNodeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "source, target, and a valid lease are required")
 	}
-	transfer, err := service.worker.BeginTransferAtEpoch(ctx, id, request.GetEpoch(), request.GetTargetNodeId(), duration)
+	transfer, err := worker.BeginTransferAtEpoch(ctx, id, request.GetEpoch(), request.GetTargetNodeId(), duration)
 	return transferResponse(request.GetNodeId(), transfer, err)
 }
 
 func (service *RegionService) JoinTransfer(ctx context.Context, request *regionv1.TransferResponse) (*regionv1.TransferResponse, error) {
+	worker, err := service.worker(request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
 	transfer, err := transferFromProto(request.GetTransfer())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	err = service.worker.JoinTransfer(ctx, transfer)
+	err = worker.JoinTransfer(ctx, transfer)
 	return transferResponse(request.GetNodeId(), transfer, err)
 }
 
 func (service *RegionService) ActivateTransfer(ctx context.Context, request *regionv1.TransferResponse) (*regionv1.TransferResponse, error) {
+	worker, err := service.worker(request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
 	transfer, err := transferFromProto(request.GetTransfer())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	transfer, err = service.worker.ActivateTransfer(ctx, transfer)
+	transfer, err = worker.ActivateTransfer(ctx, transfer)
 	return transferResponse(request.GetNodeId(), transfer, err)
 }
 
 func (service *RegionService) CompleteTransfer(ctx context.Context, request *regionv1.TransferResponse) (*regionv1.LeaseResponse, error) {
+	worker, err := service.worker(request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
 	transfer, err := transferFromProto(request.GetTransfer())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if err := service.worker.CompleteTransfer(ctx, transfer); err != nil {
+	if err := worker.CompleteTransfer(ctx, transfer); err != nil {
 		return nil, regionError(err)
 	}
-	snapshot, err := service.worker.Snapshot(ctx, transfer.Snapshot.Region)
+	snapshot, err := worker.Snapshot(ctx, transfer.Snapshot.Region)
 	return leaseResponse(snapshot, err)
 }
 
 func (service *RegionService) AbortTransfer(ctx context.Context, request *regionv1.TransferResponse) (*regionv1.LeaseResponse, error) {
+	worker, err := service.worker(request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
 	transfer, err := transferFromProto(request.GetTransfer())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if err := service.worker.AbortTransfer(ctx, transfer); err != nil {
+	if err := worker.AbortTransfer(ctx, transfer); err != nil {
 		return nil, regionError(err)
 	}
-	snapshot, err := service.worker.Snapshot(ctx, transfer.Snapshot.Region)
+	snapshot, err := worker.Snapshot(ctx, transfer.Snapshot.Region)
 	return leaseResponse(snapshot, err)
 }
 
@@ -141,6 +190,7 @@ func regionError(err error) error {
 	if errors.Is(err, region.ErrStaleEpoch) || errors.Is(err, region.ErrNotOwner) || errors.Is(err, region.ErrLeaseExpired) {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	}
+	log.Printf("region authority operation failed: %v", err)
 	return status.Error(codes.Unavailable, "region authority operation failed")
 }
 

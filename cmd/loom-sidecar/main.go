@@ -93,7 +93,12 @@ func run(_ []string) error {
 		if err != nil {
 			return err
 		}
-		regions, err := sidecar.NewRegionService(worker)
+		regions, err := sidecar.NewRegionService(func(requestNodeID string) (*region.Worker, error) {
+			if requestNodeID != *nodeID {
+				return nil, fmt.Errorf("node ID does not match this single-node sidecar")
+			}
+			return worker, nil
+		})
 		if err != nil {
 			return err
 		}

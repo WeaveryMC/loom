@@ -20,9 +20,10 @@ import (
 func TestRegionLeaseAndTransferOverGRPC(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	directory := t.TempDir()
 	id := &regionv1.Region{World: "world", X: 2, Z: -3}
-	source := newRegionClient(t, ctx, "node-a", filepath.Join(t.TempDir(), "source"))
-	target := newRegionClient(t, ctx, "node-b", filepath.Join(t.TempDir(), "target"))
+	source := newRegionClient(t, ctx, "node-a", filepath.Join(directory, "source"))
+	target := newRegionClient(t, ctx, "node-b", filepath.Join(directory, "target"))
 
 	lease, err := source.Acquire(ctx, &regionv1.AcquireRequest{NodeId: "node-a", Region: id, LeaseDurationMs: 30000})
 	if err != nil {
@@ -37,6 +38,14 @@ func TestRegionLeaseAndTransferOverGRPC(t *testing.T) {
 	}
 	// The target is an isolated test replica. Production workers must use a
 	// shared authority; independent local stores cannot fence each other.
+	for x := -1; x <= 1; x++ {
+		for z := -1; z <= 1; z++ {
+			neighbor := &regionv1.Region{World: "world", X: int32(x), Z: int32(z)}
+			if _, err := source.Acquire(ctx, &regionv1.AcquireRequest{NodeId: "node-a", Region: neighbor, LeaseDurationMs: 30000}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 
 	prepared, err := source.PrepareTransfer(ctx, &regionv1.TransferRequest{NodeId: "node-a", Region: id, Epoch: 1, TargetNodeId: "node-b", LeaseDurationMs: 30000})
 	if err != nil {
@@ -105,7 +114,7 @@ func newRegionClient(t *testing.T, ctx context.Context, nodeID, directory string
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, err := NewRegionService(worker)
+	service, err := NewRegionService(func(string) (*region.Worker, error) { return worker, nil })
 	if err != nil {
 		t.Fatal(err)
 	}

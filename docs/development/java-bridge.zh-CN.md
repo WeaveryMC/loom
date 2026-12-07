@@ -25,5 +25,5 @@ Java 桥接通过 `proto/loom/transport/v1/transport.proto` 中版本化的 gRPC
 
 - 尚无远程 gRPC 认证或 TLS；当前版本只能使用 loopback。
 - 尚未实现 Unix-domain socket。
-- 尚无应用层 stream、Region 消息、重连协议或长连接迁移。
+- 尚无应用层 stream、重连协议或长连接迁移。
 - Go protobuf 文件随仓库提交，Java 类由 Maven 在构建时生成。

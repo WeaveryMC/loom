@@ -23,6 +23,7 @@ credentials/
 coverage.txt
 
 # Java and Gradle
+target/
 .gradle/
 build/
 out/

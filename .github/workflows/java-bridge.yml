@@ -2,7 +2,7 @@ name: Java bridge
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
 
 permissions:
@@ -22,5 +22,7 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: Run Go and Java integration test
+      - name: Run Go and Java transport integration test
         run: bash scripts/test-java-bridge.sh
+      - name: Run Go and Java Region control integration test
+        run: bash scripts/test-region-control.sh
