@@ -15,6 +15,11 @@ type Transfer struct {
 	Snapshot      Snapshot `json:"snapshot"`
 }
 
+// Validate checks transfer consistency and the embedded snapshot checksum.
+func (transfer Transfer) Validate() error {
+	return transfer.validate()
+}
+
 func (transfer Transfer) validate() error {
 	if transfer.FormatVersion != FormatVersion {
 		return errors.New("unsupported transfer format")

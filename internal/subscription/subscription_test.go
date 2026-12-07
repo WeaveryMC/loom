@@ -44,7 +44,11 @@ func TestSubscribeAndResume(t *testing.T) {
 	defer clientTransport.Close()
 	targetStore, _ := region.NewFileStore(filepath.Join(directory, "target"))
 	targetWorker, _ := region.NewWorker("node-b", targetStore)
-	if _, err := targetWorker.Acquire(ctx, id, time.Hour); err != nil {
+	initial, err := sourceWorker.Snapshot(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := targetWorker.RestoreSnapshot(ctx, initial); err != nil {
 		t.Fatal(err)
 	}
 	subscriber := &Subscriber{Transport: clientTransport, Worker: targetWorker, Address: serverTransport.ListenAddresses()[0], Region: id, Epoch: 1}

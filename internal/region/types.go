@@ -22,6 +22,11 @@ func (id ID) String() string {
 	return fmt.Sprintf("%s/%d/%d", id.World, id.X, id.Z)
 }
 
+// Validate checks that the world can be used safely in protocol and file paths.
+func (id ID) Validate() error {
+	return id.validate()
+}
+
 func (id ID) validate() error {
 	if id.World == "" {
 		return errors.New("world is required")
@@ -67,10 +72,17 @@ type Update struct {
 
 func (snapshot Snapshot) canonical() ([]byte, error) {
 	snapshot.Checksum = ""
+	snapshot.LeaseExpiresAt = snapshot.LeaseExpiresAt.UTC().Round(0)
 	return json.Marshal(snapshot)
 }
 
+// Validate checks the payload fields and integrity checksum of a wire snapshot.
+func (snapshot Snapshot) Validate() error {
+	return snapshot.validate()
+}
+
 func (snapshot *Snapshot) seal() error {
+	snapshot.LeaseExpiresAt = snapshot.LeaseExpiresAt.UTC().Round(0)
 	canonical, err := snapshot.canonical()
 	if err != nil {
 		return err

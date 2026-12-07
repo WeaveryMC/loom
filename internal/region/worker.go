@@ -1,3 +1,4 @@
+// Package region implements single-writer regions, checkpoints, and recovery.
 package region
 
 import (
@@ -5,12 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
+)
+
+var (
+	ErrStaleEpoch   = errors.New("region epoch is stale")
+	ErrNotOwner     = errors.New("node is not the authoritative region owner")
+	ErrLeaseExpired = errors.New("region lease expired")
 )
 
 type Worker struct {
 	nodeID string
 	store  Store
+	locks  sync.Map
 }
 
 func NewWorker(nodeID string, store Store) (*Worker, error) {
@@ -23,11 +32,20 @@ func NewWorker(nodeID string, store Store) (*Worker, error) {
 	return &Worker{nodeID: nodeID, store: store}, nil
 }
 
+func (worker *Worker) lock(id ID) func() {
+	value, _ := worker.locks.LoadOrStore(id, new(sync.Mutex))
+	lock := value.(*sync.Mutex)
+	lock.Lock()
+	return lock.Unlock
+}
+
 func (worker *Worker) Snapshot(ctx context.Context, id ID) (Snapshot, error) {
 	return worker.store.Load(ctx, id)
 }
 
 func (worker *Worker) Acquire(ctx context.Context, id ID, lease time.Duration) (Snapshot, error) {
+	unlock := worker.lock(id)
+	defer unlock()
 	if lease <= 0 {
 		return Snapshot{}, errors.New("lease duration must be positive")
 	}
@@ -48,10 +66,13 @@ func (worker *Worker) Acquire(ctx context.Context, id ID, lease time.Duration) (
 		}
 	}
 	if current.State == Leader && current.Owner != worker.nodeID && now.Before(current.LeaseExpiresAt) {
-		return Snapshot{}, fmt.Errorf("region %s is owned by %s", id, current.Owner)
+		return Snapshot{}, fmt.Errorf("region %s is owned by %s: %w", id, current.Owner, ErrNotOwner)
 	}
 	if current.State == Leader && current.Owner == worker.nodeID && now.Before(current.LeaseExpiresAt) {
 		current.LeaseExpiresAt = now.Add(lease)
+		if err := current.seal(); err != nil {
+			return Snapshot{}, err
+		}
 		if err := worker.store.SaveSnapshot(ctx, current); err != nil {
 			return Snapshot{}, err
 		}
@@ -64,6 +85,65 @@ func (worker *Worker) Acquire(ctx context.Context, id ID, lease time.Duration) (
 	if current.Chunks == nil {
 		current.Chunks = make(map[string][]byte)
 	}
+	if err := current.seal(); err != nil {
+		return Snapshot{}, err
+	}
+	if err := worker.store.SaveSnapshot(ctx, current); err != nil {
+		return Snapshot{}, err
+	}
+	return current, nil
+}
+
+// Renew extends a lease without incrementing its fencing epoch. An expired
+// lease cannot be revived: the caller must acquire a new epoch instead.
+func (worker *Worker) Renew(ctx context.Context, id ID, epoch uint64, lease time.Duration) (Snapshot, error) {
+	unlock := worker.lock(id)
+	defer unlock()
+	if lease <= 0 {
+		return Snapshot{}, errors.New("lease duration must be positive")
+	}
+	current, err := worker.store.Load(ctx, id)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if current.Epoch != epoch {
+		return Snapshot{}, fmt.Errorf("renew epoch %d, current epoch %d: %w", epoch, current.Epoch, ErrStaleEpoch)
+	}
+	if current.State != Leader || current.Owner != worker.nodeID {
+		return Snapshot{}, ErrNotOwner
+	}
+	now := time.Now()
+	if !now.Before(current.LeaseExpiresAt) {
+		return Snapshot{}, ErrLeaseExpired
+	}
+	current.LeaseExpiresAt = now.Add(lease)
+	if err := current.seal(); err != nil {
+		return Snapshot{}, err
+	}
+	if err := worker.store.SaveSnapshot(ctx, current); err != nil {
+		return Snapshot{}, err
+	}
+	return current, nil
+}
+
+func (worker *Worker) Release(ctx context.Context, id ID, epoch uint64) (Snapshot, error) {
+	unlock := worker.lock(id)
+	defer unlock()
+	current, err := worker.store.Load(ctx, id)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if current.Epoch != epoch {
+		return Snapshot{}, fmt.Errorf("release epoch %d, current epoch %d: %w", epoch, current.Epoch, ErrStaleEpoch)
+	}
+	if current.State != Leader || current.Owner != worker.nodeID {
+		return Snapshot{}, ErrNotOwner
+	}
+	current.State = Standby
+	current.LeaseExpiresAt = time.Now()
+	if err := current.seal(); err != nil {
+		return Snapshot{}, err
+	}
 	if err := worker.store.SaveSnapshot(ctx, current); err != nil {
 		return Snapshot{}, err
 	}
@@ -71,6 +151,8 @@ func (worker *Worker) Acquire(ctx context.Context, id ID, lease time.Duration) (
 }
 
 func (worker *Worker) RestoreSnapshot(ctx context.Context, snapshot Snapshot) error {
+	unlock := worker.lock(snapshot.Region)
+	defer unlock()
 	if err := snapshot.validate(); err != nil {
 		return err
 	}
@@ -87,15 +169,17 @@ func (worker *Worker) RestoreSnapshot(ctx context.Context, snapshot Snapshot) er
 }
 
 func (worker *Worker) Write(ctx context.Context, id ID, key string, data []byte) (Update, error) {
+	unlock := worker.lock(id)
+	defer unlock()
 	current, err := worker.store.Load(ctx, id)
 	if err != nil {
 		return Update{}, err
 	}
 	if current.State != Leader || current.Owner != worker.nodeID {
-		return Update{}, errors.New("node is not the authoritative region owner")
+		return Update{}, ErrNotOwner
 	}
 	if !time.Now().Before(current.LeaseExpiresAt) {
-		return Update{}, errors.New("region lease expired")
+		return Update{}, ErrLeaseExpired
 	}
 	if key == "" {
 		return Update{}, errors.New("chunk key is required")
@@ -134,6 +218,21 @@ func (worker *Worker) ReadChunk(ctx context.Context, id ID, key string) ([]byte,
 }
 
 func (worker *Worker) BeginTransfer(ctx context.Context, id ID, target string, lease time.Duration) (Transfer, error) {
+	return worker.beginTransfer(ctx, id, 0, target, lease)
+}
+
+// BeginTransferAtEpoch stops the source only if the caller observed the
+// current epoch. Zero is reserved for the internal command compatibility path.
+func (worker *Worker) BeginTransferAtEpoch(ctx context.Context, id ID, epoch uint64, target string, lease time.Duration) (Transfer, error) {
+	if epoch == 0 {
+		return Transfer{}, ErrStaleEpoch
+	}
+	return worker.beginTransfer(ctx, id, epoch, target, lease)
+}
+
+func (worker *Worker) beginTransfer(ctx context.Context, id ID, epoch uint64, target string, lease time.Duration) (Transfer, error) {
+	unlock := worker.lock(id)
+	defer unlock()
 	if target == worker.nodeID {
 		return Transfer{}, errors.New("transfer target must differ from source")
 	}
@@ -142,7 +241,13 @@ func (worker *Worker) BeginTransfer(ctx context.Context, id ID, target string, l
 		return Transfer{}, err
 	}
 	if current.State != Leader || current.Owner != worker.nodeID {
-		return Transfer{}, errors.New("only the current owner can start a transfer")
+		return Transfer{}, ErrNotOwner
+	}
+	if epoch != 0 && current.Epoch != epoch {
+		return Transfer{}, fmt.Errorf("transfer epoch %d, current epoch %d: %w", epoch, current.Epoch, ErrStaleEpoch)
+	}
+	if !time.Now().Before(current.LeaseExpiresAt) {
+		return Transfer{}, ErrLeaseExpired
 	}
 	if lease <= 0 {
 		return Transfer{}, errors.New("lease duration must be positive")
@@ -169,6 +274,8 @@ func (worker *Worker) BeginTransfer(ctx context.Context, id ID, target string, l
 }
 
 func (worker *Worker) JoinTransfer(ctx context.Context, transfer Transfer) error {
+	unlock := worker.lock(transfer.Snapshot.Region)
+	defer unlock()
 	if err := transfer.validate(); err != nil {
 		return err
 	}
@@ -191,6 +298,8 @@ func (worker *Worker) JoinTransfer(ctx context.Context, transfer Transfer) error
 }
 
 func (worker *Worker) ActivateTransfer(ctx context.Context, transfer Transfer) (Transfer, error) {
+	unlock := worker.lock(transfer.Snapshot.Region)
+	defer unlock()
 	if err := transfer.validate(); err != nil {
 		return Transfer{}, err
 	}
@@ -207,6 +316,9 @@ func (worker *Worker) ActivateTransfer(ctx context.Context, transfer Transfer) (
 	if current.State != Standby || current.Epoch != transfer.Epoch {
 		return Transfer{}, errors.New("target did not join the transfer as standby")
 	}
+	if !time.Now().Before(current.LeaseExpiresAt) {
+		return Transfer{}, ErrLeaseExpired
+	}
 	transfer.Activated = true
 	current.State = Leader
 	if err := worker.store.SaveSnapshot(ctx, current); err != nil {
@@ -216,6 +328,8 @@ func (worker *Worker) ActivateTransfer(ctx context.Context, transfer Transfer) (
 }
 
 func (worker *Worker) CompleteTransfer(ctx context.Context, transfer Transfer) error {
+	unlock := worker.lock(transfer.Snapshot.Region)
+	defer unlock()
 	if err := transfer.validate(); err != nil {
 		return err
 	}
@@ -235,6 +349,8 @@ func (worker *Worker) CompleteTransfer(ctx context.Context, transfer Transfer) e
 }
 
 func (worker *Worker) AbortTransfer(ctx context.Context, transfer Transfer) error {
+	unlock := worker.lock(transfer.Snapshot.Region)
+	defer unlock()
 	if err := transfer.validate(); err != nil {
 		return err
 	}
@@ -274,9 +390,14 @@ func (worker *Worker) UpdatesSince(ctx context.Context, id ID, epoch, sequence u
 }
 
 func (worker *Worker) ApplyUpdate(ctx context.Context, update Update) error {
+	unlock := worker.lock(update.Region)
+	defer unlock()
 	current, err := worker.store.Load(ctx, update.Region)
 	if err != nil {
 		return err
+	}
+	if current.State != Standby && current.State != Follower {
+		return fmt.Errorf("replica state %s cannot accept updates: %w", current.State, ErrNotOwner)
 	}
 	if current.Epoch != update.Epoch {
 		return errors.New("update epoch is stale")

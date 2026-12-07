@@ -12,11 +12,16 @@ func testRegion() ID {
 }
 
 func TestAcquireWriteAndRecover(t *testing.T) {
+	ctx := context.Background()
 	directory := t.TempDir()
 	store, _ := NewFileStore(directory)
 	worker, _ := NewWorker("node-a", store)
 	id := testRegion()
 	if _, err := worker.Acquire(context.Background(), id, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := worker.Snapshot(ctx, id)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := worker.Write(context.Background(), id, "chunk-a", []byte("one")); err != nil {
@@ -46,7 +51,7 @@ func TestAcquireWriteAndRecover(t *testing.T) {
 
 	freshStore, _ := NewFileStore(filepath.Join(directory, "fresh"))
 	fresh, _ := NewWorker("node-c", freshStore)
-	if _, err := fresh.Acquire(context.Background(), id, time.Hour); err != nil {
+	if err := fresh.RestoreSnapshot(ctx, initial); err != nil {
 		t.Fatal(err)
 	}
 	for _, update := range updates {

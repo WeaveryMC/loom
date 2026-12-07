@@ -11,10 +11,12 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/WeaveryMC/loom/internal/region"
 	"github.com/WeaveryMC/loom/internal/sidecar"
 	"github.com/WeaveryMC/loom/internal/transport"
 	"google.golang.org/grpc"
 
+	regionv1 "github.com/WeaveryMC/loom/proto/loom/region/v1"
 	transportv1 "github.com/WeaveryMC/loom/proto/loom/transport/v1"
 )
 
@@ -39,6 +41,8 @@ func main() {
 func run(_ []string) error {
 	flags := flag.NewFlagSet("loom-sidecar", flag.ContinueOnError)
 	identity := flags.String("identity", ".loom/sidecar.key", "identity key path")
+	nodeID := flags.String("node-id", "", "stable worker node ID; required with --region-store")
+	regionStore := flags.String("region-store", "", "single-node development region authority directory")
 	grpcAddress := flags.String("grpc", "127.0.0.1:50051", "local gRPC listen address")
 	holePunch := flags.Bool("hole-punch", false, "enable DCUtR hole punching")
 	var listen addressFlags
@@ -77,6 +81,24 @@ func run(_ []string) error {
 	}
 	server := grpc.NewServer()
 	transportv1.RegisterTransportServiceServer(server, service)
+	if *regionStore != "" {
+		if *nodeID == "" {
+			return errors.New("--node-id is required with --region-store")
+		}
+		store, err := region.NewFileStore(*regionStore)
+		if err != nil {
+			return err
+		}
+		worker, err := region.NewWorker(*nodeID, store)
+		if err != nil {
+			return err
+		}
+		regions, err := sidecar.NewRegionService(worker)
+		if err != nil {
+			return err
+		}
+		regionv1.RegisterRegionServiceServer(server, regions)
+	}
 	go func() {
 		<-ctx.Done()
 		server.GracefulStop()

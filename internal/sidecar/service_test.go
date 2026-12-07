@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/WeaveryMC/loom/internal/transport"
 	transportv1 "github.com/WeaveryMC/loom/proto/loom/transport/v1"
 )
 
@@ -20,7 +21,11 @@ func (fakeTransport) Ping(context.Context, string) (time.Duration, error) {
 }
 func (fakeTransport) ConnectionPaths(string) ([]string, error)            { return []string{"direct"}, nil }
 func (fakeTransport) WaitForRelayAddress(context.Context) (string, error) { return "", nil }
-func (fakeTransport) Close() error                                        { return nil }
+func (fakeTransport) OpenStream(context.Context, string, string) (transport.Stream, error) {
+	return nil, errors.New("not implemented")
+}
+func (fakeTransport) SetStreamHandler(string, func(transport.Stream)) {}
+func (fakeTransport) Close() error                                    { return nil }
 
 type failingTransport struct{ fakeTransport }
 

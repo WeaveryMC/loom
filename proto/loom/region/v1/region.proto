@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package loom.region.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/WeaveryMC/loom/proto/loom/region/v1;regionv1";
+option java_package = "mc.weavery.loom.region.v1";
+option java_multiple_files = true;
+
+// RegionService is a loopback-only control-plane bridge, not a world-data API.
+// An authority must be shared by workers; independent stores cannot provide
+// cluster-wide exclusion. The initial sidecar embeds one local authority for
+// single-node tick integration tests only.
+service RegionService {
+  rpc Acquire(AcquireRequest) returns (LeaseResponse);
+  rpc Renew(RenewRequest) returns (LeaseResponse);
+  rpc Release(ReleaseRequest) returns (LeaseResponse);
+  rpc PrepareTransfer(TransferRequest) returns (TransferResponse);
+  rpc JoinTransfer(TransferResponse) returns (TransferResponse);
+  rpc ActivateTransfer(TransferResponse) returns (TransferResponse);
+  rpc CompleteTransfer(TransferResponse) returns (LeaseResponse);
+  rpc AbortTransfer(TransferResponse) returns (LeaseResponse);
+}
+
+message Region {
+  string world = 1;
+  int32 x = 2;
+  int32 z = 3;
+}
+
+message AcquireRequest {
+  string node_id = 1;
+  Region region = 2;
+  int64 lease_duration_ms = 3;
+}
+
+message RenewRequest {
+  string node_id = 1;
+  Region region = 2;
+  uint64 epoch = 3;
+  int64 lease_duration_ms = 4;
+}
+
+message ReleaseRequest {
+  string node_id = 1;
+  Region region = 2;
+  uint64 epoch = 3;
+}
+
+message RegionSnapshot {
+  uint64 format_version = 1;
+  Region region = 2;
+  uint64 epoch = 3;
+  string owner = 4;
+  string state = 5;
+  google.protobuf.Timestamp lease_expires_at = 6;
+  uint64 sequence = 7;
+  map<string, bytes> chunks = 8;
+  string checksum = 9;
+}
+
+message Transfer {
+  uint64 format_version = 1;
+  uint64 epoch = 2;
+  string source = 3;
+  string target = 4;
+  RegionSnapshot snapshot = 5;
+  bool activated = 6;
+}
+
+message TransferRequest {
+  string node_id = 1;
+  Region region = 2;
+  uint64 epoch = 3;
+  string target_node_id = 4;
+  int64 lease_duration_ms = 5;
+}
+
+message TransferResponse {
+  string node_id = 1;
+  Transfer transfer = 2;
+}
+
+message LeaseResponse {
+  uint64 epoch = 1;
+  string owner = 2;
+  string state = 3;
+  google.protobuf.Timestamp lease_expires_at = 4;
+  uint64 sequence = 5;
+}
