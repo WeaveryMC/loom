@@ -11,7 +11,7 @@ This proof of concept currently provides:
 - JSON summaries for loss, nearest-rank P50/P95 RTT, mean, and population standard deviation.
 - A real localhost two-node integration test.
 
-It does **not** yet provide static relay configuration, NAT hole punching, iroh comparison, or the Java bridge. Those remain open M1 work.
+Static relay configuration and optional DCUtR are now covered by the [relay PoC guide](relay-poc.md). Iroh comparison and the Java bridge remain open M1 work.
 
 ## Build
 

@@ -4,12 +4,26 @@ package transport
 import (
 	"context"
 	"time"
+
+	ma "github.com/multiformats/go-multiaddr"
 )
 
 // Config controls how a transport node listens and identifies itself.
 type Config struct {
-	IdentityPath    string
-	ListenAddresses []string
+	IdentityPath             string
+	ListenAddresses          []string
+	AdvertiseAddresses       []string
+	StaticRelays             []string
+	AllowedPeers             []string
+	ForcePrivate             bool
+	ForcePublic              bool
+	EnableHolePunching       bool
+	RelayService             bool
+	NATService               bool
+	RelayConnectionDuration  time.Duration
+	RelayConnectionBytes     int64
+	MaxRelayReservations     int
+	reservationAddressFilter func(ma.Multiaddr) bool
 }
 
 // Transport is the minimal contract needed by the connectivity benchmark.
@@ -19,6 +33,8 @@ type Transport interface {
 	ListenAddresses() []string
 	Connect(ctx context.Context, peerAddress string) error
 	Ping(ctx context.Context, peerAddress string) (time.Duration, error)
+	ConnectionPaths(peerAddress string) ([]string, error)
+	WaitForRelayAddress(ctx context.Context) (string, error)
 	Close() error
 }
 
