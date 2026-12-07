@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/WeaveryMC/loom/internal/region"
+	"github.com/WeaveryMC/loom/internal/subscription"
 	regionsync "github.com/WeaveryMC/loom/internal/sync"
 	"github.com/WeaveryMC/loom/internal/transport"
 )
@@ -37,7 +38,7 @@ func main() {
 
 func run(arguments []string) error {
 	if len(arguments) == 0 {
-		return errors.New("usage: loom-region-sync <serve|fetch|restore> --region <world:x:z> [options]")
+		return errors.New("usage: loom-region-sync <serve|fetch|restore|subscribe> --region <world:x:z> [options]")
 	}
 	command := arguments[0]
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
@@ -91,6 +92,8 @@ func run(arguments []string) error {
 		}
 		server := &regionsync.Server{Worker: worker}
 		node.SetStreamHandler(regionsync.Protocol, server.Handle)
+		subscriptionServer := &subscription.Server{Worker: worker}
+		node.SetStreamHandler(subscription.Protocol, subscriptionServer.Handle)
 		if err := writeJSON(map[string]any{"node_id": node.NodeID(), "listen_addresses": node.ListenAddresses()}); err != nil {
 			return err
 		}
@@ -152,6 +155,23 @@ func run(arguments []string) error {
 			if err := worker.ApplyUpdate(ctx, update); err != nil {
 				return err
 			}
+		}
+		return writeStatus(worker, id)
+	case "subscribe":
+		if *peerAddress == "" {
+			return errors.New("--peer is required")
+		}
+		store, err := region.NewFileStore(*storePath)
+		if err != nil {
+			return err
+		}
+		worker, err := region.NewWorker(*nodeID, store)
+		if err != nil {
+			return err
+		}
+		subscriber := &subscription.Subscriber{Transport: node, Worker: worker, Address: *peerAddress, Region: id, Epoch: *epoch}
+		if err := subscriber.Subscribe(ctx); err != nil {
+			return err
 		}
 		return writeStatus(worker, id)
 	default:
