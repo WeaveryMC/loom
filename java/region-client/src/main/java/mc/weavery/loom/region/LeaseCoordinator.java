@@ -72,11 +72,11 @@ public final class LeaseCoordinator implements AutoCloseable {
             if (entry.getValue().expiresAt().isAfter(now.plus(Duration.ofSeconds(2)))) {
                 continue;
             }
-            // The guard denies ticks while renewal is in flight. Never extend
-            // local validity merely because the sidecar is slow or unreachable.
+            // Keep a still-valid lease while renewing in the background. Its
+            // existing expiry remains authoritative; a slow sidecar must not
+            // create a self-inflicted gap before the lease actually expires.
             RegionId region = entry.getKey();
             long epoch = entry.getValue().epoch();
-            leases.revoke(region, epoch);
             pending.computeIfAbsent(region, ignored -> CompletableFuture.runAsync(() -> {
                 try {
                     Lease renewed = client.renew(region, epoch);
