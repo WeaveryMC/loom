@@ -378,6 +378,58 @@ func (x *RegionSnapshot) GetChecksum() string {
 	return ""
 }
 
+type AuthorityTransfer struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Region        *Region                `protobuf:"bytes,1,opt,name=region,proto3" json:"region,omitempty"`
+	DrainUntil    *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=drain_until,json=drainUntil,proto3" json:"drain_until,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AuthorityTransfer) Reset() {
+	*x = AuthorityTransfer{}
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AuthorityTransfer) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AuthorityTransfer) ProtoMessage() {}
+
+func (x *AuthorityTransfer) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AuthorityTransfer.ProtoReflect.Descriptor instead.
+func (*AuthorityTransfer) Descriptor() ([]byte, []int) {
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *AuthorityTransfer) GetRegion() *Region {
+	if x != nil {
+		return x.Region
+	}
+	return nil
+}
+
+func (x *AuthorityTransfer) GetDrainUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.DrainUntil
+	}
+	return nil
+}
+
 type Transfer struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	FormatVersion uint64                 `protobuf:"varint,1,opt,name=format_version,json=formatVersion,proto3" json:"format_version,omitempty"`
@@ -386,13 +438,15 @@ type Transfer struct {
 	Target        string                 `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
 	Snapshot      *RegionSnapshot        `protobuf:"bytes,5,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
 	Activated     bool                   `protobuf:"varint,6,opt,name=activated,proto3" json:"activated,omitempty"`
+	// Present instead of snapshot for a shared-authority handoff.
+	Authority     *AuthorityTransfer `protobuf:"bytes,7,opt,name=authority,proto3" json:"authority,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Transfer) Reset() {
 	*x = Transfer{}
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[5]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -404,7 +458,7 @@ func (x *Transfer) String() string {
 func (*Transfer) ProtoMessage() {}
 
 func (x *Transfer) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[5]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -417,7 +471,7 @@ func (x *Transfer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Transfer.ProtoReflect.Descriptor instead.
 func (*Transfer) Descriptor() ([]byte, []int) {
-	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{5}
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *Transfer) GetFormatVersion() uint64 {
@@ -462,6 +516,13 @@ func (x *Transfer) GetActivated() bool {
 	return false
 }
 
+func (x *Transfer) GetAuthority() *AuthorityTransfer {
+	if x != nil {
+		return x.Authority
+	}
+	return nil
+}
+
 type TransferRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	NodeId          string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
@@ -475,7 +536,7 @@ type TransferRequest struct {
 
 func (x *TransferRequest) Reset() {
 	*x = TransferRequest{}
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[6]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -487,7 +548,7 @@ func (x *TransferRequest) String() string {
 func (*TransferRequest) ProtoMessage() {}
 
 func (x *TransferRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[6]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -500,7 +561,7 @@ func (x *TransferRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TransferRequest.ProtoReflect.Descriptor instead.
 func (*TransferRequest) Descriptor() ([]byte, []int) {
-	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{6}
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *TransferRequest) GetNodeId() string {
@@ -548,7 +609,7 @@ type TransferResponse struct {
 
 func (x *TransferResponse) Reset() {
 	*x = TransferResponse{}
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[7]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -560,7 +621,7 @@ func (x *TransferResponse) String() string {
 func (*TransferResponse) ProtoMessage() {}
 
 func (x *TransferResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[7]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -573,7 +634,7 @@ func (x *TransferResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TransferResponse.ProtoReflect.Descriptor instead.
 func (*TransferResponse) Descriptor() ([]byte, []int) {
-	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{7}
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *TransferResponse) GetNodeId() string {
@@ -603,7 +664,7 @@ type LeaseResponse struct {
 
 func (x *LeaseResponse) Reset() {
 	*x = LeaseResponse{}
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[8]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -615,7 +676,7 @@ func (x *LeaseResponse) String() string {
 func (*LeaseResponse) ProtoMessage() {}
 
 func (x *LeaseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[8]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -628,7 +689,7 @@ func (x *LeaseResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LeaseResponse.ProtoReflect.Descriptor instead.
 func (*LeaseResponse) Descriptor() ([]byte, []int) {
-	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{8}
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *LeaseResponse) GetEpoch() uint64 {
@@ -700,14 +761,19 @@ const file_proto_loom_region_v1_region_proto_rawDesc = "" +
 	"\bchecksum\x18\t \x01(\tR\bchecksum\x1a9\n" +
 	"\vChunksEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"\xd1\x01\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"\x80\x01\n" +
+	"\x11AuthorityTransfer\x12.\n" +
+	"\x06region\x18\x01 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12;\n" +
+	"\vdrain_until\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"drainUntil\"\x92\x02\n" +
 	"\bTransfer\x12%\n" +
 	"\x0eformat_version\x18\x01 \x01(\x04R\rformatVersion\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x16\n" +
 	"\x06source\x18\x03 \x01(\tR\x06source\x12\x16\n" +
 	"\x06target\x18\x04 \x01(\tR\x06target\x12:\n" +
 	"\bsnapshot\x18\x05 \x01(\v2\x1e.loom.region.v1.RegionSnapshotR\bsnapshot\x12\x1c\n" +
-	"\tactivated\x18\x06 \x01(\bR\tactivated\"\xc2\x01\n" +
+	"\tactivated\x18\x06 \x01(\bR\tactivated\x12?\n" +
+	"\tauthority\x18\a \x01(\v2!.loom.region.v1.AuthorityTransferR\tauthority\"\xc2\x01\n" +
 	"\x0fTransferRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12.\n" +
 	"\x06region\x18\x02 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12\x14\n" +
@@ -746,52 +812,56 @@ func file_proto_loom_region_v1_region_proto_rawDescGZIP() []byte {
 	return file_proto_loom_region_v1_region_proto_rawDescData
 }
 
-var file_proto_loom_region_v1_region_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_proto_loom_region_v1_region_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_proto_loom_region_v1_region_proto_goTypes = []any{
 	(*Region)(nil),                // 0: loom.region.v1.Region
 	(*AcquireRequest)(nil),        // 1: loom.region.v1.AcquireRequest
 	(*RenewRequest)(nil),          // 2: loom.region.v1.RenewRequest
 	(*ReleaseRequest)(nil),        // 3: loom.region.v1.ReleaseRequest
 	(*RegionSnapshot)(nil),        // 4: loom.region.v1.RegionSnapshot
-	(*Transfer)(nil),              // 5: loom.region.v1.Transfer
-	(*TransferRequest)(nil),       // 6: loom.region.v1.TransferRequest
-	(*TransferResponse)(nil),      // 7: loom.region.v1.TransferResponse
-	(*LeaseResponse)(nil),         // 8: loom.region.v1.LeaseResponse
-	nil,                           // 9: loom.region.v1.RegionSnapshot.ChunksEntry
-	(*timestamppb.Timestamp)(nil), // 10: google.protobuf.Timestamp
+	(*AuthorityTransfer)(nil),     // 5: loom.region.v1.AuthorityTransfer
+	(*Transfer)(nil),              // 6: loom.region.v1.Transfer
+	(*TransferRequest)(nil),       // 7: loom.region.v1.TransferRequest
+	(*TransferResponse)(nil),      // 8: loom.region.v1.TransferResponse
+	(*LeaseResponse)(nil),         // 9: loom.region.v1.LeaseResponse
+	nil,                           // 10: loom.region.v1.RegionSnapshot.ChunksEntry
+	(*timestamppb.Timestamp)(nil), // 11: google.protobuf.Timestamp
 }
 var file_proto_loom_region_v1_region_proto_depIdxs = []int32{
 	0,  // 0: loom.region.v1.AcquireRequest.region:type_name -> loom.region.v1.Region
 	0,  // 1: loom.region.v1.RenewRequest.region:type_name -> loom.region.v1.Region
 	0,  // 2: loom.region.v1.ReleaseRequest.region:type_name -> loom.region.v1.Region
 	0,  // 3: loom.region.v1.RegionSnapshot.region:type_name -> loom.region.v1.Region
-	10, // 4: loom.region.v1.RegionSnapshot.lease_expires_at:type_name -> google.protobuf.Timestamp
-	9,  // 5: loom.region.v1.RegionSnapshot.chunks:type_name -> loom.region.v1.RegionSnapshot.ChunksEntry
-	4,  // 6: loom.region.v1.Transfer.snapshot:type_name -> loom.region.v1.RegionSnapshot
-	0,  // 7: loom.region.v1.TransferRequest.region:type_name -> loom.region.v1.Region
-	5,  // 8: loom.region.v1.TransferResponse.transfer:type_name -> loom.region.v1.Transfer
-	10, // 9: loom.region.v1.LeaseResponse.lease_expires_at:type_name -> google.protobuf.Timestamp
-	1,  // 10: loom.region.v1.RegionService.Acquire:input_type -> loom.region.v1.AcquireRequest
-	2,  // 11: loom.region.v1.RegionService.Renew:input_type -> loom.region.v1.RenewRequest
-	3,  // 12: loom.region.v1.RegionService.Release:input_type -> loom.region.v1.ReleaseRequest
-	6,  // 13: loom.region.v1.RegionService.PrepareTransfer:input_type -> loom.region.v1.TransferRequest
-	7,  // 14: loom.region.v1.RegionService.JoinTransfer:input_type -> loom.region.v1.TransferResponse
-	7,  // 15: loom.region.v1.RegionService.ActivateTransfer:input_type -> loom.region.v1.TransferResponse
-	7,  // 16: loom.region.v1.RegionService.CompleteTransfer:input_type -> loom.region.v1.TransferResponse
-	7,  // 17: loom.region.v1.RegionService.AbortTransfer:input_type -> loom.region.v1.TransferResponse
-	8,  // 18: loom.region.v1.RegionService.Acquire:output_type -> loom.region.v1.LeaseResponse
-	8,  // 19: loom.region.v1.RegionService.Renew:output_type -> loom.region.v1.LeaseResponse
-	8,  // 20: loom.region.v1.RegionService.Release:output_type -> loom.region.v1.LeaseResponse
-	7,  // 21: loom.region.v1.RegionService.PrepareTransfer:output_type -> loom.region.v1.TransferResponse
-	7,  // 22: loom.region.v1.RegionService.JoinTransfer:output_type -> loom.region.v1.TransferResponse
-	7,  // 23: loom.region.v1.RegionService.ActivateTransfer:output_type -> loom.region.v1.TransferResponse
-	8,  // 24: loom.region.v1.RegionService.CompleteTransfer:output_type -> loom.region.v1.LeaseResponse
-	8,  // 25: loom.region.v1.RegionService.AbortTransfer:output_type -> loom.region.v1.LeaseResponse
-	18, // [18:26] is the sub-list for method output_type
-	10, // [10:18] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	11, // 4: loom.region.v1.RegionSnapshot.lease_expires_at:type_name -> google.protobuf.Timestamp
+	10, // 5: loom.region.v1.RegionSnapshot.chunks:type_name -> loom.region.v1.RegionSnapshot.ChunksEntry
+	0,  // 6: loom.region.v1.AuthorityTransfer.region:type_name -> loom.region.v1.Region
+	11, // 7: loom.region.v1.AuthorityTransfer.drain_until:type_name -> google.protobuf.Timestamp
+	4,  // 8: loom.region.v1.Transfer.snapshot:type_name -> loom.region.v1.RegionSnapshot
+	5,  // 9: loom.region.v1.Transfer.authority:type_name -> loom.region.v1.AuthorityTransfer
+	0,  // 10: loom.region.v1.TransferRequest.region:type_name -> loom.region.v1.Region
+	6,  // 11: loom.region.v1.TransferResponse.transfer:type_name -> loom.region.v1.Transfer
+	11, // 12: loom.region.v1.LeaseResponse.lease_expires_at:type_name -> google.protobuf.Timestamp
+	1,  // 13: loom.region.v1.RegionService.Acquire:input_type -> loom.region.v1.AcquireRequest
+	2,  // 14: loom.region.v1.RegionService.Renew:input_type -> loom.region.v1.RenewRequest
+	3,  // 15: loom.region.v1.RegionService.Release:input_type -> loom.region.v1.ReleaseRequest
+	7,  // 16: loom.region.v1.RegionService.PrepareTransfer:input_type -> loom.region.v1.TransferRequest
+	8,  // 17: loom.region.v1.RegionService.JoinTransfer:input_type -> loom.region.v1.TransferResponse
+	8,  // 18: loom.region.v1.RegionService.ActivateTransfer:input_type -> loom.region.v1.TransferResponse
+	8,  // 19: loom.region.v1.RegionService.CompleteTransfer:input_type -> loom.region.v1.TransferResponse
+	8,  // 20: loom.region.v1.RegionService.AbortTransfer:input_type -> loom.region.v1.TransferResponse
+	9,  // 21: loom.region.v1.RegionService.Acquire:output_type -> loom.region.v1.LeaseResponse
+	9,  // 22: loom.region.v1.RegionService.Renew:output_type -> loom.region.v1.LeaseResponse
+	9,  // 23: loom.region.v1.RegionService.Release:output_type -> loom.region.v1.LeaseResponse
+	8,  // 24: loom.region.v1.RegionService.PrepareTransfer:output_type -> loom.region.v1.TransferResponse
+	8,  // 25: loom.region.v1.RegionService.JoinTransfer:output_type -> loom.region.v1.TransferResponse
+	8,  // 26: loom.region.v1.RegionService.ActivateTransfer:output_type -> loom.region.v1.TransferResponse
+	9,  // 27: loom.region.v1.RegionService.CompleteTransfer:output_type -> loom.region.v1.LeaseResponse
+	9,  // 28: loom.region.v1.RegionService.AbortTransfer:output_type -> loom.region.v1.LeaseResponse
+	21, // [21:29] is the sub-list for method output_type
+	13, // [13:21] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	13, // [13:13] is the sub-list for extension extendee
+	0,  // [0:13] is the sub-list for field type_name
 }
 
 func init() { file_proto_loom_region_v1_region_proto_init() }
@@ -805,7 +875,7 @@ func file_proto_loom_region_v1_region_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_loom_region_v1_region_proto_rawDesc), len(file_proto_loom_region_v1_region_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   10,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -230,12 +230,16 @@ func (transport *libp2pTransport) OpenStream(ctx context.Context, peerAddress, p
 	if err != nil {
 		return nil, fmt.Errorf("open stream %s: %w", protocol, err)
 	}
-	return stream, nil
+	return authenticatedStream{stream}, nil
 }
+
+type authenticatedStream struct{ network.Stream }
+
+func (stream authenticatedStream) RemotePeerID() string { return stream.Conn().RemotePeer().String() }
 
 func (transport *libp2pTransport) SetStreamHandler(protocol string, handler func(Stream)) {
 	transport.host.SetStreamHandler(coreprotocol.ID(protocol), func(stream network.Stream) {
-		handler(stream)
+		handler(authenticatedStream{stream})
 	})
 }
 

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/WeaveryMC/loom/internal/authority"
 	"github.com/WeaveryMC/loom/internal/region"
 	"github.com/WeaveryMC/loom/internal/sidecar"
 	"github.com/WeaveryMC/loom/internal/transport"
@@ -38,19 +39,29 @@ func main() {
 	}
 }
 
-func run(_ []string) error {
+func run(arguments []string) error {
 	flags := flag.NewFlagSet("loom-sidecar", flag.ContinueOnError)
 	identity := flags.String("identity", ".loom/sidecar.key", "identity key path")
-	nodeID := flags.String("node-id", "", "stable worker node ID; required with --region-store")
+	nodeID := flags.String("node-id", "", "stable worker node ID; required with --authority or --region-store")
 	regionStore := flags.String("region-store", "", "single-node development region authority directory")
+	sharedAuthority := flags.String("authority", "", "shared Region authority multiaddress, including its Peer ID")
 	grpcAddress := flags.String("grpc", "127.0.0.1:50051", "local gRPC listen address")
 	holePunch := flags.Bool("hole-punch", false, "enable DCUtR hole punching")
 	var listen addressFlags
 	var relays addressFlags
 	flags.Var(&listen, "listen", "multiaddress to listen on; repeat for multiple addresses")
 	flags.Var(&relays, "relay", "static relay multiaddress; repeat for multiple relays")
-	if err := flags.Parse(os.Args[1:]); err != nil {
+	if err := flags.Parse(arguments); err != nil {
 		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("loom-sidecar takes flags only")
+	}
+	if *sharedAuthority != "" && *regionStore != "" {
+		return errors.New("--authority and --region-store are mutually exclusive")
+	}
+	if (*sharedAuthority != "" || *regionStore != "") && *nodeID == "" {
+		return errors.New("--node-id is required with --authority or --region-store")
 	}
 	if host, _, err := net.SplitHostPort(*grpcAddress); err != nil {
 		return fmt.Errorf("parse gRPC address: %w", err)
@@ -79,12 +90,25 @@ func run(_ []string) error {
 	if err != nil {
 		return fmt.Errorf("listen gRPC: %w", err)
 	}
+	defer listener.Close()
+	if !listener.Addr().(*net.TCPAddr).IP.IsLoopback() {
+		return errors.New("resolved gRPC address is not loopback")
+	}
 	server := grpc.NewServer()
+	defer server.Stop()
 	transportv1.RegisterTransportServiceServer(server, service)
-	if *regionStore != "" {
-		if *nodeID == "" {
-			return errors.New("--node-id is required with --region-store")
+	if *sharedAuthority != "" {
+		connection, err := authority.Dial(node, *sharedAuthority)
+		if err != nil {
+			return err
 		}
+		defer connection.Close()
+		proxy, err := sidecar.NewRegionProxy(*nodeID, regionv1.NewRegionServiceClient(connection))
+		if err != nil {
+			return err
+		}
+		regionv1.RegisterRegionServiceServer(server, proxy)
+	} else if *regionStore != "" {
 		store, err := region.NewFileStore(*regionStore)
 		if err != nil {
 			return err
@@ -109,5 +133,9 @@ func run(_ []string) error {
 		server.GracefulStop()
 	}()
 	fmt.Printf("{\"node_id\":%q,\"grpc_address\":%q}\n", node.NodeID(), listener.Addr().String())
-	return server.Serve(listener)
+	err = server.Serve(listener)
+	if ctx.Err() != nil && errors.Is(err, grpc.ErrServerStopped) {
+		return nil
+	}
+	return err
 }

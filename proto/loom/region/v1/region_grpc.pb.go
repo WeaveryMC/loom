@@ -33,10 +33,8 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// RegionService is a loopback-only control-plane bridge, not a world-data API.
-// An authority must be shared by workers; independent stores cannot provide
-// cluster-wide exclusion. The initial sidecar embeds one local authority for
-// single-node tick integration tests only.
+// RegionService is the JVM's loopback control bridge. A shared authority serves
+// the same RPCs only inside an authenticated libp2p stream. Neither is a world-data API.
 type RegionServiceClient interface {
 	Acquire(ctx context.Context, in *AcquireRequest, opts ...grpc.CallOption) (*LeaseResponse, error)
 	Renew(ctx context.Context, in *RenewRequest, opts ...grpc.CallOption) (*LeaseResponse, error)
@@ -140,10 +138,8 @@ func (c *regionServiceClient) AbortTransfer(ctx context.Context, in *TransferRes
 // All implementations must embed UnimplementedRegionServiceServer
 // for forward compatibility.
 //
-// RegionService is a loopback-only control-plane bridge, not a world-data API.
-// An authority must be shared by workers; independent stores cannot provide
-// cluster-wide exclusion. The initial sidecar embeds one local authority for
-// single-node tick integration tests only.
+// RegionService is the JVM's loopback control bridge. A shared authority serves
+// the same RPCs only inside an authenticated libp2p stream. Neither is a world-data API.
 type RegionServiceServer interface {
 	Acquire(context.Context, *AcquireRequest) (*LeaseResponse, error)
 	Renew(context.Context, *RenewRequest) (*LeaseResponse, error)

@@ -8,10 +8,8 @@ option go_package = "github.com/WeaveryMC/loom/proto/loom/region/v1;regionv1";
 option java_package = "mc.weavery.loom.region.v1";
 option java_multiple_files = true;
 
-// RegionService is a loopback-only control-plane bridge, not a world-data API.
-// An authority must be shared by workers; independent stores cannot provide
-// cluster-wide exclusion. The initial sidecar embeds one local authority for
-// single-node tick integration tests only.
+// RegionService is the JVM's loopback control bridge. A shared authority serves
+// the same RPCs only inside an authenticated libp2p stream. Neither is a world-data API.
 service RegionService {
   rpc Acquire(AcquireRequest) returns (LeaseResponse);
   rpc Renew(RenewRequest) returns (LeaseResponse);
@@ -60,6 +58,11 @@ message RegionSnapshot {
   string checksum = 9;
 }
 
+message AuthorityTransfer {
+  Region region = 1;
+  google.protobuf.Timestamp drain_until = 2;
+}
+
 message Transfer {
   uint64 format_version = 1;
   uint64 epoch = 2;
@@ -67,6 +70,8 @@ message Transfer {
   string target = 4;
   RegionSnapshot snapshot = 5;
   bool activated = 6;
+  // Present instead of snapshot for a shared-authority handoff.
+  AuthorityTransfer authority = 7;
 }
 
 message TransferRequest {

@@ -1,0 +1,72 @@
+package sidecar
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/WeaveryMC/loom/internal/authority"
+	regionv1 "github.com/WeaveryMC/loom/proto/loom/region/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+const authorityTimeout = 5 * time.Second
+
+// RegionProxy forwards the JVM's loopback RPCs to one configured authority.
+// It must never fall back to the local development store on failure.
+type RegionProxy struct {
+	regionv1.UnimplementedRegionServiceServer
+	nodeID   string
+	upstream regionv1.RegionServiceClient
+}
+
+func NewRegionProxy(nodeID string, upstream regionv1.RegionServiceClient) (*RegionProxy, error) {
+	if !authority.ValidNodeID(nodeID) || upstream == nil {
+		return nil, errors.New("valid node ID and upstream Region authority are required")
+	}
+	return &RegionProxy{nodeID: nodeID, upstream: upstream}, nil
+}
+
+func (proxy *RegionProxy) Acquire(ctx context.Context, request *regionv1.AcquireRequest) (*regionv1.LeaseResponse, error) {
+	return forward(ctx, proxy.nodeID, request, proxy.upstream.Acquire)
+}
+
+func (proxy *RegionProxy) Renew(ctx context.Context, request *regionv1.RenewRequest) (*regionv1.LeaseResponse, error) {
+	return forward(ctx, proxy.nodeID, request, proxy.upstream.Renew)
+}
+
+func (proxy *RegionProxy) Release(ctx context.Context, request *regionv1.ReleaseRequest) (*regionv1.LeaseResponse, error) {
+	return forward(ctx, proxy.nodeID, request, proxy.upstream.Release)
+}
+
+func (proxy *RegionProxy) PrepareTransfer(ctx context.Context, request *regionv1.TransferRequest) (*regionv1.TransferResponse, error) {
+	return forward(ctx, proxy.nodeID, request, proxy.upstream.PrepareTransfer)
+}
+
+func (proxy *RegionProxy) JoinTransfer(ctx context.Context, request *regionv1.TransferResponse) (*regionv1.TransferResponse, error) {
+	return forward(ctx, proxy.nodeID, request, proxy.upstream.JoinTransfer)
+}
+
+func (proxy *RegionProxy) ActivateTransfer(ctx context.Context, request *regionv1.TransferResponse) (*regionv1.TransferResponse, error) {
+	return forward(ctx, proxy.nodeID, request, proxy.upstream.ActivateTransfer)
+}
+
+func (proxy *RegionProxy) CompleteTransfer(ctx context.Context, request *regionv1.TransferResponse) (*regionv1.LeaseResponse, error) {
+	return forward(ctx, proxy.nodeID, request, proxy.upstream.CompleteTransfer)
+}
+
+func (proxy *RegionProxy) AbortTransfer(ctx context.Context, request *regionv1.TransferResponse) (*regionv1.LeaseResponse, error) {
+	return forward(ctx, proxy.nodeID, request, proxy.upstream.AbortTransfer)
+}
+
+func forward[T interface{ GetNodeId() string }, R any](ctx context.Context, nodeID string, request T, call func(context.Context, T, ...grpc.CallOption) (R, error)) (R, error) {
+	if request.GetNodeId() != nodeID {
+		var result R
+		return result, status.Error(codes.PermissionDenied, "node ID does not match this sidecar")
+	}
+	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
+	defer cancel()
+	return call(ctx, request)
+}

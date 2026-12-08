@@ -165,11 +165,10 @@ func regionRequest(nodeID string, id *regionv1.Region, durationMS int64) (region
 	if err != nil || nodeID == "" {
 		return region.ID{}, 0, status.Error(codes.InvalidArgument, "node ID and a valid region are required")
 	}
-	duration := time.Duration(durationMS) * time.Millisecond
-	if duration < minimumLease || duration > maximumLease {
+	if durationMS < minimumLease.Milliseconds() || durationMS > maximumLease.Milliseconds() {
 		return region.ID{}, 0, status.Errorf(codes.InvalidArgument, "lease must be between %s and %s", minimumLease, maximumLease)
 	}
-	return parsed, duration, nil
+	return parsed, time.Duration(durationMS) * time.Millisecond, nil
 }
 
 func parseRegion(id *regionv1.Region) (region.ID, error) {
