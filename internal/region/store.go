@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/WeaveryMC/loom/internal/persist"
@@ -31,12 +33,19 @@ func NewFileStore(root string) (*FileStore, error) {
 	return &FileStore{root: root}, nil
 }
 
+func worldDirectory(world string) string {
+	if !strings.Contains(world, ":") {
+		return world
+	}
+	return strings.ReplaceAll(url.PathEscape(world), ":", "%3A")
+}
+
 func (store *FileStore) snapshotPath(id ID) string {
-	return filepath.Join(store.root, id.World, fmt.Sprintf("%d_%d", id.X, id.Z), "snapshot.json")
+	return filepath.Join(store.root, worldDirectory(id.World), fmt.Sprintf("%d_%d", id.X, id.Z), "snapshot.json")
 }
 
 func (store *FileStore) updatesPath(id ID) string {
-	return filepath.Join(store.root, id.World, fmt.Sprintf("%d_%d", id.X, id.Z), "updates.jsonl")
+	return filepath.Join(store.root, worldDirectory(id.World), fmt.Sprintf("%d_%d", id.X, id.Z), "updates.jsonl")
 }
 
 func (store *FileStore) Load(ctx context.Context, id ID) (Snapshot, error) {

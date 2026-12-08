@@ -57,6 +57,8 @@ class LeaseTableTest {
     void footprintCannotOverflowCoordinates() {
         assertThrows(ArithmeticException.class, () -> new RegionId("world", Integer.MAX_VALUE, 0).lockFootprint());
         assertThrows(IllegalArgumentException.class, () -> new RegionId("../world", 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> new RegionId("minecraft:../world", 0, 0));
+        assertEquals("minecraft:overworld", new RegionId("minecraft:overworld", 0, 0).world());
     }
 
     @Test

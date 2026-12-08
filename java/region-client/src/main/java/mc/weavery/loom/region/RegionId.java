@@ -6,7 +6,7 @@ import java.util.Set;
 
 public record RegionId(String world, int x, int z) {
     public RegionId {
-        if (world == null || !world.matches("[A-Za-z0-9_.-]+")) {
+        if (world == null || !world.matches("[A-Za-z0-9_.:-]+")) {
             throw new IllegalArgumentException("world contains unsupported characters");
         }
     }

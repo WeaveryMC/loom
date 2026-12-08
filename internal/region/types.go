@@ -22,7 +22,7 @@ func (id ID) String() string {
 	return fmt.Sprintf("%s/%d/%d", id.World, id.X, id.Z)
 }
 
-// Validate checks that the world can be used safely in protocol and file paths.
+// Validate checks a Minecraft namespaced world ID or a legacy safe world name.
 func (id ID) Validate() error {
 	return id.validate()
 }
@@ -32,7 +32,7 @@ func (id ID) validate() error {
 		return errors.New("world is required")
 	}
 	for _, r := range id.World {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' || r == ':' {
 			continue
 		}
 		return fmt.Errorf("world %q contains unsafe characters", id.World)
