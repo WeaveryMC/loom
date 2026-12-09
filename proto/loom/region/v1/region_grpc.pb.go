@@ -27,6 +27,7 @@ const (
 	RegionService_ActivateTransfer_FullMethodName = "/loom.region.v1.RegionService/ActivateTransfer"
 	RegionService_CompleteTransfer_FullMethodName = "/loom.region.v1.RegionService/CompleteTransfer"
 	RegionService_AbortTransfer_FullMethodName    = "/loom.region.v1.RegionService/AbortTransfer"
+	RegionService_AuthorizeWrite_FullMethodName   = "/loom.region.v1.RegionService/AuthorizeWrite"
 )
 
 // RegionServiceClient is the client API for RegionService service.
@@ -44,6 +45,8 @@ type RegionServiceClient interface {
 	ActivateTransfer(ctx context.Context, in *TransferResponse, opts ...grpc.CallOption) (*TransferResponse, error)
 	CompleteTransfer(ctx context.Context, in *TransferResponse, opts ...grpc.CallOption) (*LeaseResponse, error)
 	AbortTransfer(ctx context.Context, in *TransferResponse, opts ...grpc.CallOption) (*LeaseResponse, error)
+	// AuthorizeWrite checks the current lease at the actual storage commit boundary.
+	AuthorizeWrite(ctx context.Context, in *AuthorizeWriteRequest, opts ...grpc.CallOption) (*LeaseResponse, error)
 }
 
 type regionServiceClient struct {
@@ -134,6 +137,16 @@ func (c *regionServiceClient) AbortTransfer(ctx context.Context, in *TransferRes
 	return out, nil
 }
 
+func (c *regionServiceClient) AuthorizeWrite(ctx context.Context, in *AuthorizeWriteRequest, opts ...grpc.CallOption) (*LeaseResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LeaseResponse)
+	err := c.cc.Invoke(ctx, RegionService_AuthorizeWrite_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // RegionServiceServer is the server API for RegionService service.
 // All implementations must embed UnimplementedRegionServiceServer
 // for forward compatibility.
@@ -149,6 +162,8 @@ type RegionServiceServer interface {
 	ActivateTransfer(context.Context, *TransferResponse) (*TransferResponse, error)
 	CompleteTransfer(context.Context, *TransferResponse) (*LeaseResponse, error)
 	AbortTransfer(context.Context, *TransferResponse) (*LeaseResponse, error)
+	// AuthorizeWrite checks the current lease at the actual storage commit boundary.
+	AuthorizeWrite(context.Context, *AuthorizeWriteRequest) (*LeaseResponse, error)
 	mustEmbedUnimplementedRegionServiceServer()
 }
 
@@ -182,6 +197,9 @@ func (UnimplementedRegionServiceServer) CompleteTransfer(context.Context, *Trans
 }
 func (UnimplementedRegionServiceServer) AbortTransfer(context.Context, *TransferResponse) (*LeaseResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method AbortTransfer not implemented")
+}
+func (UnimplementedRegionServiceServer) AuthorizeWrite(context.Context, *AuthorizeWriteRequest) (*LeaseResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AuthorizeWrite not implemented")
 }
 func (UnimplementedRegionServiceServer) mustEmbedUnimplementedRegionServiceServer() {}
 func (UnimplementedRegionServiceServer) testEmbeddedByValue()                       {}
@@ -348,6 +366,24 @@ func _RegionService_AbortTransfer_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _RegionService_AuthorizeWrite_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AuthorizeWriteRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RegionServiceServer).AuthorizeWrite(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RegionService_AuthorizeWrite_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RegionServiceServer).AuthorizeWrite(ctx, req.(*AuthorizeWriteRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // RegionService_ServiceDesc is the grpc.ServiceDesc for RegionService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -386,6 +422,154 @@ var RegionService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AbortTransfer",
 			Handler:    _RegionService_AbortTransfer_Handler,
+		},
+		{
+			MethodName: "AuthorizeWrite",
+			Handler:    _RegionService_AuthorizeWrite_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "proto/loom/region/v1/region.proto",
+}
+
+const (
+	CheckpointService_PutCheckpoint_FullMethodName = "/loom.region.v1.CheckpointService/PutCheckpoint"
+	CheckpointService_GetCheckpoint_FullMethodName = "/loom.region.v1.CheckpointService/GetCheckpoint"
+)
+
+// CheckpointServiceClient is the client API for CheckpointService service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// CheckpointService transfers immutable checkpoint data separately from lease metadata.
+type CheckpointServiceClient interface {
+	PutCheckpoint(ctx context.Context, in *PutCheckpointRequest, opts ...grpc.CallOption) (*CheckpointMetadata, error)
+	GetCheckpoint(ctx context.Context, in *GetCheckpointRequest, opts ...grpc.CallOption) (*CheckpointPayload, error)
+}
+
+type checkpointServiceClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewCheckpointServiceClient(cc grpc.ClientConnInterface) CheckpointServiceClient {
+	return &checkpointServiceClient{cc}
+}
+
+func (c *checkpointServiceClient) PutCheckpoint(ctx context.Context, in *PutCheckpointRequest, opts ...grpc.CallOption) (*CheckpointMetadata, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CheckpointMetadata)
+	err := c.cc.Invoke(ctx, CheckpointService_PutCheckpoint_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *checkpointServiceClient) GetCheckpoint(ctx context.Context, in *GetCheckpointRequest, opts ...grpc.CallOption) (*CheckpointPayload, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CheckpointPayload)
+	err := c.cc.Invoke(ctx, CheckpointService_GetCheckpoint_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// CheckpointServiceServer is the server API for CheckpointService service.
+// All implementations must embed UnimplementedCheckpointServiceServer
+// for forward compatibility.
+//
+// CheckpointService transfers immutable checkpoint data separately from lease metadata.
+type CheckpointServiceServer interface {
+	PutCheckpoint(context.Context, *PutCheckpointRequest) (*CheckpointMetadata, error)
+	GetCheckpoint(context.Context, *GetCheckpointRequest) (*CheckpointPayload, error)
+	mustEmbedUnimplementedCheckpointServiceServer()
+}
+
+// UnimplementedCheckpointServiceServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedCheckpointServiceServer struct{}
+
+func (UnimplementedCheckpointServiceServer) PutCheckpoint(context.Context, *PutCheckpointRequest) (*CheckpointMetadata, error) {
+	return nil, status.Error(codes.Unimplemented, "method PutCheckpoint not implemented")
+}
+func (UnimplementedCheckpointServiceServer) GetCheckpoint(context.Context, *GetCheckpointRequest) (*CheckpointPayload, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetCheckpoint not implemented")
+}
+func (UnimplementedCheckpointServiceServer) mustEmbedUnimplementedCheckpointServiceServer() {}
+func (UnimplementedCheckpointServiceServer) testEmbeddedByValue()                           {}
+
+// UnsafeCheckpointServiceServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to CheckpointServiceServer will
+// result in compilation errors.
+type UnsafeCheckpointServiceServer interface {
+	mustEmbedUnimplementedCheckpointServiceServer()
+}
+
+func RegisterCheckpointServiceServer(s grpc.ServiceRegistrar, srv CheckpointServiceServer) {
+	// If the following call panics, it indicates UnimplementedCheckpointServiceServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&CheckpointService_ServiceDesc, srv)
+}
+
+func _CheckpointService_PutCheckpoint_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PutCheckpointRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CheckpointServiceServer).PutCheckpoint(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CheckpointService_PutCheckpoint_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CheckpointServiceServer).PutCheckpoint(ctx, req.(*PutCheckpointRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CheckpointService_GetCheckpoint_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetCheckpointRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CheckpointServiceServer).GetCheckpoint(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CheckpointService_GetCheckpoint_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CheckpointServiceServer).GetCheckpoint(ctx, req.(*GetCheckpointRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// CheckpointService_ServiceDesc is the grpc.ServiceDesc for CheckpointService service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var CheckpointService_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "loom.region.v1.CheckpointService",
+	HandlerType: (*CheckpointServiceServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "PutCheckpoint",
+			Handler:    _CheckpointService_PutCheckpoint_Handler,
+		},
+		{
+			MethodName: "GetCheckpoint",
+			Handler:    _CheckpointService_GetCheckpoint_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -73,6 +73,12 @@ func TestTwoWorkersOverLibp2p(t *testing.T) {
 	if err != nil || first.GetEpoch() != 1 || first.GetOwner() != "node-a" || first.GetState() != "leader" {
 		t.Fatalf("unexpected first lease: %v, %v", first, err)
 	}
+	if _, err := clientA.AuthorizeWrite(ctx, &regionv1.AuthorizeWriteRequest{NodeId: "node-a", Region: id, Epoch: first.GetEpoch()}); err != nil {
+		t.Fatalf("current writer was not authorized: %v", err)
+	}
+	if _, err := clientB.AuthorizeWrite(ctx, &regionv1.AuthorizeWriteRequest{NodeId: "node-b", Region: id, Epoch: first.GetEpoch()}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("other worker was authorized: %v", err)
+	}
 	_, err = clientB.Acquire(ctx, acquireB)
 	checkAuthorityCode(t, "acquire while another worker holds the lease", err, codes.FailedPrecondition)
 
@@ -119,6 +125,12 @@ func TestTwoWorkersOverLibp2p(t *testing.T) {
 	activated, err := clientB.ActivateTransfer(ctx, joined)
 	if err != nil || !activated.GetTransfer().GetActivated() || activated.GetTransfer().GetEpoch() != 2 {
 		t.Fatalf("activation after drain: %v, %v", activated, err)
+	}
+	if _, err := clientB.AuthorizeWrite(ctx, &regionv1.AuthorizeWriteRequest{NodeId: "node-b", Region: id, Epoch: 2}); err != nil {
+		t.Fatalf("activated writer was not authorized: %v", err)
+	}
+	if _, err := clientA.AuthorizeWrite(ctx, &regionv1.AuthorizeWriteRequest{NodeId: "node-a", Region: id, Epoch: 1}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("old writer was authorized after activation: %v", err)
 	}
 	_, err = clientA.CompleteTransfer(ctx, activated)
 	checkAuthorityCode(t, "source reusing the target's response envelope", err, codes.PermissionDenied)

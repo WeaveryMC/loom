@@ -50,6 +50,15 @@ func (members *Membership) HasNode(nodeID string) bool {
 	return ok
 }
 
+func (members *Membership) PeerID(nodeID string) (string, bool) {
+	for peerID, mappedNodeID := range members.byPeer {
+		if mappedNodeID == nodeID {
+			return peerID, true
+		}
+	}
+	return "", false
+}
+
 func (members *Membership) Caller(ctx context.Context) (string, bool) {
 	remote, ok := grpcpeer.FromContext(ctx)
 	if !ok {
@@ -72,11 +81,15 @@ type Listener struct {
 }
 
 func NewListener(node transport.Transport, members *Membership) (*Listener, error) {
-	if node == nil || members == nil || len(members.byPeer) == 0 {
+	return NewProtocolListener(node, members, Protocol)
+}
+
+func NewProtocolListener(node transport.Transport, members *Membership, protocol string) (*Listener, error) {
+	if node == nil || members == nil || len(members.byPeer) == 0 || protocol == "" {
 		return nil, errors.New("authority transport and worker allowlist are required")
 	}
 	listener := &Listener{node: node, queue: make(chan net.Conn), closed: make(chan struct{})}
-	node.SetStreamHandler(Protocol, func(stream transport.Stream) {
+	node.SetStreamHandler(protocol, func(stream transport.Stream) {
 		authenticated, ok := stream.(transport.PeerStream)
 		if !ok {
 			_ = stream.Reset()
@@ -129,15 +142,19 @@ func (connection *streamConn) LocalAddr() net.Addr  { return connection.local }
 func (connection *streamConn) RemoteAddr() net.Addr { return authorityAddr(connection.RemotePeerID()) }
 
 func Dial(node transport.Transport, address string) (*grpc.ClientConn, error) {
-	if node == nil {
-		return nil, errors.New("authority transport is required")
+	return DialProtocol(node, address, Protocol)
+}
+
+func DialProtocol(node transport.Transport, address, protocol string) (*grpc.ClientConn, error) {
+	if node == nil || protocol == "" {
+		return nil, errors.New("authority transport and protocol are required")
 	}
 	info, err := peer.AddrInfoFromString(address)
 	if err != nil || len(info.Addrs) == 0 {
 		return nil, errors.New("authority address must be a dialable multiaddress with a Peer ID")
 	}
 	dialer := func(ctx context.Context, _ string) (net.Conn, error) {
-		stream, err := node.OpenStream(ctx, address, Protocol)
+		stream, err := node.OpenStream(ctx, address, protocol)
 		if err != nil {
 			return nil, err
 		}

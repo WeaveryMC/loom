@@ -73,6 +73,18 @@ func (service *AuthorityService) Release(ctx context.Context, request *regionv1.
 	return authorityLeaseResponse(service.authority.Release(ctx, nodeID, id, request.GetEpoch()))
 }
 
+func (service *AuthorityService) AuthorizeWrite(ctx context.Context, request *regionv1.AuthorizeWriteRequest) (*regionv1.LeaseResponse, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	id, err := parseRegion(request.GetRegion())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return authorityLeaseResponse(service.authority.AuthorizeWrite(ctx, nodeID, id, request.GetEpoch()))
+}
+
 func (service *AuthorityService) PrepareTransfer(ctx context.Context, request *regionv1.TransferRequest) (*regionv1.TransferResponse, error) {
 	nodeID, err := service.caller(ctx, request.GetNodeId())
 	if err != nil {

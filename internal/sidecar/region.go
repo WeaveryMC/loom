@@ -160,6 +160,18 @@ func (service *RegionService) AbortTransfer(ctx context.Context, request *region
 	return leaseResponse(snapshot, err)
 }
 
+func (service *RegionService) AuthorizeWrite(ctx context.Context, request *regionv1.AuthorizeWriteRequest) (*regionv1.LeaseResponse, error) {
+	worker, err := service.worker(request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	id, err := parseRegion(request.GetRegion())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return leaseResponse(worker.AuthorizeWrite(ctx, id, request.GetEpoch()))
+}
+
 func regionRequest(nodeID string, id *regionv1.Region, durationMS int64) (region.ID, time.Duration, error) {
 	parsed, err := parseRegion(id)
 	if err != nil || nodeID == "" {

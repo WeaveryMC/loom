@@ -10,8 +10,10 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/WeaveryMC/loom/internal/authority"
+	"github.com/WeaveryMC/loom/internal/checkpoint"
 	"github.com/WeaveryMC/loom/internal/region"
 	"github.com/WeaveryMC/loom/internal/sidecar"
 	"github.com/WeaveryMC/loom/internal/transport"
@@ -32,6 +34,21 @@ func (addresses *addressFlags) Set(value string) error {
 	return nil
 }
 
+type workerFlags map[string]string
+
+func (workers workerFlags) String() string { return fmt.Sprint(map[string]string(workers)) }
+func (workers workerFlags) Set(value string) error {
+	id, peerID, ok := strings.Cut(value, "=")
+	if !ok || !authority.ValidNodeID(id) || peerID == "" {
+		return errors.New("allowed worker must be node-id=peer-id")
+	}
+	if _, exists := workers[id]; exists {
+		return fmt.Errorf("duplicate allowed worker %q", id)
+	}
+	workers[id] = peerID
+	return nil
+}
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -44,11 +61,14 @@ func run(arguments []string) error {
 	identity := flags.String("identity", ".loom/sidecar.key", "identity key path")
 	nodeID := flags.String("node-id", "", "stable worker node ID; required with --authority or --region-store")
 	regionStore := flags.String("region-store", "", "single-node development region authority directory")
+	checkpointStore := flags.String("checkpoint-store", "", "independent checkpoint replica directory")
 	sharedAuthority := flags.String("authority", "", "shared Region authority multiaddress, including its Peer ID")
 	grpcAddress := flags.String("grpc", "127.0.0.1:50051", "local gRPC listen address")
 	holePunch := flags.Bool("hole-punch", false, "enable DCUtR hole punching")
 	var listen addressFlags
 	var relays addressFlags
+	workers := make(workerFlags)
+	flags.Var(workers, "allow-worker", "authorized node-id=peer-id mapping; repeat per worker")
 	flags.Var(&listen, "listen", "multiaddress to listen on; repeat for multiple addresses")
 	flags.Var(&relays, "relay", "static relay multiaddress; repeat for multiple relays")
 	if err := flags.Parse(arguments); err != nil {
@@ -60,8 +80,11 @@ func run(arguments []string) error {
 	if *sharedAuthority != "" && *regionStore != "" {
 		return errors.New("--authority and --region-store are mutually exclusive")
 	}
-	if (*sharedAuthority != "" || *regionStore != "") && *nodeID == "" {
-		return errors.New("--node-id is required with --authority or --region-store")
+	if (*sharedAuthority != "" || *regionStore != "" || *checkpointStore != "") && *nodeID == "" {
+		return errors.New("--node-id is required with --authority, --region-store, or --checkpoint-store")
+	}
+	if len(workers) > 0 && *checkpointStore == "" {
+		return errors.New("--allow-worker requires --checkpoint-store")
 	}
 	if host, _, err := net.SplitHostPort(*grpcAddress); err != nil {
 		return fmt.Errorf("parse gRPC address: %w", err)
@@ -94,7 +117,10 @@ func run(arguments []string) error {
 	if !listener.Addr().(*net.TCPAddr).IP.IsLoopback() {
 		return errors.New("resolved gRPC address is not loopback")
 	}
-	server := grpc.NewServer()
+	server := grpc.NewServer(
+		grpc.MaxRecvMsgSize(checkpoint.MaxPayloadBytes+64<<10),
+		grpc.MaxSendMsgSize(checkpoint.MaxPayloadBytes+64<<10),
+	)
 	defer server.Stop()
 	transportv1.RegisterTransportServiceServer(server, service)
 	if *sharedAuthority != "" {
@@ -128,12 +154,55 @@ func run(arguments []string) error {
 		}
 		regionv1.RegisterRegionServiceServer(server, regions)
 	}
+	var checkpointErrors chan error
+	if *checkpointStore != "" {
+		store, err := checkpoint.NewStore(*checkpointStore)
+		if err != nil {
+			return err
+		}
+		defer store.Close()
+		members, err := authority.NewMembership(workers)
+		if err != nil {
+			return err
+		}
+		local, err := sidecar.NewLocalCheckpointService(*nodeID, store, members, node)
+		if err != nil {
+			return err
+		}
+		regionv1.RegisterCheckpointServiceServer(server, local)
+		remote, err := sidecar.NewPeerCheckpointService(store, members, node)
+		if err != nil {
+			return err
+		}
+		peerListener, err := authority.NewProtocolListener(node, members, sidecar.CheckpointProtocol)
+		if err != nil {
+			return err
+		}
+		defer peerListener.Close()
+		peerServer := grpc.NewServer(grpc.ConnectionTimeout(5*time.Second), grpc.MaxConcurrentStreams(16), grpc.MaxRecvMsgSize(64<<10))
+		defer peerServer.Stop()
+		regionv1.RegisterCheckpointServiceServer(peerServer, remote)
+		checkpointErrors = make(chan error, 1)
+		go func() {
+			if serveErr := peerServer.Serve(peerListener); ctx.Err() == nil && serveErr != nil && !errors.Is(serveErr, grpc.ErrServerStopped) {
+				checkpointErrors <- serveErr
+				server.Stop()
+			}
+		}()
+	}
 	go func() {
 		<-ctx.Done()
 		server.GracefulStop()
 	}()
 	fmt.Printf("{\"node_id\":%q,\"grpc_address\":%q}\n", node.NodeID(), listener.Addr().String())
 	err = server.Serve(listener)
+	if checkpointErrors != nil {
+		select {
+		case checkpointErr := <-checkpointErrors:
+			return checkpointErr
+		default:
+		}
+	}
 	if ctx.Err() != nil && errors.Is(err, grpc.ErrServerStopped) {
 		return nil
 	}

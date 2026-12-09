@@ -4,6 +4,7 @@ import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.StatusRuntimeException;
 import mc.weavery.loom.region.v1.AcquireRequest;
+import mc.weavery.loom.region.v1.AuthorizeWriteRequest;
 import mc.weavery.loom.region.v1.RegionServiceGrpc;
 import mc.weavery.loom.region.v1.ReleaseRequest;
 import mc.weavery.loom.region.v1.RenewRequest;
@@ -47,6 +48,20 @@ public final class RegionControlClient implements AutoCloseable {
         return Lease.fromResponse(stub().renew(RenewRequest.newBuilder()
                 .setNodeId(nodeId).setRegion(id.toProto()).setEpoch(epoch)
                 .setLeaseDurationMs(leaseDuration.toMillis()).build()));
+    }
+
+    /** Validates the current lease at a storage commit boundary. */
+    public Lease authorizeWrite(RegionId id, long epoch) {
+        if (epoch <= 0) {
+            throw new IllegalArgumentException("epoch must be positive");
+        }
+        Lease lease = Lease.fromResponse(stub().authorizeWrite(AuthorizeWriteRequest.newBuilder()
+                .setNodeId(nodeId).setRegion(id.toProto()).setEpoch(epoch).build()));
+        if (lease.epoch() != epoch || !lease.owner().equals(nodeId) || lease.state() != Lease.State.LEADER
+                || !lease.expiresAt().isAfter(java.time.Instant.now())) {
+            throw new IllegalStateException("shared authority rejected the write epoch");
+        }
+        return lease;
     }
 
     public Lease release(RegionId id, long epoch) {

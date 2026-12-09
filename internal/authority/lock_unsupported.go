@@ -1,12 +1,13 @@
-//go:build !linux && !darwin && !freebsd && !netbsd && !openbsd && !dragonfly
+//go:build !(linux || darwin || freebsd || netbsd || openbsd || dragonfly)
 
 package authority
 
 import (
-	"errors"
 	"os"
+
+	"github.com/WeaveryMC/loom/internal/persist"
 )
 
-func lockStore(string) (*os.File, error) {
-	return nil, errors.New("shared Region authority requires a platform with local file locking")
+func lockStore(path string) (*os.File, error) {
+	return persist.LockDirectory(path)
 }

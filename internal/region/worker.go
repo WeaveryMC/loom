@@ -126,6 +126,26 @@ func (worker *Worker) Renew(ctx context.Context, id ID, epoch uint64, lease time
 	return current, nil
 }
 
+// AuthorizeWrite checks ownership and expiry without mutating the snapshot or its updates.
+func (worker *Worker) AuthorizeWrite(ctx context.Context, id ID, epoch uint64) (Snapshot, error) {
+	unlock := worker.lock(id)
+	defer unlock()
+	current, err := worker.store.Load(ctx, id)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if current.Epoch != epoch {
+		return Snapshot{}, fmt.Errorf("authorize write epoch %d, current epoch %d: %w", epoch, current.Epoch, ErrStaleEpoch)
+	}
+	if current.State != Leader || current.Owner != worker.nodeID {
+		return Snapshot{}, ErrNotOwner
+	}
+	if !time.Now().Before(current.LeaseExpiresAt) {
+		return Snapshot{}, ErrLeaseExpired
+	}
+	return current, nil
+}
+
 func (worker *Worker) Release(ctx context.Context, id ID, epoch uint64) (Snapshot, error) {
 	unlock := worker.lock(id)
 	defer unlock()

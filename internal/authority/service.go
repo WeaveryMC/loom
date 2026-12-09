@@ -76,6 +76,23 @@ func (service *Service) Renew(ctx context.Context, nodeID string, id region.ID, 
 	return state.Lease, err
 }
 
+// AuthorizeWrite checks a lease at a storage commit boundary without changing it.
+func (service *Service) AuthorizeWrite(ctx context.Context, nodeID string, id region.ID, epoch uint64) (Lease, error) {
+	if !validActorEpoch(nodeID, epoch) {
+		return Lease{}, ErrInvalidRequest
+	}
+	state, err := service.store.update(ctx, id, func(current record) (record, error) {
+		if err := current.requireLeader(nodeID, epoch); err != nil {
+			return record{}, err
+		}
+		if !service.now().UTC().Before(current.ExpiresAt) {
+			return record{}, region.ErrLeaseExpired
+		}
+		return current, nil
+	})
+	return state.Lease, err
+}
+
 func (service *Service) Release(ctx context.Context, nodeID string, id region.ID, epoch uint64) (Lease, error) {
 	if !validActorEpoch(nodeID, epoch) {
 		return Lease{}, ErrInvalidRequest

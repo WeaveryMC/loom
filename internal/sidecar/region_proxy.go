@@ -41,6 +41,10 @@ func (proxy *RegionProxy) Release(ctx context.Context, request *regionv1.Release
 	return forward(ctx, proxy.nodeID, request, proxy.upstream.Release)
 }
 
+func (proxy *RegionProxy) AuthorizeWrite(ctx context.Context, request *regionv1.AuthorizeWriteRequest) (*regionv1.LeaseResponse, error) {
+	return forward(ctx, proxy.nodeID, request, proxy.upstream.AuthorizeWrite)
+}
+
 func (proxy *RegionProxy) PrepareTransfer(ctx context.Context, request *regionv1.TransferRequest) (*regionv1.TransferResponse, error) {
 	return forward(ctx, proxy.nodeID, request, proxy.upstream.PrepareTransfer)
 }

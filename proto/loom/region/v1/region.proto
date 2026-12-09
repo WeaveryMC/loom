@@ -19,6 +19,14 @@ service RegionService {
   rpc ActivateTransfer(TransferResponse) returns (TransferResponse);
   rpc CompleteTransfer(TransferResponse) returns (LeaseResponse);
   rpc AbortTransfer(TransferResponse) returns (LeaseResponse);
+  // AuthorizeWrite checks the current lease at the actual storage commit boundary.
+  rpc AuthorizeWrite(AuthorizeWriteRequest) returns (LeaseResponse);
+}
+
+// CheckpointService transfers immutable checkpoint data separately from lease metadata.
+service CheckpointService {
+  rpc PutCheckpoint(PutCheckpointRequest) returns (CheckpointMetadata);
+  rpc GetCheckpoint(GetCheckpointRequest) returns (CheckpointPayload);
 }
 
 message Region {
@@ -44,6 +52,45 @@ message ReleaseRequest {
   string node_id = 1;
   Region region = 2;
   uint64 epoch = 3;
+}
+
+message AuthorizeWriteRequest {
+  string node_id = 1;
+  Region region = 2;
+  uint64 epoch = 3;
+}
+
+message CheckpointMetadata {
+  string id = 1;
+  Region region = 2;
+  uint64 epoch = 3;
+  string source_node_id = 4;
+  string target_node_id = 5;
+  int64 size = 6;
+  string checksum = 7;
+  google.protobuf.Timestamp created_at = 8;
+}
+
+message PutCheckpointRequest {
+  string node_id = 1;
+  Region region = 2;
+  uint64 epoch = 3;
+  string target_node_id = 4;
+  bytes payload = 5;
+}
+
+message GetCheckpointRequest {
+  string node_id = 1;
+  string checkpoint_id = 2;
+  string source_node_id = 3;
+  string source_address = 4;
+  Region region = 5;
+  uint64 epoch = 6;
+}
+
+message CheckpointPayload {
+  CheckpointMetadata metadata = 1;
+  bytes payload = 2;
 }
 
 message RegionSnapshot {
