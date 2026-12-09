@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -194,7 +195,14 @@ func run(arguments []string) error {
 		<-ctx.Done()
 		server.GracefulStop()
 	}()
-	fmt.Printf("{\"node_id\":%q,\"grpc_address\":%q}\n", node.NodeID(), listener.Addr().String())
+	startup := struct {
+		NodeID          string   `json:"node_id"`
+		GRPCAddress     string   `json:"grpc_address"`
+		ListenAddresses []string `json:"listen_addresses"`
+	}{NodeID: node.NodeID(), GRPCAddress: listener.Addr().String(), ListenAddresses: node.ListenAddresses()}
+	if err := json.NewEncoder(os.Stdout).Encode(startup); err != nil {
+		return err
+	}
 	err = server.Serve(listener)
 	if checkpointErrors != nil {
 		select {
