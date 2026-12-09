@@ -101,7 +101,7 @@ func (store *Store) Write(ctx context.Context, metadata Metadata, payload []byte
 	} else {
 		metadata.CreatedAt = metadata.CreatedAt.UTC()
 	}
-	if err := metadata.validate(); err != nil {
+	if err := metadata.Validate(); err != nil {
 		return Metadata{}, err
 	}
 	if err := writePayload(payloadPath, payload); err != nil {
@@ -129,21 +129,14 @@ func (store *Store) Read(ctx context.Context, query Query) (Metadata, []byte, er
 	if store.lock == nil {
 		return Metadata{}, nil, errors.New("checkpoint store is closed")
 	}
-	if err := ctx.Err(); err != nil {
+	return store.read(ctx, query)
+}
+
+// read verifies both metadata and payload. The caller must hold a store read or write lock.
+func (store *Store) read(ctx context.Context, query Query) (Metadata, []byte, error) {
+	metadata, err := store.readMetadata(ctx, query)
+	if err != nil {
 		return Metadata{}, nil, err
-	}
-	var metadata Metadata
-	if err := persist.ReadJSON(store.metadataPath(query.ID), &metadata); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return Metadata{}, nil, ErrNotFound
-		}
-		return Metadata{}, nil, err
-	}
-	if err := metadata.validate(); err != nil {
-		return Metadata{}, nil, err
-	}
-	if !query.matches(metadata) {
-		return Metadata{}, nil, ErrNotFound
 	}
 	payload, err := os.ReadFile(store.payloadPath(query.ID))
 	if err != nil {
@@ -157,6 +150,31 @@ func (store *Store) Read(ctx context.Context, query Query) (Metadata, []byte, er
 		return Metadata{}, nil, ErrInvalid
 	}
 	return metadata, payload, nil
+}
+
+// readMetadata validates the query before using its ID in a filesystem path.
+// The caller must hold a store read or write lock.
+func (store *Store) readMetadata(ctx context.Context, query Query) (Metadata, error) {
+	if err := query.validate(); err != nil {
+		return Metadata{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Metadata{}, err
+	}
+	var metadata Metadata
+	if err := persist.ReadJSON(store.metadataPath(query.ID), &metadata); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Metadata{}, ErrNotFound
+		}
+		return Metadata{}, err
+	}
+	if err := metadata.Validate(); err != nil {
+		return Metadata{}, err
+	}
+	if !query.matches(metadata) {
+		return Metadata{}, ErrNotFound
+	}
+	return metadata, nil
 }
 
 func (store *Store) metadataPath(id string) string {

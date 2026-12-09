@@ -66,6 +66,28 @@ func TestCheckpointTransferOverAuthenticatedLibp2p(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	receiptRequest := &regionv1.CheckpointReceiptRequest{
+		NodeId: "node-b", CheckpointId: metadata.GetId(), SourceNodeId: "node-a", SourceAddress: nodeA.ListenAddresses()[0],
+		TargetNodeId: "node-b", Region: region, Epoch: 1,
+	}
+	if _, err := localB.ConfirmRestored(ctx, receiptRequest); status.Code(err) != codes.NotFound {
+		t.Fatalf("target confirmed before fetching and verifying the payload: %v", err)
+	}
+	statusRequest := &regionv1.CheckpointReceiptRequest{
+		NodeId: "node-a", CheckpointId: metadata.GetId(), SourceNodeId: "node-a", TargetNodeId: "node-b", Region: region, Epoch: 1,
+	}
+	if _, err := localA.CheckpointStatus(ctx, statusRequest); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("source observed an unconfirmed restore: %v", err)
+	}
+	forged := &regionv1.CheckpointReceiptRequest{
+		NodeId: "node-a", CheckpointId: metadata.GetId(), SourceNodeId: "node-a", TargetNodeId: "node-b", Region: region, Epoch: 1,
+	}
+	if _, err := localA.ConfirmRestored(ctx, forged); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("source forged a target restore receipt: %v", err)
+	}
+	if _, err := remoteA.CheckpointStatus(ctx, statusRequest); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("remote checkpoint status was not rejected: %v", err)
+	}
 	request := &regionv1.GetCheckpointRequest{
 		NodeId: "node-b", CheckpointId: metadata.GetId(), SourceNodeId: "node-a",
 		SourceAddress: nodeA.ListenAddresses()[0], Region: region, Epoch: 1,
@@ -79,6 +101,27 @@ func TestCheckpointTransferOverAuthenticatedLibp2p(t *testing.T) {
 	}
 	if response.GetMetadata().GetSourceNodeId() != "node-a" || response.GetMetadata().GetTargetNodeId() != "node-b" {
 		t.Fatalf("unexpected fetched metadata: %v", response.GetMetadata())
+	}
+	confirmed, err := localB.ConfirmRestored(ctx, receiptRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !confirmed.GetRestored() || confirmed.GetRestoredAt() == nil {
+		t.Fatalf("target receipt was not returned: %v", confirmed)
+	}
+	repeated, err := localB.ConfirmRestored(ctx, receiptRequest)
+	if err != nil || !repeated.GetRestoredAt().AsTime().Equal(confirmed.GetRestoredAt().AsTime()) {
+		t.Fatalf("receipt forwarding was not idempotent: %v %v", repeated, err)
+	}
+	sourceStatus, err := localA.CheckpointStatus(ctx, statusRequest)
+	if err != nil || !sourceStatus.GetRestored() || !sourceStatus.GetRestoredAt().AsTime().Equal(confirmed.GetRestoredAt().AsTime()) {
+		t.Fatalf("source did not persist the authenticated target receipt: %v %v", sourceStatus, err)
+	}
+	wrongTarget := &regionv1.CheckpointReceiptRequest{
+		NodeId: "node-b", CheckpointId: metadata.GetId(), SourceNodeId: "node-a", TargetNodeId: "node-a", Region: region, Epoch: 1,
+	}
+	if _, err := localB.ConfirmRestored(ctx, wrongTarget); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("wrong receipt target was accepted: %v", err)
 	}
 	request.SourceAddress = ""
 	if _, err := localB.GetCheckpoint(ctx, request); err != nil {

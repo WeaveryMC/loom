@@ -3,11 +3,14 @@ package mc.weavery.loom.region;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Timestamp;
 import io.grpc.Server;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.stub.StreamObserver;
 import mc.weavery.loom.region.v1.AuthorizeWriteRequest;
 import mc.weavery.loom.region.v1.CheckpointMetadata;
 import mc.weavery.loom.region.v1.CheckpointPayload;
+import mc.weavery.loom.region.v1.CheckpointReceiptRequest;
 import mc.weavery.loom.region.v1.CheckpointServiceGrpc;
 import mc.weavery.loom.region.v1.GetCheckpointRequest;
 import mc.weavery.loom.region.v1.LeaseResponse;
@@ -26,6 +29,7 @@ import java.util.HexFormat;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class CheckpointControlClientTest {
     private static final String ID = "0123456789abcdef0123456789abcdef";
@@ -36,6 +40,9 @@ final class CheckpointControlClientTest {
     private CheckpointControlClient sourceClient;
     private RegionControlClient regionClient;
     private boolean badChecksum;
+    private boolean restoreConfirmed;
+    private boolean omitReceipt;
+    private CheckpointReceiptRequest lastReceiptRequest;
     private String owner = "node-a";
 
     @BeforeEach
@@ -50,6 +57,25 @@ final class CheckpointControlClientTest {
             @Override
             public void getCheckpoint(GetCheckpointRequest request, StreamObserver<CheckpointPayload> observer) {
                 observer.onNext(CheckpointPayload.newBuilder().setMetadata(metadata()).setPayload(ByteString.copyFrom(PAYLOAD)).build());
+                observer.onCompleted();
+            }
+
+            @Override
+            public void confirmRestored(CheckpointReceiptRequest request, StreamObserver<CheckpointMetadata> observer) {
+                lastReceiptRequest = request;
+                restoreConfirmed = !omitReceipt;
+                observer.onNext(metadata());
+                observer.onCompleted();
+            }
+
+            @Override
+            public void checkpointStatus(CheckpointReceiptRequest request, StreamObserver<CheckpointMetadata> observer) {
+                lastReceiptRequest = request;
+                if (!restoreConfirmed) {
+                    observer.onError(Status.FAILED_PRECONDITION.withDescription("restore is not confirmed").asRuntimeException());
+                    return;
+                }
+                observer.onNext(metadata());
                 observer.onCompleted();
             }
         };
@@ -83,6 +109,15 @@ final class CheckpointControlClientTest {
         assertEquals(ID, metadata.getId());
         CheckpointPayload response = checkpointClient.getCheckpoint(ID, "node-a", "loopback", REGION, 1);
         assertArrayEquals(PAYLOAD, response.getPayload().toByteArray());
+        assertThrows(StatusRuntimeException.class, () -> sourceClient.checkpointStatus(ID, "node-b", REGION, 1));
+        CheckpointMetadata confirmed = checkpointClient.confirmRestored(ID, "node-a", "loopback", REGION, 1);
+        assertTrue(confirmed.getRestored());
+        assertEquals("node-b", lastReceiptRequest.getNodeId());
+        assertEquals("loopback", lastReceiptRequest.getSourceAddress());
+        CheckpointMetadata status = sourceClient.checkpointStatus(ID, "node-b", REGION, 1);
+        assertEquals(confirmed.getRestoredAt(), status.getRestoredAt());
+        assertEquals("node-a", lastReceiptRequest.getNodeId());
+        assertEquals("node-b", lastReceiptRequest.getTargetNodeId());
         assertEquals(1, regionClient.authorizeWrite(REGION, 1).epoch());
     }
 
@@ -96,15 +131,26 @@ final class CheckpointControlClientTest {
     }
 
     @Test
+    void rejectsMissingRestoreReceipt() {
+        omitReceipt = true;
+        assertThrows(IllegalStateException.class,
+                () -> checkpointClient.confirmRestored(ID, "node-a", "loopback", REGION, 1));
+    }
+
+    @Test
     void rejectsMismatchedWriter() {
         owner = "node-b";
         assertThrows(IllegalStateException.class, () -> regionClient.authorizeWrite(REGION, 1));
     }
 
     private CheckpointMetadata metadata() {
-        return CheckpointMetadata.newBuilder().setId(ID).setRegion(REGION.toProto()).setEpoch(1)
+        CheckpointMetadata.Builder metadata = CheckpointMetadata.newBuilder().setId(ID).setRegion(REGION.toProto()).setEpoch(1)
                 .setSourceNodeId("node-a").setTargetNodeId("node-b").setSize(PAYLOAD.length)
-                .setChecksum(badChecksum ? "0".repeat(64) : digest()).setCreatedAt(Timestamp.getDefaultInstance()).build();
+                .setChecksum(badChecksum ? "0".repeat(64) : digest()).setCreatedAt(Timestamp.getDefaultInstance());
+        if (restoreConfirmed) {
+            metadata.setRestored(true).setRestoredAt(Timestamp.getDefaultInstance());
+        }
+        return metadata.build();
     }
 
     private static String digest() {

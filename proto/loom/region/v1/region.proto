@@ -27,6 +27,8 @@ service RegionService {
 service CheckpointService {
   rpc PutCheckpoint(PutCheckpointRequest) returns (CheckpointMetadata);
   rpc GetCheckpoint(GetCheckpointRequest) returns (CheckpointPayload);
+  rpc ConfirmRestored(CheckpointReceiptRequest) returns (CheckpointMetadata);
+  rpc CheckpointStatus(CheckpointReceiptRequest) returns (CheckpointMetadata);
 }
 
 message Region {
@@ -69,6 +71,20 @@ message CheckpointMetadata {
   int64 size = 6;
   string checksum = 7;
   google.protobuf.Timestamp created_at = 8;
+  // A separate, authenticated target receipt; not part of immutable checkpoint metadata.
+  bool restored = 9;
+  google.protobuf.Timestamp restored_at = 10;
+}
+
+message CheckpointReceiptRequest {
+  string node_id = 1;
+  string checkpoint_id = 2;
+  string source_node_id = 3;
+  // Required when a target sidecar forwards the receipt to its source peer.
+  string source_address = 4;
+  Region region = 5;
+  uint64 epoch = 6;
+  string target_node_id = 7;
 }
 
 message PutCheckpointRequest {

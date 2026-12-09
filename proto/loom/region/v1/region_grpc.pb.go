@@ -433,8 +433,10 @@ var RegionService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	CheckpointService_PutCheckpoint_FullMethodName = "/loom.region.v1.CheckpointService/PutCheckpoint"
-	CheckpointService_GetCheckpoint_FullMethodName = "/loom.region.v1.CheckpointService/GetCheckpoint"
+	CheckpointService_PutCheckpoint_FullMethodName    = "/loom.region.v1.CheckpointService/PutCheckpoint"
+	CheckpointService_GetCheckpoint_FullMethodName    = "/loom.region.v1.CheckpointService/GetCheckpoint"
+	CheckpointService_ConfirmRestored_FullMethodName  = "/loom.region.v1.CheckpointService/ConfirmRestored"
+	CheckpointService_CheckpointStatus_FullMethodName = "/loom.region.v1.CheckpointService/CheckpointStatus"
 )
 
 // CheckpointServiceClient is the client API for CheckpointService service.
@@ -445,6 +447,8 @@ const (
 type CheckpointServiceClient interface {
 	PutCheckpoint(ctx context.Context, in *PutCheckpointRequest, opts ...grpc.CallOption) (*CheckpointMetadata, error)
 	GetCheckpoint(ctx context.Context, in *GetCheckpointRequest, opts ...grpc.CallOption) (*CheckpointPayload, error)
+	ConfirmRestored(ctx context.Context, in *CheckpointReceiptRequest, opts ...grpc.CallOption) (*CheckpointMetadata, error)
+	CheckpointStatus(ctx context.Context, in *CheckpointReceiptRequest, opts ...grpc.CallOption) (*CheckpointMetadata, error)
 }
 
 type checkpointServiceClient struct {
@@ -475,6 +479,26 @@ func (c *checkpointServiceClient) GetCheckpoint(ctx context.Context, in *GetChec
 	return out, nil
 }
 
+func (c *checkpointServiceClient) ConfirmRestored(ctx context.Context, in *CheckpointReceiptRequest, opts ...grpc.CallOption) (*CheckpointMetadata, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CheckpointMetadata)
+	err := c.cc.Invoke(ctx, CheckpointService_ConfirmRestored_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *checkpointServiceClient) CheckpointStatus(ctx context.Context, in *CheckpointReceiptRequest, opts ...grpc.CallOption) (*CheckpointMetadata, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CheckpointMetadata)
+	err := c.cc.Invoke(ctx, CheckpointService_CheckpointStatus_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CheckpointServiceServer is the server API for CheckpointService service.
 // All implementations must embed UnimplementedCheckpointServiceServer
 // for forward compatibility.
@@ -483,6 +507,8 @@ func (c *checkpointServiceClient) GetCheckpoint(ctx context.Context, in *GetChec
 type CheckpointServiceServer interface {
 	PutCheckpoint(context.Context, *PutCheckpointRequest) (*CheckpointMetadata, error)
 	GetCheckpoint(context.Context, *GetCheckpointRequest) (*CheckpointPayload, error)
+	ConfirmRestored(context.Context, *CheckpointReceiptRequest) (*CheckpointMetadata, error)
+	CheckpointStatus(context.Context, *CheckpointReceiptRequest) (*CheckpointMetadata, error)
 	mustEmbedUnimplementedCheckpointServiceServer()
 }
 
@@ -498,6 +524,12 @@ func (UnimplementedCheckpointServiceServer) PutCheckpoint(context.Context, *PutC
 }
 func (UnimplementedCheckpointServiceServer) GetCheckpoint(context.Context, *GetCheckpointRequest) (*CheckpointPayload, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetCheckpoint not implemented")
+}
+func (UnimplementedCheckpointServiceServer) ConfirmRestored(context.Context, *CheckpointReceiptRequest) (*CheckpointMetadata, error) {
+	return nil, status.Error(codes.Unimplemented, "method ConfirmRestored not implemented")
+}
+func (UnimplementedCheckpointServiceServer) CheckpointStatus(context.Context, *CheckpointReceiptRequest) (*CheckpointMetadata, error) {
+	return nil, status.Error(codes.Unimplemented, "method CheckpointStatus not implemented")
 }
 func (UnimplementedCheckpointServiceServer) mustEmbedUnimplementedCheckpointServiceServer() {}
 func (UnimplementedCheckpointServiceServer) testEmbeddedByValue()                           {}
@@ -556,6 +588,42 @@ func _CheckpointService_GetCheckpoint_Handler(srv interface{}, ctx context.Conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _CheckpointService_ConfirmRestored_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CheckpointReceiptRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CheckpointServiceServer).ConfirmRestored(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CheckpointService_ConfirmRestored_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CheckpointServiceServer).ConfirmRestored(ctx, req.(*CheckpointReceiptRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CheckpointService_CheckpointStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CheckpointReceiptRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CheckpointServiceServer).CheckpointStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CheckpointService_CheckpointStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CheckpointServiceServer).CheckpointStatus(ctx, req.(*CheckpointReceiptRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // CheckpointService_ServiceDesc is the grpc.ServiceDesc for CheckpointService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -570,6 +638,14 @@ var CheckpointService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetCheckpoint",
 			Handler:    _CheckpointService_GetCheckpoint_Handler,
+		},
+		{
+			MethodName: "ConfirmRestored",
+			Handler:    _CheckpointService_ConfirmRestored_Handler,
+		},
+		{
+			MethodName: "CheckpointStatus",
+			Handler:    _CheckpointService_CheckpointStatus_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -1,9 +1,11 @@
 package mc.weavery.loom.region;
 
+import com.google.protobuf.Timestamp;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import mc.weavery.loom.region.v1.CheckpointMetadata;
 import mc.weavery.loom.region.v1.CheckpointPayload;
+import mc.weavery.loom.region.v1.CheckpointReceiptRequest;
 import mc.weavery.loom.region.v1.CheckpointServiceGrpc;
 import mc.weavery.loom.region.v1.GetCheckpointRequest;
 import mc.weavery.loom.region.v1.PutCheckpointRequest;
@@ -20,6 +22,7 @@ public final class CheckpointControlClient implements AutoCloseable {
     private static final int MAX_PAYLOAD_BYTES = 256 * 1024 * 1024;
     private static final Pattern NODE_ID = Pattern.compile("[A-Za-z0-9_.-]{1,64}");
     private static final Pattern CHECKPOINT_ID = Pattern.compile("[0-9a-f]{32}");
+    private static final Pattern CHECKSUM = Pattern.compile("[0-9a-f]{64}");
     private final String nodeId;
     private final Duration timeout;
     private final ManagedChannel channel;
@@ -84,17 +87,72 @@ public final class CheckpointControlClient implements AutoCloseable {
         return response;
     }
 
+    /** Called by the target only after the checkpoint has been restored and verified. */
+    public CheckpointMetadata confirmRestored(String checkpointId, String sourceNodeId, String sourceAddress,
+                                              RegionId region, long epoch) {
+        CheckpointReceiptRequest request = receiptRequest(checkpointId, sourceNodeId, nodeId, region, epoch)
+                .setNodeId(nodeId).setSourceAddress(requireSourceAddress(sourceAddress)).build();
+        CheckpointMetadata metadata = stub().confirmRestored(request);
+        validateReceipt(metadata, checkpointId, region, epoch, sourceNodeId, nodeId);
+        return metadata;
+    }
+
+    /** Called by the source before completing the authority handoff. */
+    public CheckpointMetadata checkpointStatus(String checkpointId, String targetNodeId, RegionId region, long epoch) {
+        if (targetNodeId == null || !NODE_ID.matcher(targetNodeId).matches() || targetNodeId.equals(nodeId)) {
+            throw new IllegalArgumentException("invalid checkpoint target");
+        }
+        CheckpointReceiptRequest request = receiptRequest(checkpointId, nodeId, targetNodeId, region, epoch)
+                .setNodeId(nodeId).build();
+        CheckpointMetadata metadata = stub().checkpointStatus(request);
+        validateReceipt(metadata, checkpointId, region, epoch, nodeId, targetNodeId);
+        return metadata;
+    }
+
+    private static CheckpointReceiptRequest.Builder receiptRequest(String checkpointId, String sourceNodeId,
+                                                                    String targetNodeId, RegionId region, long epoch) {
+        requireEpoch(epoch);
+        if (checkpointId == null || !CHECKPOINT_ID.matcher(checkpointId).matches()
+                || sourceNodeId == null || !NODE_ID.matcher(sourceNodeId).matches()
+                || targetNodeId == null || !NODE_ID.matcher(targetNodeId).matches() || sourceNodeId.equals(targetNodeId)) {
+            throw new IllegalArgumentException("invalid checkpoint receipt request");
+        }
+        return CheckpointReceiptRequest.newBuilder().setCheckpointId(checkpointId)
+                .setSourceNodeId(sourceNodeId).setTargetNodeId(targetNodeId).setRegion(region.toProto()).setEpoch(epoch);
+    }
+
+    private static String requireSourceAddress(String sourceAddress) {
+        if (sourceAddress == null || sourceAddress.isBlank()) {
+            throw new IllegalArgumentException("checkpoint source address is required");
+        }
+        return sourceAddress;
+    }
+
+    private static void validateReceipt(CheckpointMetadata metadata, String checkpointId, RegionId region, long epoch,
+                                        String source, String target) {
+        validateMetadata(metadata, region, epoch, source, target);
+        if (!metadata.getId().equals(checkpointId) || !metadata.getRestored() || !metadata.hasRestoredAt()) {
+            throw new IllegalStateException("checkpoint restore receipt validation failed");
+        }
+    }
+
     private static void validateMetadata(CheckpointMetadata metadata, RegionId region, long epoch,
                                          String source, String target) {
         if (metadata == null || !CHECKPOINT_ID.matcher(metadata.getId()).matches()
                 || metadata.getEpoch() != epoch || !metadata.getSourceNodeId().equals(source)
                 || !metadata.getTargetNodeId().equals(target) || !metadata.hasCreatedAt()
-                || metadata.getRegion().getWorld().equals(region.world())
-                == false || metadata.getRegion().getX() != region.x() || metadata.getRegion().getZ() != region.z()
+                || !validTimestamp(metadata.getCreatedAt()) || !metadata.getRegion().equals(region.toProto())
                 || metadata.getSize() <= 0 || metadata.getSize() > MAX_PAYLOAD_BYTES
-                || !metadata.getChecksum().matches("[0-9a-f]{64}")) {
+                || !CHECKSUM.matcher(metadata.getChecksum()).matches()
+                || metadata.getRestored() != metadata.hasRestoredAt()
+                || metadata.hasRestoredAt() && !validTimestamp(metadata.getRestoredAt())) {
             throw new IllegalStateException("checkpoint metadata validation failed");
         }
+    }
+
+    private static boolean validTimestamp(Timestamp timestamp) {
+        return timestamp.getSeconds() >= -62_135_596_800L && timestamp.getSeconds() <= 253_402_300_799L
+                && timestamp.getNanos() >= 0 && timestamp.getNanos() <= 999_999_999;
     }
 
     private static void requireEpoch(long epoch) {
