@@ -125,6 +125,9 @@ func (service *AuthorityService) CompleteTransfer(ctx context.Context, request *
 	if err != nil {
 		return nil, err
 	}
+	if !service.members.HasNode(plan.Target) {
+		return nil, status.Error(codes.FailedPrecondition, "transfer target is not allowlisted")
+	}
 	return authorityLeaseResponse(service.authority.Complete(ctx, nodeID, plan))
 }
 

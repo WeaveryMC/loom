@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/WeaveryMC/loom/internal/authority"
+	"github.com/WeaveryMC/loom/internal/checkpoint"
 	regionv1 "github.com/WeaveryMC/loom/proto/loom/region/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -18,15 +19,17 @@ const authorityTimeout = 5 * time.Second
 // It must never fall back to the local development store on failure.
 type RegionProxy struct {
 	regionv1.UnimplementedRegionServiceServer
-	nodeID   string
-	upstream regionv1.RegionServiceClient
+	nodeID      string
+	upstream    regionv1.RegionServiceClient
+	checkpoints *checkpoint.Store
+	members     *authority.Membership
 }
 
-func NewRegionProxy(nodeID string, upstream regionv1.RegionServiceClient) (*RegionProxy, error) {
-	if !authority.ValidNodeID(nodeID) || upstream == nil {
-		return nil, errors.New("valid node ID and upstream Region authority are required")
+func NewRegionProxy(nodeID string, upstream regionv1.RegionServiceClient, checkpoints *checkpoint.Store, members *authority.Membership) (*RegionProxy, error) {
+	if !authority.ValidNodeID(nodeID) || upstream == nil || checkpoints != nil && members == nil {
+		return nil, errors.New("valid node ID, upstream Region authority, and checkpoint membership are required")
 	}
-	return &RegionProxy{nodeID: nodeID, upstream: upstream}, nil
+	return &RegionProxy{nodeID: nodeID, upstream: upstream, checkpoints: checkpoints, members: members}, nil
 }
 
 func (proxy *RegionProxy) Acquire(ctx context.Context, request *regionv1.AcquireRequest) (*regionv1.LeaseResponse, error) {
@@ -58,6 +61,30 @@ func (proxy *RegionProxy) ActivateTransfer(ctx context.Context, request *regionv
 }
 
 func (proxy *RegionProxy) CompleteTransfer(ctx context.Context, request *regionv1.TransferResponse) (*regionv1.LeaseResponse, error) {
+	if request.GetNodeId() != proxy.nodeID {
+		return nil, status.Error(codes.PermissionDenied, "node ID does not match this sidecar")
+	}
+	transfer := request.GetTransfer()
+	if proxy.checkpoints == nil {
+		return nil, status.Error(codes.FailedPrecondition, "shared-authority completion requires a checkpoint store")
+	}
+	if transfer.GetSource() != proxy.nodeID || transfer.GetTarget() == proxy.nodeID || transfer.GetEpoch() < 2 ||
+		transfer.GetAuthority() == nil || request.GetCheckpointId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "completion requires a source plan and checkpoint ID")
+	}
+	if !proxy.members.HasNode(transfer.GetTarget()) {
+		return nil, status.Error(codes.FailedPrecondition, "completion target is not allowlisted")
+	}
+	id, err := parseRegion(transfer.GetAuthority().GetRegion())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	query := checkpoint.Query{
+		ID: request.GetCheckpointId(), Source: transfer.GetSource(), Target: transfer.GetTarget(), Region: id, Epoch: transfer.GetEpoch() - 1,
+	}
+	if _, _, err := proxy.checkpoints.Status(ctx, query); err != nil {
+		return nil, checkpointError(err)
+	}
 	return forward(ctx, proxy.nodeID, request, proxy.upstream.CompleteTransfer)
 }
 

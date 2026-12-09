@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestCheckpointTransferOverAuthenticatedLibp2p(t *testing.T) {
@@ -36,7 +37,7 @@ func TestCheckpointTransferOverAuthenticatedLibp2p(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	remoteA, err := sidecar.NewPeerCheckpointService(storeA, members, nodeA)
+	remoteA, err := sidecar.NewPeerCheckpointService("node-a", storeA, members, nodeA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,8 +51,9 @@ func TestCheckpointTransferOverAuthenticatedLibp2p(t *testing.T) {
 	t.Cleanup(server.Stop)
 
 	region := &regionv1.Region{World: "minecraft:overworld", X: 2, Z: -3}
+	payload := bytes.Repeat([]byte{0x5a}, 5<<20) // Exceed grpc-go's default 4 MiB receive limit.
 	metadata, err := localA.PutCheckpoint(ctx, &regionv1.PutCheckpointRequest{
-		NodeId: "node-a", Region: region, Epoch: 1, TargetNodeId: "node-b", Payload: []byte("checkpoint-nbt"),
+		NodeId: "node-a", Region: region, Epoch: 1, TargetNodeId: "node-b", Payload: payload,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +70,7 @@ func TestCheckpointTransferOverAuthenticatedLibp2p(t *testing.T) {
 	}
 	receiptRequest := &regionv1.CheckpointReceiptRequest{
 		NodeId: "node-b", CheckpointId: metadata.GetId(), SourceNodeId: "node-a", SourceAddress: nodeA.ListenAddresses()[0],
-		TargetNodeId: "node-b", Region: region, Epoch: 1,
+		TargetNodeId: "node-b", Region: region, Epoch: 1, Checksum: metadata.GetChecksum(),
 	}
 	if _, err := localB.ConfirmRestored(ctx, receiptRequest); status.Code(err) != codes.NotFound {
 		t.Fatalf("target confirmed before fetching and verifying the payload: %v", err)
@@ -96,11 +98,21 @@ func TestCheckpointTransferOverAuthenticatedLibp2p(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(response.GetPayload(), []byte("checkpoint-nbt")) {
-		t.Fatalf("unexpected checkpoint payload: %q", response.GetPayload())
+	if !bytes.Equal(response.GetPayload(), payload) {
+		t.Fatalf("unexpected checkpoint payload: got %d bytes", len(response.GetPayload()))
 	}
 	if response.GetMetadata().GetSourceNodeId() != "node-a" || response.GetMetadata().GetTargetNodeId() != "node-b" {
 		t.Fatalf("unexpected fetched metadata: %v", response.GetMetadata())
+	}
+	missingChecksum := proto.Clone(receiptRequest).(*regionv1.CheckpointReceiptRequest)
+	missingChecksum.Checksum = ""
+	if _, err := localB.ConfirmRestored(ctx, missingChecksum); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("receipt without a payload checksum was accepted: %v", err)
+	}
+	wrongChecksum := proto.Clone(receiptRequest).(*regionv1.CheckpointReceiptRequest)
+	wrongChecksum.Checksum = "0000000000000000000000000000000000000000000000000000000000000000"
+	if _, err := localB.ConfirmRestored(ctx, wrongChecksum); status.Code(err) != codes.NotFound {
+		t.Fatalf("receipt for different payload bytes was accepted: %v", err)
 	}
 	confirmed, err := localB.ConfirmRestored(ctx, receiptRequest)
 	if err != nil {
@@ -109,6 +121,7 @@ func TestCheckpointTransferOverAuthenticatedLibp2p(t *testing.T) {
 	if !confirmed.GetRestored() || confirmed.GetRestoredAt() == nil {
 		t.Fatalf("target receipt was not returned: %v", confirmed)
 	}
+	server.Stop()
 	repeated, err := localB.ConfirmRestored(ctx, receiptRequest)
 	if err != nil || !repeated.GetRestoredAt().AsTime().Equal(confirmed.GetRestoredAt().AsTime()) {
 		t.Fatalf("receipt forwarding was not idempotent: %v %v", repeated, err)
@@ -119,6 +132,7 @@ func TestCheckpointTransferOverAuthenticatedLibp2p(t *testing.T) {
 	}
 	wrongTarget := &regionv1.CheckpointReceiptRequest{
 		NodeId: "node-b", CheckpointId: metadata.GetId(), SourceNodeId: "node-a", TargetNodeId: "node-a", Region: region, Epoch: 1,
+		Checksum: metadata.GetChecksum(),
 	}
 	if _, err := localB.ConfirmRestored(ctx, wrongTarget); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("wrong receipt target was accepted: %v", err)
@@ -153,7 +167,7 @@ func TestCheckpointRejectsUnknownPeer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	remoteA, err := sidecar.NewPeerCheckpointService(storeA, members, nodeA)
+	remoteA, err := sidecar.NewPeerCheckpointService("node-a", storeA, members, nodeA)
 	if err != nil {
 		t.Fatal(err)
 	}

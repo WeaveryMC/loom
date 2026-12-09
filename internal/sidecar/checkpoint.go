@@ -5,7 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
+	"log"
 	"time"
 
 	"github.com/WeaveryMC/loom/internal/authority"
@@ -19,33 +19,37 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-const CheckpointProtocol = "/loom/checkpoint/0.1.0"
+const CheckpointProtocol = "/loom/checkpoint/0.2.0"
+
+var errCheckpointMismatch = errors.New("checkpoint peer returned mismatched metadata")
 
 // CheckpointService separates local JVM writes from authenticated remote reads.
 type CheckpointService struct {
 	regionv1.UnimplementedCheckpointServiceServer
 	localNodeID string
+	peerNodeID  string
 	store       *checkpoint.Store
 	members     *authority.Membership
 	node        transport.Transport
 }
 
 func NewLocalCheckpointService(nodeID string, store *checkpoint.Store, members *authority.Membership, node transport.Transport) (*CheckpointService, error) {
-	if !authority.ValidNodeID(nodeID) {
-		return nil, errors.New("a valid local checkpoint node ID is required")
+	return newCheckpointService(nodeID, "", store, members, node)
+}
+
+func NewPeerCheckpointService(nodeID string, store *checkpoint.Store, members *authority.Membership, node transport.Transport) (*CheckpointService, error) {
+	return newCheckpointService("", nodeID, store, members, node)
+}
+
+func newCheckpointService(localNodeID, peerNodeID string, store *checkpoint.Store, members *authority.Membership, node transport.Transport) (*CheckpointService, error) {
+	if (localNodeID == "") == (peerNodeID == "") || localNodeID != "" && !authority.ValidNodeID(localNodeID) ||
+		peerNodeID != "" && !authority.ValidNodeID(peerNodeID) {
+		return nil, errors.New("exactly one valid local or peer checkpoint node ID is required")
 	}
-	return newCheckpointService(nodeID, store, members, node)
-}
-
-func NewPeerCheckpointService(store *checkpoint.Store, members *authority.Membership, node transport.Transport) (*CheckpointService, error) {
-	return newCheckpointService("", store, members, node)
-}
-
-func newCheckpointService(localNodeID string, store *checkpoint.Store, members *authority.Membership, node transport.Transport) (*CheckpointService, error) {
 	if store == nil || members == nil || node == nil {
 		return nil, errors.New("checkpoint store, membership, and transport are required")
 	}
-	return &CheckpointService{localNodeID: localNodeID, store: store, members: members, node: node}, nil
+	return &CheckpointService{localNodeID: localNodeID, peerNodeID: peerNodeID, store: store, members: members, node: node}, nil
 }
 
 func (service *CheckpointService) caller(ctx context.Context, claimed string) (string, error) {
@@ -112,6 +116,9 @@ func (service *CheckpointService) GetCheckpoint(ctx context.Context, request *re
 		return nil, status.Error(codes.PermissionDenied, "checkpoint source and target must be different workers")
 	}
 	query := checkpoint.Query{ID: request.GetCheckpointId(), Source: request.GetSourceNodeId(), Target: nodeID, Region: id, Epoch: request.GetEpoch()}
+	if service.localNodeID == "" && query.Source != service.peerNodeID {
+		return nil, status.Error(codes.PermissionDenied, "checkpoint source does not match this sidecar")
+	}
 	metadata, payload, err := service.store.Read(ctx, query)
 	if err == nil {
 		return checkpointPayload(metadata, payload), nil
@@ -133,18 +140,19 @@ func (service *CheckpointService) fetchCheckpoint(ctx context.Context, request *
 	defer connection.Close()
 	response, err := regionv1.NewCheckpointServiceClient(connection).GetCheckpoint(ctx, &regionv1.GetCheckpointRequest{
 		NodeId: query.Target, CheckpointId: query.ID, SourceNodeId: query.Source, Region: request.GetRegion(), Epoch: query.Epoch,
-	})
+	}, grpc.MaxCallRecvMsgSize(checkpoint.MaxPayloadBytes+64<<10))
 	if err != nil {
 		return nil, err
 	}
 	metadata, payload, err := checkpointFromProto(response)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, status.Error(codes.DataLoss, "checkpoint source returned an invalid payload")
 	}
 	if metadata.ID != query.ID || metadata.Source != query.Source || metadata.Target != query.Target ||
 		metadata.Region != query.Region || metadata.Epoch != query.Epoch {
 		return nil, status.Error(codes.PermissionDenied, "checkpoint source returned mismatched metadata")
 	}
+	query.Checksum = metadata.Checksum
 	metadata, err = service.store.Write(ctx, metadata, payload)
 	if errors.Is(err, checkpoint.ErrAlreadyExists) {
 		metadata, payload, err = service.store.Read(ctx, query)
@@ -193,16 +201,27 @@ func (service *CheckpointService) ConfirmRestored(ctx context.Context, request *
 	if request.GetSourceNodeId() == nodeID {
 		return nil, status.Error(codes.PermissionDenied, "checkpoint source and target must be different workers")
 	}
+	if request.GetChecksum() == "" {
+		return nil, status.Error(codes.InvalidArgument, "checkpoint receipt checksum is required")
+	}
 	query := checkpoint.Query{
 		ID: request.GetCheckpointId(), Source: request.GetSourceNodeId(), Target: request.GetTargetNodeId(),
-		Region: id, Epoch: request.GetEpoch(),
+		Region: id, Epoch: request.GetEpoch(), Checksum: request.GetChecksum(),
 	}
 	if service.localNodeID == "" {
+		if query.Source != service.peerNodeID {
+			return nil, status.Error(codes.PermissionDenied, "checkpoint source does not match this sidecar")
+		}
 		metadata, receipt, err := service.store.ConfirmRestored(ctx, query)
 		if err != nil {
 			return nil, checkpointError(err)
 		}
 		return checkpointReceiptMetadata(metadata, receipt), nil
+	}
+	if metadata, receipt, err := service.store.Status(ctx, query); err == nil {
+		return checkpointReceiptMetadata(metadata, receipt), nil
+	} else if !errors.Is(err, checkpoint.ErrNotConfirmed) {
+		return nil, checkpointError(err)
 	}
 	if _, _, err := service.store.Read(ctx, query); err != nil {
 		return nil, checkpointError(err)
@@ -214,13 +233,16 @@ func (service *CheckpointService) ConfirmRestored(ctx context.Context, request *
 	defer connection.Close()
 	response, err := regionv1.NewCheckpointServiceClient(connection).ConfirmRestored(ctx, &regionv1.CheckpointReceiptRequest{
 		NodeId: query.Target, CheckpointId: query.ID, SourceNodeId: query.Source,
-		TargetNodeId: query.Target, Region: request.GetRegion(), Epoch: query.Epoch,
+		TargetNodeId: query.Target, Region: request.GetRegion(), Epoch: query.Epoch, Checksum: query.Checksum,
 	})
 	if err != nil {
 		return nil, err
 	}
 	if err := validateCheckpointReceipt(response, query); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		if errors.Is(err, errCheckpointMismatch) {
+			return nil, status.Error(codes.PermissionDenied, err.Error())
+		}
+		return nil, status.Error(codes.DataLoss, "checkpoint source returned an invalid restore receipt")
 	}
 	metadata, receipt, err := service.store.ConfirmRestoredAt(ctx, query, response.GetRestoredAt().AsTime())
 	if err != nil {
@@ -296,7 +318,7 @@ func checkpointFromProto(response *regionv1.CheckpointPayload) (checkpoint.Metad
 }
 
 func checkpointMetadataFromProto(encoded *regionv1.CheckpointMetadata) (checkpoint.Metadata, error) {
-	if encoded == nil || encoded.GetCreatedAt() == nil || encoded.GetCreatedAt().CheckValid() != nil {
+	if encoded == nil || encoded.GetCreatedAt() == nil || encoded.GetCreatedAt().GetSeconds() == 0 || encoded.GetCreatedAt().CheckValid() != nil {
 		return checkpoint.Metadata{}, errors.New("valid checkpoint metadata and creation time are required")
 	}
 	id, err := parseRegion(encoded.GetRegion())
@@ -316,7 +338,8 @@ func checkpointMetadataFromProto(encoded *regionv1.CheckpointMetadata) (checkpoi
 }
 
 func validateCheckpointReceipt(encoded *regionv1.CheckpointMetadata, query checkpoint.Query) error {
-	if encoded == nil || !encoded.GetRestored() || encoded.GetRestoredAt() == nil || encoded.GetRestoredAt().CheckValid() != nil {
+	if encoded == nil || !encoded.GetRestored() || encoded.GetRestoredAt() == nil ||
+		encoded.GetRestoredAt().GetSeconds() == 0 || encoded.GetRestoredAt().CheckValid() != nil {
 		return errors.New("checkpoint source returned an invalid restore receipt")
 	}
 	metadata, err := checkpointMetadataFromProto(encoded)
@@ -324,8 +347,8 @@ func validateCheckpointReceipt(encoded *regionv1.CheckpointMetadata, query check
 		return err
 	}
 	if metadata.ID != query.ID || metadata.Source != query.Source || metadata.Target != query.Target ||
-		metadata.Region != query.Region || metadata.Epoch != query.Epoch {
-		return errors.New("checkpoint source returned mismatched receipt metadata")
+		metadata.Region != query.Region || metadata.Epoch != query.Epoch || metadata.Checksum != query.Checksum {
+		return errCheckpointMismatch
 	}
 	return nil
 }
@@ -342,9 +365,12 @@ func checkpointError(err error) error {
 		return status.Error(codes.FailedPrecondition, "target has not confirmed the restored checkpoint")
 	case errors.Is(err, checkpoint.ErrPayloadTooLarge):
 		return status.Error(codes.ResourceExhausted, "checkpoint payload is too large")
-	case errors.Is(err, checkpoint.ErrInvalid), errors.Is(err, checkpoint.ErrChecksum):
+	case errors.Is(err, checkpoint.ErrChecksum):
+		return status.Error(codes.DataLoss, "checkpoint integrity validation failed")
+	case errors.Is(err, checkpoint.ErrInvalid):
 		return status.Error(codes.InvalidArgument, "checkpoint validation failed")
 	default:
-		return status.Error(codes.Unavailable, fmt.Sprintf("checkpoint operation failed: %v", err))
+		log.Printf("checkpoint operation failed: %v", err)
+		return status.Error(codes.Unavailable, "checkpoint operation failed")
 	}
 }

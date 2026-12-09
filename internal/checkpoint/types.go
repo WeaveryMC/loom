@@ -48,9 +48,14 @@ type Query struct {
 	Target string
 	Region region.ID
 	Epoch  uint64
+	// Checksum optionally selects the exact payload checksum. Empty is a wildcard;
+	// a nonempty value must be a lowercase SHA-256 and match the stored metadata.
+	Checksum string
 }
 
 // Receipt is persisted separately so checkpoint metadata and payload remain immutable.
+// It binds the identity, epoch, checksum, and creation time of the exact checkpoint
+// that was restored, so a receipt cannot be reused for different payload bytes.
 type Receipt struct {
 	FormatVersion uint64    `json:"format_version"`
 	CheckpointID  string    `json:"checkpoint_id"`
@@ -58,6 +63,8 @@ type Receipt struct {
 	Epoch         uint64    `json:"epoch"`
 	Source        string    `json:"source"`
 	Target        string    `json:"target"`
+	Checksum      string    `json:"checksum"`
+	CreatedAt     time.Time `json:"created_at"`
 	RestoredAt    time.Time `json:"restored_at"`
 }
 
@@ -97,6 +104,9 @@ func (query Query) validate() error {
 		!authority.ValidNodeID(query.Source) || !authority.ValidNodeID(query.Target) || query.Source == query.Target {
 		return ErrInvalid
 	}
+	if query.Checksum != "" && !checksumPattern.MatchString(query.Checksum) {
+		return ErrInvalid
+	}
 	if err := query.Region.Validate(); err != nil {
 		return errors.Join(ErrInvalid, err)
 	}
@@ -105,25 +115,31 @@ func (query Query) validate() error {
 
 func (query Query) matches(metadata Metadata) bool {
 	return query.ID == metadata.ID && query.Source == metadata.Source && query.Target == metadata.Target &&
-		query.Region == metadata.Region && query.Epoch == metadata.Epoch
+		query.Region == metadata.Region && query.Epoch == metadata.Epoch &&
+		(query.Checksum == "" || query.Checksum == metadata.Checksum)
 }
 
 func newReceipt(metadata Metadata, restoredAt time.Time) Receipt {
 	return Receipt{
 		FormatVersion: FormatVersion, CheckpointID: metadata.ID, Region: metadata.Region, Epoch: metadata.Epoch,
-		Source: metadata.Source, Target: metadata.Target, RestoredAt: restoredAt.UTC(),
+		Source: metadata.Source, Target: metadata.Target, Checksum: metadata.Checksum,
+		CreatedAt: metadata.CreatedAt.UTC(), RestoredAt: restoredAt.UTC(),
 	}
 }
 
 func (receipt Receipt) validate(metadata Metadata) error {
-	query := Query{ID: receipt.CheckpointID, Source: receipt.Source, Target: receipt.Target, Region: receipt.Region, Epoch: receipt.Epoch}
-	if receipt.FormatVersion != FormatVersion || receipt.RestoredAt.IsZero() {
+	if receipt.FormatVersion != FormatVersion || receipt.RestoredAt.IsZero() ||
+		receipt.CreatedAt.IsZero() || !checksumPattern.MatchString(receipt.Checksum) {
 		return ErrInvalid
+	}
+	query := Query{
+		ID: receipt.CheckpointID, Source: receipt.Source, Target: receipt.Target, Region: receipt.Region,
+		Epoch: receipt.Epoch, Checksum: receipt.Checksum,
 	}
 	if err := query.validate(); err != nil {
 		return err
 	}
-	if !query.matches(metadata) {
+	if !query.matches(metadata) || !receipt.CreatedAt.Equal(metadata.CreatedAt) {
 		return ErrInvalid
 	}
 	return nil

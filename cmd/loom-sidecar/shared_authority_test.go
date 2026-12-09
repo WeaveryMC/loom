@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/WeaveryMC/loom/internal/checkpoint"
 	"github.com/WeaveryMC/loom/internal/region"
 	"github.com/WeaveryMC/loom/internal/transport"
 	regionv1 "github.com/WeaveryMC/loom/proto/loom/region/v1"
@@ -68,18 +69,22 @@ func TestSharedRegionAuthorityProcesses(t *testing.T) {
 	}
 	t.Logf("coordinator listening at %s", authorityAddress)
 
-	startSidecar := func(nodeID, identity, wantPeer string) (*childProcess, string) {
+	startSidecar := func(nodeID, identity, wantPeer string) (*childProcess, string, string) {
 		t.Helper()
 		sidecar := startCommand(t, sidecarBinary,
 			"--identity", identity,
 			"--node-id", nodeID,
 			"--authority", authorityAddress,
+			"--checkpoint-store", filepath.Join(directory, nodeID+"-checkpoints"),
+			"--allow-worker", nodeA+"="+peerA,
+			"--allow-worker", nodeB+"="+peerB,
 			"--grpc", "127.0.0.1:0",
 			"--listen", "/ip4/127.0.0.1/udp/0/quic-v1",
 		)
 		var info struct {
-			NodeID      string `json:"node_id"`
-			GRPCAddress string `json:"grpc_address"`
+			NodeID          string   `json:"node_id"`
+			GRPCAddress     string   `json:"grpc_address"`
+			ListenAddresses []string `json:"listen_addresses"`
 		}
 		sidecar.readStartup(t, &info)
 		if info.NodeID != wantPeer {
@@ -89,13 +94,18 @@ func TestSharedRegionAuthorityProcesses(t *testing.T) {
 		if err != nil || host != "127.0.0.1" || port == "0" {
 			t.Fatalf("%s did not report a loopback ephemeral gRPC address: %q (%v)", nodeID, info.GRPCAddress, err)
 		}
+		if len(info.ListenAddresses) != 1 {
+			t.Fatalf("%s reported invalid checkpoint listen addresses: %v", nodeID, info.ListenAddresses)
+		}
 		t.Logf("%s gRPC listening at %s", nodeID, info.GRPCAddress)
-		return sidecar, info.GRPCAddress
+		return sidecar, info.GRPCAddress, info.ListenAddresses[0]
 	}
-	sidecarA, addressA := startSidecar(nodeA, filepath.Join(directory, "source.key"), peerA)
-	sidecarB, addressB := startSidecar(nodeB, filepath.Join(directory, "target.key"), peerB)
+	sidecarA, addressA, checkpointAddressA := startSidecar(nodeA, filepath.Join(directory, "source.key"), peerA)
+	sidecarB, addressB, _ := startSidecar(nodeB, filepath.Join(directory, "target.key"), peerB)
 	clientA := dialRegionService(t, addressA)
 	clientB := dialRegionService(t, addressB)
+	checkpointsA := dialCheckpointService(t, addressA)
+	checkpointsB := dialCheckpointService(t, addressB)
 
 	leaseDuration := 3 * time.Second
 	id := &regionv1.Region{World: "minecraft:overworld", X: 12, Z: -34}
@@ -132,6 +142,13 @@ func TestSharedRegionAuthorityProcesses(t *testing.T) {
 	if drainUntil == nil {
 		t.Fatal("prepared handoff has no drain deadline")
 	}
+	checkpointPayload := bytes.Repeat([]byte{0x4c}, 5<<20)
+	checkpointMetadata, err := checkpointsA.PutCheckpoint(ctx, &regionv1.PutCheckpointRequest{
+		NodeId: nodeA, Region: id, Epoch: first.GetEpoch(), TargetNodeId: nodeB, Payload: checkpointPayload,
+	})
+	if err != nil {
+		t.Fatalf("source checkpoint write: %v", err)
+	}
 
 	joined, err := clientB.JoinTransfer(ctx, &regionv1.TransferResponse{NodeId: nodeB, Transfer: handoff})
 	if err != nil {
@@ -142,6 +159,13 @@ func TestSharedRegionAuthorityProcesses(t *testing.T) {
 		joinedTransfer.GetSource() != nodeA || joinedTransfer.GetTarget() != nodeB ||
 		joinedTransfer.GetSnapshot() != nil || joinedTransfer.GetAuthority() == nil {
 		t.Fatalf("unexpected joined handoff: %v", joinedTransfer)
+	}
+	checkpoint, err := checkpointsB.GetCheckpoint(ctx, &regionv1.GetCheckpointRequest{
+		NodeId: nodeB, CheckpointId: checkpointMetadata.GetId(), SourceNodeId: nodeA, SourceAddress: checkpointAddressA,
+		Region: id, Epoch: first.GetEpoch(),
+	})
+	if err != nil || !bytes.Equal(checkpoint.GetPayload(), checkpointPayload) {
+		t.Fatalf("target checkpoint fetch failed: %v, %v", checkpoint, err)
 	}
 
 	// The state tests cover the exact activation boundary; leave a generous
@@ -181,7 +205,21 @@ func TestSharedRegionAuthorityProcesses(t *testing.T) {
 	if _, err := clientA.CompleteTransfer(ctx, activated); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("source reused the target activation envelope: %v", err)
 	}
-	completed, err := clientA.CompleteTransfer(ctx, &regionv1.TransferResponse{NodeId: nodeA, Transfer: activatedTransfer})
+	completion := &regionv1.TransferResponse{NodeId: nodeA, Transfer: activatedTransfer, CheckpointId: checkpointMetadata.GetId()}
+	if _, err := clientA.CompleteTransfer(ctx, completion); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("source completed before the target restore receipt: %v", err)
+	}
+	if _, err := clientA.CompleteTransfer(ctx, &regionv1.TransferResponse{NodeId: nodeA, Transfer: activatedTransfer}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("legacy completion without checkpoint ID was accepted: %v", err)
+	}
+	receipt, err := checkpointsB.ConfirmRestored(ctx, &regionv1.CheckpointReceiptRequest{
+		NodeId: nodeB, CheckpointId: checkpointMetadata.GetId(), SourceNodeId: nodeA, SourceAddress: checkpointAddressA,
+		TargetNodeId: nodeB, Region: id, Epoch: first.GetEpoch(), Checksum: checkpointMetadata.GetChecksum(),
+	})
+	if err != nil || !receipt.GetRestored() {
+		t.Fatalf("target restore receipt failed: %v, %v", receipt, err)
+	}
+	completed, err := clientA.CompleteTransfer(ctx, completion)
 	if err != nil {
 		t.Fatalf("source complete: %v", err)
 	}
@@ -357,6 +395,17 @@ func newPeerIdentity(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return peerID
+}
+
+func dialCheckpointService(t *testing.T, address string) regionv1.CheckpointServiceClient {
+	t.Helper()
+	connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithNoProxy(),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(checkpoint.MaxPayloadBytes+64<<10)))
+	if err != nil {
+		t.Fatalf("dial %s: %v", address, err)
+	}
+	t.Cleanup(func() { _ = connection.Close() })
+	return regionv1.NewCheckpointServiceClient(connection)
 }
 
 func dialRegionService(t *testing.T, address string) regionv1.RegionServiceClient {

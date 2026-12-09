@@ -124,13 +124,30 @@ func run(arguments []string) error {
 	)
 	defer server.Stop()
 	transportv1.RegisterTransportServiceServer(server, service)
+	var checkpoints *checkpoint.Store
+	var members *authority.Membership
+	if *checkpointStore != "" {
+		checkpoints, err = checkpoint.NewStore(*checkpointStore)
+		if err != nil {
+			return err
+		}
+		defer checkpoints.Close()
+		members, err = authority.NewMembership(workers)
+		if err != nil {
+			return err
+		}
+		ownPeer, ok := members.PeerID(*nodeID)
+		if !ok || ownPeer != node.NodeID() {
+			return errors.New("--allow-worker must map this sidecar's node ID to its identity Peer ID")
+		}
+	}
 	if *sharedAuthority != "" {
 		connection, err := authority.Dial(node, *sharedAuthority)
 		if err != nil {
 			return err
 		}
 		defer connection.Close()
-		proxy, err := sidecar.NewRegionProxy(*nodeID, regionv1.NewRegionServiceClient(connection))
+		proxy, err := sidecar.NewRegionProxy(*nodeID, regionv1.NewRegionServiceClient(connection), checkpoints, members)
 		if err != nil {
 			return err
 		}
@@ -157,21 +174,12 @@ func run(arguments []string) error {
 	}
 	var checkpointErrors chan error
 	if *checkpointStore != "" {
-		store, err := checkpoint.NewStore(*checkpointStore)
-		if err != nil {
-			return err
-		}
-		defer store.Close()
-		members, err := authority.NewMembership(workers)
-		if err != nil {
-			return err
-		}
-		local, err := sidecar.NewLocalCheckpointService(*nodeID, store, members, node)
+		local, err := sidecar.NewLocalCheckpointService(*nodeID, checkpoints, members, node)
 		if err != nil {
 			return err
 		}
 		regionv1.RegisterCheckpointServiceServer(server, local)
-		remote, err := sidecar.NewPeerCheckpointService(store, members, node)
+		remote, err := sidecar.NewPeerCheckpointService(*nodeID, checkpoints, members, node)
 		if err != nil {
 			return err
 		}

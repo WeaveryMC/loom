@@ -452,11 +452,13 @@ type CheckpointReceiptRequest struct {
 	NodeId       string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
 	CheckpointId string                 `protobuf:"bytes,2,opt,name=checkpoint_id,json=checkpointId,proto3" json:"checkpoint_id,omitempty"`
 	SourceNodeId string                 `protobuf:"bytes,3,opt,name=source_node_id,json=sourceNodeId,proto3" json:"source_node_id,omitempty"`
-	// Required when a target sidecar forwards the receipt to its source peer.
+	// Required on the target JVM's loopback call; omitted on the forwarded peer call.
 	SourceAddress string  `protobuf:"bytes,4,opt,name=source_address,json=sourceAddress,proto3" json:"source_address,omitempty"`
 	Region        *Region `protobuf:"bytes,5,opt,name=region,proto3" json:"region,omitempty"`
 	Epoch         uint64  `protobuf:"varint,6,opt,name=epoch,proto3" json:"epoch,omitempty"`
 	TargetNodeId  string  `protobuf:"bytes,7,opt,name=target_node_id,json=targetNodeId,proto3" json:"target_node_id,omitempty"`
+	// Binds the assertion to the immutable bytes returned by GetCheckpoint.
+	Checksum      string `protobuf:"bytes,8,opt,name=checksum,proto3" json:"checksum,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -536,6 +538,13 @@ func (x *CheckpointReceiptRequest) GetEpoch() uint64 {
 func (x *CheckpointReceiptRequest) GetTargetNodeId() string {
 	if x != nil {
 		return x.TargetNodeId
+	}
+	return ""
+}
+
+func (x *CheckpointReceiptRequest) GetChecksum() string {
+	if x != nil {
+		return x.Checksum
 	}
 	return ""
 }
@@ -1082,9 +1091,12 @@ func (x *TransferRequest) GetLeaseDurationMs() int64 {
 }
 
 type TransferResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Transfer      *Transfer              `protobuf:"bytes,2,opt,name=transfer,proto3" json:"transfer,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	NodeId   string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Transfer *Transfer              `protobuf:"bytes,2,opt,name=transfer,proto3" json:"transfer,omitempty"`
+	// Required by the source sidecar for CompleteTransfer with shared authority.
+	// The receipt must match this ID, the plan target/Region, and epoch - 1.
+	CheckpointId  string `protobuf:"bytes,3,opt,name=checkpoint_id,json=checkpointId,proto3" json:"checkpoint_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1131,6 +1143,13 @@ func (x *TransferResponse) GetTransfer() *Transfer {
 		return x.Transfer
 	}
 	return nil
+}
+
+func (x *TransferResponse) GetCheckpointId() string {
+	if x != nil {
+		return x.CheckpointId
+	}
+	return ""
 }
 
 type LeaseResponse struct {
@@ -1248,7 +1267,7 @@ const file_proto_loom_region_v1_region_proto_rawDesc = "" +
 	"\brestored\x18\t \x01(\bR\brestored\x12;\n" +
 	"\vrestored_at\x18\n" +
 	" \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"restoredAt\"\x91\x02\n" +
+	"restoredAt\"\xad\x02\n" +
 	"\x18CheckpointReceiptRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12#\n" +
 	"\rcheckpoint_id\x18\x02 \x01(\tR\fcheckpointId\x12$\n" +
@@ -1256,7 +1275,8 @@ const file_proto_loom_region_v1_region_proto_rawDesc = "" +
 	"\x0esource_address\x18\x04 \x01(\tR\rsourceAddress\x12.\n" +
 	"\x06region\x18\x05 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12\x14\n" +
 	"\x05epoch\x18\x06 \x01(\x04R\x05epoch\x12$\n" +
-	"\x0etarget_node_id\x18\a \x01(\tR\ftargetNodeId\"\xb5\x01\n" +
+	"\x0etarget_node_id\x18\a \x01(\tR\ftargetNodeId\x12\x1a\n" +
+	"\bchecksum\x18\b \x01(\tR\bchecksum\"\xb5\x01\n" +
 	"\x14PutCheckpointRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12.\n" +
 	"\x06region\x18\x02 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12\x14\n" +
@@ -1303,10 +1323,11 @@ const file_proto_loom_region_v1_region_proto_rawDesc = "" +
 	"\x06region\x18\x02 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12\x14\n" +
 	"\x05epoch\x18\x03 \x01(\x04R\x05epoch\x12$\n" +
 	"\x0etarget_node_id\x18\x04 \x01(\tR\ftargetNodeId\x12*\n" +
-	"\x11lease_duration_ms\x18\x05 \x01(\x03R\x0fleaseDurationMs\"a\n" +
+	"\x11lease_duration_ms\x18\x05 \x01(\x03R\x0fleaseDurationMs\"\x86\x01\n" +
 	"\x10TransferResponse\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x124\n" +
-	"\btransfer\x18\x02 \x01(\v2\x18.loom.region.v1.TransferR\btransfer\"\xb3\x01\n" +
+	"\btransfer\x18\x02 \x01(\v2\x18.loom.region.v1.TransferR\btransfer\x12#\n" +
+	"\rcheckpoint_id\x18\x03 \x01(\tR\fcheckpointId\"\xb3\x01\n" +
 	"\rLeaseResponse\x12\x14\n" +
 	"\x05epoch\x18\x01 \x01(\x04R\x05epoch\x12\x14\n" +
 	"\x05owner\x18\x02 \x01(\tR\x05owner\x12\x14\n" +

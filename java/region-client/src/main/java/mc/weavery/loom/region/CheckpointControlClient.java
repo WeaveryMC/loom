@@ -64,7 +64,7 @@ public final class CheckpointControlClient implements AutoCloseable {
                                            RegionId region, long epoch) {
         requireEpoch(epoch);
         if (checkpointId == null || !CHECKPOINT_ID.matcher(checkpointId).matches()
-                || sourceNodeId == null || !NODE_ID.matcher(sourceNodeId).matches()
+                || sourceNodeId == null || !NODE_ID.matcher(sourceNodeId).matches() || sourceNodeId.equals(nodeId)
                 || sourceAddress == null || sourceAddress.isBlank()) {
             throw new IllegalArgumentException("invalid checkpoint request");
         }
@@ -87,13 +87,29 @@ public final class CheckpointControlClient implements AutoCloseable {
         return response;
     }
 
-    /** Called by the target only after the checkpoint has been restored and verified. */
-    public CheckpointMetadata confirmRestored(String checkpointId, String sourceNodeId, String sourceAddress,
-                                              RegionId region, long epoch) {
-        CheckpointReceiptRequest request = receiptRequest(checkpointId, sourceNodeId, nodeId, region, epoch)
-                .setNodeId(nodeId).setSourceAddress(requireSourceAddress(sourceAddress)).build();
+    /**
+     * Called by the target only after the exact checkpoint returned by getCheckpoint
+     * has been restored, verified, and committed at the new epoch.
+     */
+    public CheckpointMetadata confirmRestored(CheckpointMetadata checkpoint, String sourceAddress) {
+        if (checkpoint == null) {
+            throw new IllegalArgumentException("checkpoint metadata is required");
+        }
+        RegionId region = new RegionId(checkpoint.getRegion().getWorld(), checkpoint.getRegion().getX(), checkpoint.getRegion().getZ());
+        long epoch = checkpoint.getEpoch();
+        String source = checkpoint.getSourceNodeId();
+        validateMetadata(checkpoint, region, epoch, source, nodeId);
+        if (source.equals(nodeId)) {
+            throw new IllegalArgumentException("checkpoint source and target must differ");
+        }
+        CheckpointReceiptRequest request = receiptRequest(checkpoint.getId(), source, nodeId, region, epoch)
+                .setNodeId(nodeId).setSourceAddress(requireSourceAddress(sourceAddress))
+                .setChecksum(checkpoint.getChecksum()).build();
         CheckpointMetadata metadata = stub().confirmRestored(request);
-        validateReceipt(metadata, checkpointId, region, epoch, sourceNodeId, nodeId);
+        validateReceipt(metadata, checkpoint.getId(), region, epoch, source, nodeId);
+        if (!metadata.getChecksum().equals(checkpoint.getChecksum())) {
+            throw new IllegalStateException("checkpoint restore receipt checksum mismatch");
+        }
         return metadata;
     }
 
@@ -151,7 +167,8 @@ public final class CheckpointControlClient implements AutoCloseable {
     }
 
     private static boolean validTimestamp(Timestamp timestamp) {
-        return timestamp.getSeconds() >= -62_135_596_800L && timestamp.getSeconds() <= 253_402_300_799L
+        return timestamp.getSeconds() != 0 && timestamp.getSeconds() >= -62_135_596_800L
+                && timestamp.getSeconds() <= 253_402_300_799L
                 && timestamp.getNanos() >= 0 && timestamp.getNanos() <= 999_999_999;
     }
 

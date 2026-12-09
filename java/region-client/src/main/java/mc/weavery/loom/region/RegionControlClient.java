@@ -15,9 +15,11 @@ import mc.weavery.loom.region.v1.TransferResponse;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /** Local control-plane client. Call blocking methods off server tick threads. */
 public final class RegionControlClient implements AutoCloseable {
+    private static final Pattern CHECKPOINT_ID = Pattern.compile("[0-9a-f]{32}");
     private final String nodeId;
     private final Duration leaseDuration;
     private final Duration timeout;
@@ -84,8 +86,21 @@ public final class RegionControlClient implements AutoCloseable {
         return stub().activateTransfer(TransferResponse.newBuilder().setNodeId(nodeId).setTransfer(transfer).build()).getTransfer();
     }
 
+    /** Local snapshot-mode completion. Shared-authority sidecars reject this without a receipt. */
     public Lease completeTransfer(Transfer transfer) {
-        return Lease.fromResponse(stub().completeTransfer(TransferResponse.newBuilder().setNodeId(nodeId).setTransfer(transfer).build()));
+        return completeTransfer(transfer, null);
+    }
+
+    /** Shared-authority completion bound to a verified target restore receipt. */
+    public Lease completeTransfer(Transfer transfer, String checkpointId) {
+        if (checkpointId != null && !CHECKPOINT_ID.matcher(checkpointId).matches()) {
+            throw new IllegalArgumentException("checkpoint ID must be 32 lowercase hex characters");
+        }
+        TransferResponse.Builder request = TransferResponse.newBuilder().setNodeId(nodeId).setTransfer(transfer);
+        if (checkpointId != null) {
+            request.setCheckpointId(checkpointId);
+        }
+        return Lease.fromResponse(stub().completeTransfer(request.build()));
     }
 
     public Lease abortTransfer(Transfer transfer) {

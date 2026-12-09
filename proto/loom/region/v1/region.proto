@@ -27,7 +27,9 @@ service RegionService {
 service CheckpointService {
   rpc PutCheckpoint(PutCheckpointRequest) returns (CheckpointMetadata);
   rpc GetCheckpoint(GetCheckpointRequest) returns (CheckpointPayload);
+  // The target asserts restoration of the exact payload checksum. node_id is the target.
   rpc ConfirmRestored(CheckpointReceiptRequest) returns (CheckpointMetadata);
+  // The local source reads the persisted target receipt. node_id is the source.
   rpc CheckpointStatus(CheckpointReceiptRequest) returns (CheckpointMetadata);
 }
 
@@ -80,11 +82,13 @@ message CheckpointReceiptRequest {
   string node_id = 1;
   string checkpoint_id = 2;
   string source_node_id = 3;
-  // Required when a target sidecar forwards the receipt to its source peer.
+  // Required on the target JVM's loopback call; omitted on the forwarded peer call.
   string source_address = 4;
   Region region = 5;
   uint64 epoch = 6;
   string target_node_id = 7;
+  // Binds the assertion to the immutable bytes returned by GetCheckpoint.
+  string checksum = 8;
 }
 
 message PutCheckpointRequest {
@@ -148,6 +152,9 @@ message TransferRequest {
 message TransferResponse {
   string node_id = 1;
   Transfer transfer = 2;
+  // Required by the source sidecar for CompleteTransfer with shared authority.
+  // The receipt must match this ID, the plan target/Region, and epoch - 1.
+  string checkpoint_id = 3;
 }
 
 message LeaseResponse {

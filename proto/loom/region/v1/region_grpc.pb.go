@@ -447,7 +447,9 @@ const (
 type CheckpointServiceClient interface {
 	PutCheckpoint(ctx context.Context, in *PutCheckpointRequest, opts ...grpc.CallOption) (*CheckpointMetadata, error)
 	GetCheckpoint(ctx context.Context, in *GetCheckpointRequest, opts ...grpc.CallOption) (*CheckpointPayload, error)
+	// The target asserts restoration of the exact payload checksum. node_id is the target.
 	ConfirmRestored(ctx context.Context, in *CheckpointReceiptRequest, opts ...grpc.CallOption) (*CheckpointMetadata, error)
+	// The local source reads the persisted target receipt. node_id is the source.
 	CheckpointStatus(ctx context.Context, in *CheckpointReceiptRequest, opts ...grpc.CallOption) (*CheckpointMetadata, error)
 }
 
@@ -507,7 +509,9 @@ func (c *checkpointServiceClient) CheckpointStatus(ctx context.Context, in *Chec
 type CheckpointServiceServer interface {
 	PutCheckpoint(context.Context, *PutCheckpointRequest) (*CheckpointMetadata, error)
 	GetCheckpoint(context.Context, *GetCheckpointRequest) (*CheckpointPayload, error)
+	// The target asserts restoration of the exact payload checksum. node_id is the target.
 	ConfirmRestored(context.Context, *CheckpointReceiptRequest) (*CheckpointMetadata, error)
+	// The local source reads the persisted target receipt. node_id is the source.
 	CheckpointStatus(context.Context, *CheckpointReceiptRequest) (*CheckpointMetadata, error)
 	mustEmbedUnimplementedCheckpointServiceServer()
 }

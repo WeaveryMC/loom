@@ -10,13 +10,15 @@ import (
 	"github.com/WeaveryMC/loom/internal/persist"
 )
 
-// ConfirmRestored records an idempotent, one-way target receipt after verifying
-// that the exact checkpoint payload is still present and intact.
+// ConfirmRestored records an idempotent, one-way target receipt. The first
+// confirmation verifies that the exact checkpoint payload is present and intact;
+// subsequent calls return the existing receipt without re-reading the payload.
 func (store *Store) ConfirmRestored(ctx context.Context, query Query) (Metadata, Receipt, error) {
 	return store.confirmRestoredAt(ctx, query, time.Now().UTC())
 }
 
 // ConfirmRestoredAt preserves the source receipt timestamp on the target copy.
+// Like ConfirmRestored, it only verifies the payload when creating the receipt.
 func (store *Store) ConfirmRestoredAt(ctx context.Context, query Query, restoredAt time.Time) (Metadata, Receipt, error) {
 	if restoredAt.IsZero() {
 		return Metadata{}, Receipt{}, ErrInvalid
@@ -30,7 +32,7 @@ func (store *Store) confirmRestoredAt(ctx context.Context, query Query, restored
 	if store.lock == nil {
 		return Metadata{}, Receipt{}, errors.New("checkpoint store is closed")
 	}
-	metadata, _, err := store.read(ctx, query)
+	metadata, err := store.readMetadata(ctx, query)
 	if err != nil {
 		return Metadata{}, Receipt{}, err
 	}
@@ -39,6 +41,12 @@ func (store *Store) confirmRestoredAt(ctx context.Context, query Query, restored
 		return metadata, receipt, nil
 	}
 	if !errors.Is(err, ErrNotConfirmed) {
+		return Metadata{}, Receipt{}, err
+	}
+	// Only the first confirmation verifies the payload. An existing valid
+	// receipt is returned even if the payload has since been removed or
+	// corrupted, because the receipt records the verified restore event.
+	if err := store.verifyPayload(ctx, metadata); err != nil {
 		return Metadata{}, Receipt{}, err
 	}
 	receipt = newReceipt(metadata, restoredAt)
