@@ -23,7 +23,7 @@ The checkpoint store uses an exclusive directory lock and atomic no-clobber publ
 
 The shared authority remains metadata-only. It stores no checkpoint bytes, needs no data quorum, and cannot prove that a remote JVM restored data. Source and target must stay in `--allow-worker` through completion; both the source proxy and coordinator recheck target membership. All sidecars in one handoff must use `/loom/checkpoint/0.2.0`. If the source loses its receipt, completion fails closed; repeated target confirmation is idempotent but does not recreate a missing source receipt.
 
-Moonrise commit fencing is being implemented in the sibling ShreddedPaper fork. The required behavior is to discard stale queued writes and to authorize non-stale writes at the `finishWrite` boundary, failing them when the shared authority denies authorization. This server-side path is a required integration gate, not completed evidence.
+Moonrise commit fencing is implemented in the sibling ShreddedPaper fork. At the `finishWrite` boundary, stale queued writes are discarded and non-stale writes require shared-authority authorization; denial fails the write. The default-off, disposable migration probe exercises this path, including `STALE_DISCARDED` for a retired source and `AUTHORIZATION_FAILED` after coordinator shutdown. It is an integration path for this slice, not a general fence around all asynchronous Minecraft storage I/O.
 
 Operational flags and the JVM call sequence are in the [Region control guide](../development/region-control.md).
 
@@ -34,7 +34,7 @@ Operational flags and the JVM call sequence are in the [Region control guide](..
 - The source pauses while the Region is captured, transferred, and restored. Downtime scales with Region size; zero RPO/RTO, automatic failover, and continuous replication are not provided.
 - Immutable checkpoints are never overwritten, so retention and garbage collection are operational work. Loss of the source checkpoint store or source-side receipt fails the handoff closed; a local directory lock does not make either side highly available.
 - A receipt is an authenticated assertion by an allowlisted target, not Byzantine proof that Minecraft executed the restore and commit. Trust remains within the allowlist.
-- The protocol does not by itself make the target ready to tick. Real two-JVM runtime behavior still depends on the ShreddedPaper integration and commit fencing.
+- The protocol does not make an arbitrary target ready to tick. The disposable loopback probe validates one stopped Region under test conditions; behavior outside that Region, public/NAT operation, and production workloads remain unproven.
 
 ## Alternatives
 
@@ -45,6 +45,13 @@ Operational flags and the JVM call sequence are in the [Region control guide](..
 
 ## Verification
 
-Local evidence on 2026-12-09 passed locally: full Go race tests; `go vet` and builds; authenticated libp2p checkpoint transfer, including a regression payload above 4 MiB; a three-process coordinator plus two sidecar test where completion before the target receipt fails and completion after the receipt succeeds; and Java region-client tests.
+Passed local and loopback gates (2026-12-09/10):
 
-Pending gates, not claimed: a full server build and paperclip of the integrated handoff path, a real two-JVM runtime handoff with Moonrise commit fencing, runtime corruption and negative-path tests, and public/NAT transport tests.
+- Full Go race tests, `go vet`, and builds; Java region-client tests.
+- Authenticated libp2p checkpoint transfer, including a regression payload above 4 MiB; a three-process coordinator plus two-sidecar test where completion before the target receipt fails and completion after the receipt succeeds.
+- ShreddedPaper CI run [48399501593](https://github.com/WeaveryMC/ShreddedPaper/actions/runs/48399501593) at commit `f55dcb8`: Apply Patches, Build, and Upload Paperclip jar succeeded. The workflow and Test step failed because the inherited suite reported 114 tests, 107 failed from the known unbound `minecraft:max_health` registry initialization; the `loom-control` tests ran, but this is not an inherited-suite pass.
+- Multiple independent normal two-JVM loopback runs using that paperclip and Loom `21617f2` succeeded. Because this Region-only slice does not migrate level metadata, both disposable worlds must use the same fixed seed; the final runs used `848269240`, and structure NBT remains strict. The runs restored 64 chunks with `fixture_verified=true`, `commit_outcome=COMMITTED`, and `commit_marker_present=true`; source completion reported owner `node-b` at epoch 2; the retired source's `LOOM_MIGRATION_STALE_PROBE` reported `STALE_DISCARDED` with `marker_absent=true`; after coordinator shutdown, `LOOM_MIGRATION_COMMIT_PROBE` reported `AUTHORIZATION_FAILED` with `marker_absent=true` and `authorization_lease_expired=false`.
+- A corruption run with a payload checksum mismatch produced `DATA_LOSS`. The target did not restore, source completion failed because the target receipt was missing, the old-epoch RPC failed stale, and the real source stale probe reported `STALE_DISCARDED` with `marker_absent=true`; no restore, completion, or write success was reported.
+- Earlier attempts exposed defects that were fixed before these runs; earlier or intermediate runs are not claimed as passing.
+
+Remaining gates, not claimed: public/NAT transport behavior, production readiness, continuous WAL or world-store replication, player and plugin migration, automatic failover, zero RPO/RTO, and Byzantine proof. Older single-JVM checkpoint-probe evidence remains historical and is not cross-JVM proof.

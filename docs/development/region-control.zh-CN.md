@@ -121,6 +121,12 @@ receipt 绑定 checkpoint ID、Region、source、target、epoch、payload checks
 
 source 和 target 必须在完成前一直保留在 `--allow-worker` 中。从源白名单移除 target 会阻止状态查询和完成；从目标白名单移除 source 会阻止拉取和新 receipt。coordinator 在完成时也会重新检查 target 成员资格。完成门禁适用于共享权威模式的 `RegionProxy`；本地 `--region-store` 开发路径不是集群交接。同一次交接的所有 sidecar 必须使用 `/loom/checkpoint/0.2.0`，不接受混用 checkpoint 协议版本。
 
+## 验证证据
+
+loopback 一次性 harness 使用由提交 `f55dcb8` 构建的 ShreddedPaper paperclip（CI 运行 [48399501593](https://github.com/WeaveryMC/ShreddedPaper/actions/runs/48399501593)）和 Loom `21617f2`，已通过多次独立正常双 JVM 运行和一次损坏运行。正常运行的恢复结果为 64 个 chunk、`fixture_verified=true`、`commit_outcome=COMMITTED` 和磁盘 marker，源完成报告 owner `node-b`、epoch 2，退役源写入被 `STALE_DISCARDED` 拒绝；coordinator 停止后提交 probe 返回 `AUTHORIZATION_FAILED`、`marker_absent=true` 和 `authorization_lease_expired=false`。损坏运行在 payload checksum 不匹配时产生 `DATA_LOSS`，目标未恢复，源完成因目标 receipt 缺失而失败，旧 epoch RPC 以 stale 失败，真实源陈旧写入被拒绝；没有报告恢复、完成或写入成功。更早的尝试暴露并修复了问题；只声明上述最终运行。最终运行的两个世界使用同一固定 seed，因为本 Region-only 阶段不迁移 level metadata；结构 NBT 仍严格比较。
+
+这些证据仅限本地/loopback。它不证明公网/NAT 行为、生产就绪、持续 WAL、玩家或插件迁移、自动故障转移、零 RPO/RTO 或拜占庭证明。ShreddedPaper 的 Test 步骤仍因继承测试套件失败（114 个测试、107 个已知 `minecraft:max_health` 初始化失败）；`loom-control` 测试任务已运行，Build 和 Upload 成功不代表测试通过。
+
 ## 范围与安全限制
 
 - 每个专用本地存储只有一个 primary 权威。不存在复制、quorum、自动故障转移或 HA；权威停止后，新租约和续期都会失败，已有授权按到期时间失效。协调器停止后，本地 sidecar 也停止新 Region 的代理服务，避免长连接重连尝试跨越协调器重启。
@@ -130,7 +136,7 @@ source 和 target 必须在完成前一直保留在 `--allow-worker` 中。从�
 - 共享权威只处理元数据：不传输 NBT、玩家、实体或方块实体状态，也没有数据恢复路径。checkpoint 字节只在 sidecar 之间传输，不经过权威。
 - checkpoint 交接是计划内、停止源端的操作。它不是持续 WAL/world-store 复制、自动故障转移、玩家或插件迁移，也不承诺零 RPO/RTO。它不提供 NAT 证明，也不提供远程 JVM 已执行恢复和提交的拜占庭证明。
 - checkpoint 存储是本地单写者。目录锁和原子发布不提供共识、复制或 quorum；主机或磁盘丢失会丢失该副本。目标 receipt 是白名单节点做出的经过认证的断言，不是 Minecraft 已执行的证明。
-- 完整服务端集成和真实双 JVM 运行验证仍待完成。Moonrise 提交 fencing 正在 ShreddedPaper 中实现；目标行为是丢弃陈旧的排队写入，并在提交边界对非陈旧写入执行授权，授权失败则写入失败。
+- 已在 loopback 上使用一次性世界和 ShreddedPaper paperclip 执行双 JVM 集成，包括目标恢复、receipt 门禁、提交授权和损坏拒绝。公网/NAT 传输、生产运行、持续 WAL、玩家/插件迁移、自动故障转移、零 RPO/RTO 和拜占庭证明仍未验证。
 - 不是 coordinator 副本、远程管理 API 或共识协议；不得用于在两个 JVM 上 tick 同一个世界，也不适用于生产环境。
 
-共享权威只提供集群范围的租约互斥，不提供世界数据同步。独立 Region 存储无法提供这种互斥；不能让两个 JVM 指向各自的存储，就假定它们能互相排除。checkpoint 路径通过经过认证的目标拉取和恢复 receipt 移动一个已停止的 Region，但集成后的双 JVM 运行和 Moonrise 提交 fencing 尚未验证。在该门禁通过前，不得在两个 JVM 上 tick 同一个世界。Java `LeaseTable` 仍是 tick 前保护，不是 Minecraft 异步存储 I/O 的 fencing。
+共享权威只提供集群范围的租约互斥，不提供世界数据同步。独立 Region 存储无法提供这种互斥；不能让两个 JVM 指向各自的存储，就假定它们能互相排除。checkpoint 路径通过经过认证的目标拉取和恢复 receipt 移动一个已停止的 Region，loopback 一次性 harness 已执行该路径（包括提交边界）。它仍是计划内、停止源端的交接：不是持续复制、自动故障转移、公网/NAT 证明或生产就绪。不得在两个 JVM 上 tick 同一个世界。Java `LeaseTable` 仍是 tick 前保护，不是 Minecraft 异步存储 I/O 的 fencing。
