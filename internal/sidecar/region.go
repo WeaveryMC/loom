@@ -198,7 +198,12 @@ func regionError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, region.ErrStaleEpoch) || errors.Is(err, region.ErrNotOwner) || errors.Is(err, region.ErrLeaseExpired) {
+	if errors.Is(err, region.ErrLeaseExpired) {
+		// Expiry is not proof that the data is stale. Moonrise must retain the
+		// current write instead of discarding it like an old-epoch write.
+		return status.Error(codes.DeadlineExceeded, err.Error())
+	}
+	if errors.Is(err, region.ErrStaleEpoch) || errors.Is(err, region.ErrNotOwner) {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	}
 	log.Printf("region authority operation failed: %v", err)
