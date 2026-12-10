@@ -35,6 +35,8 @@ out/
 logs/
 run/
 world*/
+!/internal/worldstore/
+!/proto/loom/worldstore/
 playerdata/
 *.log
 *.db
