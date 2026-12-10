@@ -257,7 +257,8 @@ func (store *Store) ID() [16]byte {
 // Replaying an identical write in the same (Region, Writer, OperationID) scope
 // returns the original receipt. Reusing the scope with different epoch,
 // coordinates, previous sequence, or payload returns ErrRequestConflict. A stale
-// PreviousSequence returns ErrVersionConflict. Failed calls commit nothing.
+// PreviousSequence returns ErrVersionConflict. Rejections consume no sequence;
+// an interrupted commit or delivery of its receipt may leave an unknown outcome.
 func (store *Store) Append(ctx context.Context, write Write, authorize func() error) (Receipt, error) {
 	if err := write.Validate(); err != nil {
 		return Receipt{}, err
