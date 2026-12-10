@@ -1,0 +1,31 @@
+# ADR 0010: Commit chunk versions to a single-primary journal
+
+**English** | [简体中文](0010-durable-chunk-journal.zh-CN.md)
+
+- Status: Proposed
+- Date: 2026-12-11
+
+## Context
+
+The ordered checkpoint handoff is still useful for moving a stopped Region. Neither it nor the tick guard makes a live chunk save recoverable on another worker. The development blob store writes the update log and its snapshot separately. A remote `AuthorizeWrite` also releases the authority lock before any disk write. Neither supplies a durable acknowledgment tied to current ownership.
+
+## Decision
+
+- Add an opt-in WorldStore that saves complete versions of `CHUNK_DATA`, limited to 4 MiB per version and 8×8-Region coordinates. In this pilot it runs in the same process as the Region lease authority but uses a separate directory. The two stores are paired on disk; the binding rejects an accidental empty replacement or a lease-only restart. Use disposable local directories, not a network share or the deployment coordinator's metadata store.
+- Authenticate workers over a separate `/loom/worldstore/0.1.0` libp2p stream. Reuse the existing Peer-ID allowlist and worker-to-sidecar loopback bridge. There is no development-store fallback. Reads also require the current owner's live lease, but may return a version written at an earlier epoch.
+- Hold the same Region order boundary used for lease transitions while committing. Check the lease again after obtaining the database writer transaction. A write admitted before expiry can finish, but cannot cross the next owner's lease grant. The acknowledgment is a receipt for durable data, not permission for another write.
+- Use a synchronous bbolt transaction to publish the chunk data, Region sequence, the chunk's latest pointer, and a durable operation index together. A request specifies its predecessor version and a stable operation ID. Under a live lease, an exact retry returns its original receipt; changed bytes under the same ID or an incorrect predecessor are refused. A timeout is an unknown outcome, not proof of rollback.
+- On restart, verify data digests, order, and indexes before accepting writes. Missing or corrupt committed state must not become an empty store. The Minecraft pilot uses an explicit console probe in a no-player test world; ordinary tick and save behavior is unchanged.
+
+## Consequences
+
+The journal makes acknowledged versions recoverable after a **process** crash. It does not commit a whole Minecraft tick, player data, entities or POI, or guarantee that disk loss is recoverable. It is not a distributed transaction between the journal and a worker's `.mca` cache. One database writer and a complete integrity scan at startup are deliberate pilot limits; compaction, retention and ordinary-save rollout require separate work and evidence.
+
+## Alternatives
+
+- Authorize remotely and then append locally: rejected because a grant can change between the check and the append.
+- Extend the early JSONL update stream into an acknowledgment log: rejected because its tail, snapshot and deduplication index would not share a commit. Use a transactional engine rather than implementing crash-safe file framing from scratch.
+
+## Verification
+
+Record the Go transaction and authenticated restart tests independently of the ShreddedPaper dual-JVM crash recovery run. Do not infer Minecraft recovery from synthetic payloads.

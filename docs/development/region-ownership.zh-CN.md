@@ -14,7 +14,7 @@ M2 基础实现了 Region 单写者、lease/epoch fencing、tick 边界交接、
 - 目标以 standby 加入，并以 `epoch + 1` 激活。
 - 源完成后进入 follower，旧 owner 和旧 epoch 不能继续写入。
 - 只有目标激活前才能 abort。
-- 检查点和 JSONL 更新日志带 checksum，并原子替换。
+- 快照带 checksum 并原子替换。开发用 JSONL 更新日志单独追加，不能在异常退出后自动重放。独立的持久化区块日志参见 [ADR 0010](../adr/0010-durable-chunk-journal.zh-CN.md)。
 - 缓存仅在 epoch 匹配时有效，所有权变化时失效。
 
 这是单主恢复机制，不是共识协议或零数据丢失保证。
