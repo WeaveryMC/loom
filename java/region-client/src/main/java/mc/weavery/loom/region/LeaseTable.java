@@ -7,6 +7,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Thread-safe local ownership view. This is a guard, not a storage fence. */
 public final class LeaseTable {
@@ -40,6 +41,25 @@ public final class LeaseTable {
 
     public void revoke(RegionId id) {
         leases.remove(id);
+    }
+
+    /**
+     * Applies a renewal only while the expected epoch is still current. A
+     * delayed renewal response must never resurrect a lease that was released,
+     * invalidated, or replaced by a newer epoch while the RPC was in flight.
+     *
+     * @return true when the renewal was applied
+     */
+    public boolean refresh(RegionId id, long epoch, Lease lease) {
+        AtomicBoolean applied = new AtomicBoolean();
+        leases.computeIfPresent(id, (ignored, current) -> {
+            if (current.epoch() != epoch || lease.epoch() != epoch) {
+                return current;
+            }
+            applied.set(true);
+            return lease;
+        });
+        return applied.get();
     }
 
     /** Revoke a stale response without removing an already activated newer epoch. */
