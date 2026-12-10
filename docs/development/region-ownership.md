@@ -4,6 +4,8 @@
 
 The M2 foundation adds single-writer Region ownership, lease/epoch fencing, tick-boundary transfers, durable snapshots, ordered updates, and read-only chunk caching.
 
+This page describes the early development blob store, not live Minecraft NBT or the current ShreddedPaper integration. For the shared authority, immutable checkpoint handoff, and ordinary online tick fencing, see [Region control](region-control.md), [Region checkpoint](region-checkpoint.md), and [ADR 0009](../adr/0009-online-region-tick-fencing.md).
+
 ## Invariants
 
 - A Region has one authoritative owner at a time.
@@ -66,7 +68,6 @@ The read-only `Cache` uses epoch and sequence validation. `Fetch` accepts snapsh
 
 ## Current limits
 
-- No ShreddedPaper/NMS integration yet.
-- No P2P region synchronization protocol yet; transfer files are moved by the operator.
-- No quorum, automatic failover, or zero-RPO guarantee.
-- Production tick scheduling, entity synchronization, and plugin compatibility remain separate work.
+- The development blob store does not provide live Minecraft chunk/entity consistency or a shared world-store.
+- No continuous P2P world-store replication, quorum, automatic failover, or zero-RPO guarantee is provided by this page's protocol.
+- Production tick scheduling, cross-Region entity synchronization, player/plugin migration, NAT operation, and plugin compatibility remain separate work.

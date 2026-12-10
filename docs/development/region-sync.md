@@ -4,6 +4,8 @@
 
 The M2 transport now supports reliable application streams, request half-close, snapshot fetches, and ordered update synchronization.
 
+This is the early development blob-synchronization protocol, not the live Minecraft NBT checkpoint protocol. The current ShreddedPaper integration and `/loom/checkpoint/0.2.0` handoff are documented in [Region control](region-control.md), [Region checkpoint](region-checkpoint.md), and [ADR 0009](../adr/0009-online-region-tick-fencing.md).
+
 ## Protocol
 
 `/loom/region/0.1.0` supports:
@@ -55,7 +57,7 @@ Both `serve` and `fetch` accept repeated `--relay` options and `--hole-punch`, u
 
 ## Current limits
 
-- No ShreddedPaper/NMS integration yet.
+- This development protocol does not itself integrate with ShreddedPaper/NMS or provide live world consistency; current NBT integration is separate.
 - No automatic reconnect or subscription resume yet; `restore` is an explicit operation.
 - No quorum or zero-RPO guarantee.
 - Production tick scheduling, entity synchronization, and plugin compatibility remain separate work.
