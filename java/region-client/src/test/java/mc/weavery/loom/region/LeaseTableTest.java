@@ -35,6 +35,8 @@ class LeaseTableTest {
         table.update(center, lease);
         table.update(center, new Lease(6, "node-a", Lease.State.LEADER, now.plusSeconds(10), 9));
         assertEquals(7, table.snapshot().get(center).epoch());
+        assertEquals(7, table.get(center).epoch());
+        assertNull(table.get(new RegionId("world", 99, 99)));
         table.update(center, new Lease(7, "node-a", Lease.State.STANDBY, now.plusSeconds(30), 10));
         assertFalse(table.canTick(center));
         table.update(center, new Lease(7, "node-a", Lease.State.LEADER, now.plusMillis(900), 10));

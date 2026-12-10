@@ -103,7 +103,7 @@ public final class LeaseCoordinator implements AutoCloseable {
     }
 
     private CompletableFuture<Lease> acquireOne(RegionId region) {
-        Lease current = leases.snapshot().get(region);
+        Lease current = leases.get(region);
         if (current != null) {
             // Another overlapping acquisition may have published this Region while
             // this request was waiting for an earlier Region in its ordered chain.
@@ -193,7 +193,7 @@ public final class LeaseCoordinator implements AutoCloseable {
     /** Called by the tick path when the complete lock footprint is unavailable. */
     public void invalidate(RegionId region) {
         Objects.requireNonNull(region, "region");
-        Lease current = leases.snapshot().get(region);
+        Lease current = leases.get(region);
         if (current != null) {
             leases.revoke(region, current.epoch());
         }
@@ -217,7 +217,7 @@ public final class LeaseCoordinator implements AutoCloseable {
      */
     public CompletableFuture<Void> release(RegionId region) {
         Objects.requireNonNull(region, "region");
-        Lease current = leases.snapshot().get(region);
+        Lease current = leases.get(region);
         if (current == null) {
             return CompletableFuture.completedFuture(null);
         }

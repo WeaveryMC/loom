@@ -87,6 +87,11 @@ public final class LeaseTable {
         return true;
     }
 
+    /** Returns the current local lease for {@code id}, or {@code null} when none is present. */
+    public Lease get(RegionId id) {
+        return leases.get(Objects.requireNonNull(id, "region id"));
+    }
+
     /** Test and observation hook; ownership is still decided by the authority. */
     public Map<RegionId, Lease> snapshot() {
         return Map.copyOf(leases);
