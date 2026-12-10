@@ -14,7 +14,9 @@ import (
 	"github.com/WeaveryMC/loom/internal/authority"
 	"github.com/WeaveryMC/loom/internal/sidecar"
 	"github.com/WeaveryMC/loom/internal/transport"
+	"github.com/WeaveryMC/loom/internal/worldstore"
 	regionv1 "github.com/WeaveryMC/loom/proto/loom/region/v1"
+	worldstorev1 "github.com/WeaveryMC/loom/proto/loom/worldstore/v1"
 	"google.golang.org/grpc"
 )
 
@@ -47,6 +49,7 @@ func (workers workerFlags) Set(value string) error {
 func runRegionAuthority(arguments []string) error {
 	flags := flag.NewFlagSet("serve-region-authority", flag.ContinueOnError)
 	root := flags.String("store", "", "dedicated local directory for Region lease records")
+	journalRoot := flags.String("world-store", "", "separate local directory for the experimental chunk journal")
 	identity := flags.String("identity", ".loom/region-authority.key", "libp2p identity key path")
 	var listen, advertise multiaddrs
 	workers := make(workerFlags)
@@ -68,6 +71,22 @@ func runRegionAuthority(arguments []string) error {
 		return err
 	}
 	defer store.Close()
+	var journal *worldstore.Store
+	var journalID [16]byte
+	if *journalRoot != "" {
+		if err := store.PrepareWorldStoreDirectory(*journalRoot); err != nil {
+			return err
+		}
+		journal, err = worldstore.Open(*journalRoot)
+		if err != nil {
+			return err
+		}
+		defer journal.Close()
+		journalID = journal.ID()
+	}
+	if err := store.BindWorldStore(*journalRoot, journalID); err != nil {
+		return err
+	}
 	service, err := authority.NewService(store)
 	if err != nil {
 		return err
@@ -98,6 +117,25 @@ func runRegionAuthority(arguments []string) error {
 	regionv1.RegisterRegionServiceServer(server, bridge)
 	stopServer := context.AfterFunc(ctx, server.Stop)
 	defer stopServer()
+
+	var dataServer *grpc.Server
+	var dataListener *authority.Listener
+	if journal != nil {
+		dataService, err := sidecar.NewWorldStoreAuthority(service, members, journal)
+		if err != nil {
+			return err
+		}
+		dataListener, err = authority.NewProtocolListener(node, members, sidecar.WorldStoreProtocol)
+		if err != nil {
+			return err
+		}
+		defer dataListener.Close()
+		dataServer = grpc.NewServer(grpc.ConnectionTimeout(5*time.Second), grpc.MaxConcurrentStreams(8),
+			grpc.MaxRecvMsgSize(sidecar.WorldStoreMessageLimit), grpc.MaxSendMsgSize(sidecar.WorldStoreMessageLimit),
+			grpc.WaitForHandlers(true))
+		defer dataServer.Stop()
+		worldstorev1.RegisterWorldStoreServiceServer(dataServer, dataService)
+	}
 	info := struct {
 		NodeID          string   `json:"node_id"`
 		ListenAddresses []string `json:"listen_addresses"`
@@ -105,7 +143,20 @@ func runRegionAuthority(arguments []string) error {
 	if err := writeJSON(info); err != nil {
 		return err
 	}
+	dataResult := make(chan error, 1)
+	if dataServer != nil {
+		go func() {
+			dataResult <- dataServer.Serve(dataListener)
+			server.Stop()
+		}()
+	}
 	err = server.Serve(listener)
+	if dataServer != nil {
+		dataServer.Stop()
+		if dataErr := <-dataResult; dataErr != nil && !errors.Is(dataErr, grpc.ErrServerStopped) {
+			return fmt.Errorf("serve WorldStore: %w", dataErr)
+		}
+	}
 	if ctx.Err() != nil && errors.Is(err, grpc.ErrServerStopped) {
 		return nil
 	}

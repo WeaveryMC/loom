@@ -76,21 +76,50 @@ func (service *Service) Renew(ctx context.Context, nodeID string, id region.ID, 
 	return state.Lease, err
 }
 
-// AuthorizeWrite checks a lease at a storage commit boundary without changing it.
+// AuthorizeWrite checks a lease without granting permission to a later write.
 func (service *Service) AuthorizeWrite(ctx context.Context, nodeID string, id region.ID, epoch uint64) (Lease, error) {
 	if !validActorEpoch(nodeID, epoch) {
 		return Lease{}, ErrInvalidRequest
 	}
-	state, err := service.store.update(ctx, id, func(current record) (record, error) {
-		if err := current.requireLeader(nodeID, epoch); err != nil {
+	state, err := service.store.withRegion(ctx, id, func(current record) (record, error) {
+		if err := service.requireWritable(current, nodeID, epoch); err != nil {
 			return record{}, err
-		}
-		if !service.now().UTC().Before(current.ExpiresAt) {
-			return record{}, region.ErrLeaseExpired
 		}
 		return current, nil
 	})
 	return state.Lease, err
+}
+
+// WithWritableLease holds the Region order boundary until local storage returns.
+// The storage operation must call authorize after acquiring its transaction,
+// before admitting the write; it must not retain authorize or reenter Service.
+func (service *Service) WithWritableLease(ctx context.Context, nodeID string, id region.ID, epoch uint64, use func(authorize func() error) error) error {
+	if !validActorEpoch(nodeID, epoch) || use == nil {
+		return ErrInvalidRequest
+	}
+	_, err := service.store.withRegion(ctx, id, func(current record) (record, error) {
+		authorize := func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return service.requireWritable(current, nodeID, epoch)
+		}
+		if err := authorize(); err != nil {
+			return record{}, err
+		}
+		return current, use(authorize)
+	})
+	return err
+}
+
+func (service *Service) requireWritable(current record, nodeID string, epoch uint64) error {
+	if err := current.requireLeader(nodeID, epoch); err != nil {
+		return err
+	}
+	if !service.now().UTC().Before(current.ExpiresAt) {
+		return region.ErrLeaseExpired
+	}
+	return nil
 }
 
 func (service *Service) Release(ctx context.Context, nodeID string, id region.ID, epoch uint64) (Lease, error) {

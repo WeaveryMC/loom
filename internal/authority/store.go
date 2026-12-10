@@ -47,7 +47,8 @@ func (store *Store) Close() error {
 	return err
 }
 
-func (store *Store) update(ctx context.Context, id region.ID, update func(record) (record, error)) (record, error) {
+// withRegion holds the same order boundary for lease transitions and durable writes.
+func (store *Store) withRegion(ctx context.Context, id region.ID, use func(record) (record, error)) (record, error) {
 	if err := id.Validate(); err != nil {
 		return record{}, err
 	}
@@ -66,30 +67,36 @@ func (store *Store) update(ctx context.Context, id region.ID, update func(record
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return record{}, err
 	}
-	next, err := update(current)
-	if err != nil {
-		return record{}, err
-	}
-	if next.Region != id || next.Epoch < current.Epoch {
-		return record{}, errors.New("Region authority update changed the Region or lowered its epoch")
-	}
-	next.Checksum, err = next.digest()
-	if err != nil {
-		return record{}, err
-	}
-	if next.Checksum == current.Checksum {
-		return current, nil
-	}
-	if err := next.validate(); err != nil {
-		return record{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return record{}, err
-	}
-	if err := persist.WriteJSON(store.path(id), next); err != nil {
-		return record{}, err
-	}
-	return next, nil
+	return use(current)
+}
+
+func (store *Store) update(ctx context.Context, id region.ID, update func(record) (record, error)) (record, error) {
+	return store.withRegion(ctx, id, func(current record) (record, error) {
+		next, err := update(current)
+		if err != nil {
+			return record{}, err
+		}
+		if next.Region != id || next.Epoch < current.Epoch {
+			return record{}, errors.New("Region authority update changed the Region or lowered its epoch")
+		}
+		next.Checksum, err = next.digest()
+		if err != nil {
+			return record{}, err
+		}
+		if next.Checksum == current.Checksum {
+			return current, nil
+		}
+		if err := next.validate(); err != nil {
+			return record{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return record{}, err
+		}
+		if err := persist.WriteJSON(store.path(id), next); err != nil {
+			return record{}, err
+		}
+		return next, nil
+	})
 }
 
 func (store *Store) load(id region.ID) (record, error) {
