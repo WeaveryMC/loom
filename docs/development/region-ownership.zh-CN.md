@@ -4,6 +4,8 @@
 
 M2 基础实现了 Region 单写者、lease/epoch fencing、tick 边界交接、持久化快照、有序更新和只读区块缓存。
 
+本页描述早期 development blob store，不是实时 Minecraft NBT，也不是当前 ShreddedPaper 集成。共享权威、不可变 checkpoint 交接和普通在线 tick fencing 请参阅 [Region 控制桥接](region-control.zh-CN.md)、[Region checkpoint](region-checkpoint.zh-CN.md) 和 [ADR 0009](../adr/0009-online-region-tick-fencing.zh-CN.md)。
+
 ## 不变量
 
 - 每个 Region 同时只有一个权威 owner。
@@ -66,7 +68,6 @@ go run ./cmd/loom-region complete-transfer \
 
 ## 当前限制
 
-- 尚未集成 ShreddedPaper/NMS。
-- 尚未实现 P2P Region 同步协议，迁移文件由操作者传输。
-- 不支持 quorum、自动故障转移或零 RPO。
-- 生产 tick 调度、实体同步和插件兼容是后续独立工作。
+- 早期 development blob store 不提供实时 Minecraft 区块/实体一致性，也不是共享 world-store。
+- 本页协议不提供持续 P2P world-store 复制、quorum、自动故障转移或零 RPO。
+- 生产 tick 调度、跨 Region 实体同步、玩家/插件迁移、NAT 运行和插件兼容仍是后续独立工作。

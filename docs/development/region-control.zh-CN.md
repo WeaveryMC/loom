@@ -125,6 +125,10 @@ source 和 target 必须在完成前一直保留在 `--allow-worker` 中。从�
 
 loopback 一次性 harness 使用由提交 `f55dcb8` 构建的 ShreddedPaper paperclip（CI 运行 [48399501593](https://github.com/WeaveryMC/ShreddedPaper/actions/runs/48399501593)）和 Loom `21617f2`，已通过多次独立正常双 JVM 运行和一次损坏运行。正常运行的恢复结果为 64 个 chunk、`fixture_verified=true`、`commit_outcome=COMMITTED` 和磁盘 marker，源完成报告 owner `node-b`、epoch 2，退役源写入被 `STALE_DISCARDED` 拒绝；coordinator 停止后提交 probe 返回 `AUTHORIZATION_FAILED`、`marker_absent=true` 和 `authorization_lease_expired=false`。损坏运行在 payload checksum 不匹配时产生 `DATA_LOSS`，目标未恢复，源完成因目标 receipt 缺失而失败，旧 epoch RPC 以 stale 失败，真实源陈旧写入被拒绝；没有报告恢复、完成或写入成功。更早的尝试暴露并修复了问题；只声明上述最终运行。最终运行的两个世界使用同一固定 seed，因为本 Region-only 阶段不迁移 level metadata；结构 NBT 仍严格比较。
 
+随后使用 `85a859b` paperclip 的回归还通过了 A→B→A→B：epoch 依次为 2、3、4，owner 交替，每个目标均恢复 64 个 chunk 并产生真实提交 marker，checkpoint checksum 匹配，每个退休源的写入均被 stale 拒绝。对应的损坏运行再次以 `DATA_LOSS` 拒绝 payload，没有恢复 receipt 或源完成，并拒绝了真实的源 stale 写入。
+
+提交 `80f3cd9`（CI [48572305237](https://github.com/WeaveryMC/ShreddedPaper/actions/runs/48572305237)）上的在线不重叠 tick runner 匹配了 Region 100,100 与 104,100 的 24 组 post-admission tick，通过双进程屏障确认重叠，两个节点均在 epoch 1 延长 expiry，竞争和未分配 Region 被拒绝且没有 chunk-system crash，并在 sidecar/coordinator 故障后产生真实的 `AUTHORIZATION_FAILED/REGION_CLOSED` Moonrise 结果且没有磁盘 marker。继承套件为 147 个测试、107 个已知失败，没有 Loom focused 测试失败。cleanup 返回 0。
+
 这些证据仅限本地/loopback。它不证明公网/NAT 行为、生产就绪、持续 WAL、玩家或插件迁移、自动故障转移、零 RPO/RTO 或拜占庭证明。ShreddedPaper 的 Test 步骤仍因继承测试套件失败（114 个测试、107 个已知 `minecraft:max_health` 初始化失败）；`loom-control` 测试任务已运行，Build 和 Upload 成功不代表测试通过。
 
 ## 范围与安全限制
@@ -137,6 +141,6 @@ loopback 一次性 harness 使用由提交 `f55dcb8` 构建的 ShreddedPaper pap
 - checkpoint 交接是计划内、停止源端的操作。它不是持续 WAL/world-store 复制、自动故障转移、玩家或插件迁移，也不承诺零 RPO/RTO。它不提供 NAT 证明，也不提供远程 JVM 已执行恢复和提交的拜占庭证明。
 - checkpoint 存储是本地单写者。目录锁和原子发布不提供共识、复制或 quorum；主机或磁盘丢失会丢失该副本。目标 receipt 是白名单节点做出的经过认证的断言，不是 Minecraft 已执行的证明。
 - 已在 loopback 上使用一次性世界和 ShreddedPaper paperclip 执行双 JVM 集成，包括目标恢复、receipt 门禁、提交授权和损坏拒绝。公网/NAT 传输、生产运行、持续 WAL、玩家/插件迁移、自动故障转移、零 RPO/RTO 和拜占庭证明仍未验证。
-- 不是 coordinator 副本、远程管理 API 或共识协议；不得用于在两个 JVM 上 tick 同一个世界，也不适用于生产环境。
+- 不是 coordinator 副本、远程管理 API 或共识协议。只有不重叠的 Region footprint 可以并发 tick；不支持并发 tick 同一 Region 或重叠 footprint，本原型也不适用于生产环境。
 
-共享权威只提供集群范围的租约互斥，不提供世界数据同步。独立 Region 存储无法提供这种互斥；不能让两个 JVM 指向各自的存储，就假定它们能互相排除。checkpoint 路径通过经过认证的目标拉取和恢复 receipt 移动一个已停止的 Region，loopback 一次性 harness 已执行该路径（包括提交边界）。它仍是计划内、停止源端的交接：不是持续复制、自动故障转移、公网/NAT 证明或生产就绪。不得在两个 JVM 上 tick 同一个世界。Java `LeaseTable` 仍是 tick 前保护，不是 Minecraft 异步存储 I/O 的 fencing。
+共享权威只提供集群范围的租约互斥，不提供世界数据同步。独立 Region 存储无法提供这种互斥；不能让两个 JVM 指向各自的存储，就假定它们能互相排除。checkpoint 路径通过经过认证的目标拉取和恢复 receipt 移动一个已停止的 Region，loopback 一次性 harness 已执行该路径（包括提交边界）。普通在线 tick 使用同一权威，并通过完整 footprint、runtime 自己的 authorizer、close generation 和 tick 固定 epoch 在 Moonrise 提交边界实施 fencing。它仍不是持续复制、自动故障转移、公网/NAT 证明或生产就绪。独立世界目录不会因此成为共享 world-store，也不提供跨 Region 实体、玩家、level metadata 或插件一致性。

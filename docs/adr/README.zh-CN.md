@@ -14,5 +14,6 @@ ADR 记录 Loom 做出重大决策的原因。内容保持简短，并链接实�
 | [0006](0006-optional-availability-profiles.zh-CN.md) | 支持单主和多副本可用性配置 | Accepted |
 | [0007](0007-gpl-v3-license.zh-CN.md) | 主仓库和服务端 fork 使用 GPL-3.0 | Accepted |
 | [0008](0008-ordered-checkpoint-handoff.zh-CN.md) | 通过不可变 checkpoint 和恢复回执实现有序双 JVM Region 交接 | Accepted |
+| [0009](0009-online-region-tick-fencing.zh-CN.md) | 使用原子租约和 epoch 保护普通在线 Region tick | Accepted |
 
 新 ADR 应包含背景、决策、影响、替代方案和验证方式。被替换的决策标记为 superseded，并链接替代它的 ADR。

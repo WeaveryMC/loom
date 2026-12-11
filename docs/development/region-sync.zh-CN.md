@@ -4,6 +4,8 @@
 
 M2 传输现在支持可靠的应用层 stream、请求半关闭、快照拉取和有序增量同步。
 
+本页描述早期 development blob 同步协议，不是实时 Minecraft NBT checkpoint 协议。当前 ShreddedPaper 集成和 `/loom/checkpoint/0.2.0` 交接请参阅 [Region 控制桥接](region-control.zh-CN.md)、[Region checkpoint](region-checkpoint.zh-CN.md) 和 [ADR 0009](../adr/0009-online-region-tick-fencing.zh-CN.md)。
+
 ## 协议
 
 `/loom/region/0.1.0` 支持：
@@ -55,7 +57,7 @@ go run ./cmd/loom-region-sync restore \
 
 ## 当前限制
 
-- 尚未集成 ShreddedPaper/NMS。
+- 本 development 协议本身不集成 ShreddedPaper/NMS，也不提供实时世界一致性；当前 NBT 集成是独立实现。
 - 尚未实现自动重连和订阅恢复；`restore` 是显式操作。
 - 不支持 quorum 或零 RPO。
 - 生产 tick 调度、实体同步和插件兼容是后续独立工作。

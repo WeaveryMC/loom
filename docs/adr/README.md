@@ -14,5 +14,6 @@ ADRs record why Loom made significant decisions. Keep them short and link implem
 | [0006](0006-optional-availability-profiles.md) | Support single-primary and replicated availability profiles | Accepted |
 | [0007](0007-gpl-v3-license.md) | License the main repository and server fork under GPL-3.0 | Accepted |
 | [0008](0008-ordered-checkpoint-handoff.md) | Order a two-JVM Region handoff through immutable checkpoints and restore receipts | Accepted |
+| [0009](0009-online-region-tick-fencing.md) | Fence ordinary online Region ticks with atomic leases and epochs | Accepted |
 
 New ADRs should include context, decision, consequences, alternatives, and verification. Mark replaced decisions as superseded and link their replacements.

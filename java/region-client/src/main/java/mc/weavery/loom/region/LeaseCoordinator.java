@@ -3,64 +3,146 @@ package mc.weavery.loom.region;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Keeps a local lease table current without performing network I/O on ticks. */
+/**
+ * Keeps the local lease table current without performing network I/O on ticks.
+ *
+ * <p>A footprint acquisition is transactional. Every Region that is missing from
+ * {@link LeaseTable} is acquired in deterministic order, and the completed grants
+ * are published only after every Region in the request succeeded. A partial
+ * failure therefore leaves no partially usable footprint in the table and never
+ * makes partially acquired leases eligible for background renewal. Concurrent
+ * callers for the same footprint share one acquisition, and Regions already in
+ * the table are not acquired again.</p>
+ */
 public final class LeaseCoordinator implements AutoCloseable {
+    private static final Comparator<RegionId> REGION_ORDER = Comparator
+            .comparing(RegionId::world)
+            .thenComparingInt(RegionId::x)
+            .thenComparingInt(RegionId::z);
+    private static final Duration RENEWAL_MARGIN = Duration.ofSeconds(2);
+    private static final long SHUTDOWN_WAIT_SECONDS = 10;
+
     private final RegionControlClient client;
     private final LeaseTable leases;
     private final ExecutorService ioExecutor;
     private final ScheduledExecutorService renewalExecutor;
-    private final ConcurrentHashMap<RegionId, CompletableFuture<Void>> pending = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<RegionId, CompletableFuture<Lease>> pendingAcquisitions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Set<RegionId>, CompletableFuture<Void>> pendingFootprints = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<RegionId, CompletableFuture<Void>> pendingRenewals = new ConcurrentHashMap<>();
+    private final Object lifecycle = new Object();
     private final AtomicBoolean closed = new AtomicBoolean();
 
     public LeaseCoordinator(RegionControlClient client, LeaseTable leases, Duration renewalInterval) {
         if (renewalInterval.isNegative() || renewalInterval.isZero()) {
             throw new IllegalArgumentException("renewal interval must be positive");
         }
-        this.client = client;
-        this.leases = leases;
+        this.client = Objects.requireNonNull(client);
+        this.leases = Objects.requireNonNull(leases);
         this.ioExecutor = Executors.newCachedThreadPool(runnable -> daemon(runnable, "loom-region-io"));
         this.renewalExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> daemon(runnable, "loom-region-renewal"));
         renewalExecutor.scheduleWithFixedDelay(this::renewDueLeases,
                 renewalInterval.toMillis(), renewalInterval.toMillis(), TimeUnit.MILLISECONDS);
     }
 
-    /** Coalesces concurrent callers; no retry loop spins on a tick thread. */
+    /**
+     * Acquires every requested Region that is absent from the lease table. Grants
+     * are published together only after the complete request succeeds, so a
+     * failure cannot leave a partial footprint behind. The returned future may be
+     * cancelled without cancelling an acquisition shared with another caller.
+     */
     public CompletableFuture<Void> acquire(Set<RegionId> regions) {
+        Objects.requireNonNull(regions, "regions");
         if (closed.get()) {
             return CompletableFuture.failedFuture(new IllegalStateException("lease coordinator is closed"));
         }
-        List<CompletableFuture<Void>> futures = new ArrayList<>(regions.size());
-        for (RegionId region : regions) {
-            futures.add(pending.computeIfAbsent(region, this::startAcquire));
+        Set<RegionId> requested = Set.copyOf(regions);
+        if (requested.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
         }
-        return CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
+        CompletableFuture<Void> shared = pendingFootprints.computeIfAbsent(requested, this::startFootprintAcquire);
+        shared.whenComplete((ignored, error) -> pendingFootprints.remove(requested, shared));
+        return shared.copy();
     }
 
-    private CompletableFuture<Void> startAcquire(RegionId region) {
-        return CompletableFuture.runAsync(() -> {
-            try {
+    private CompletableFuture<Void> startFootprintAcquire(Set<RegionId> requested) {
+        List<RegionId> missing = missingRegions(requested);
+        if (missing.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        List<Grant> grants = new ArrayList<>(missing.size());
+        CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
+        for (RegionId region : missing) {
+            // Strictly sequential RPCs keep the authority-facing acquisition
+            // order identical to the deterministic order above.
+            chain = chain.thenCompose(ignored -> acquireOne(region)
+                    .thenAccept(lease -> grants.add(new Grant(region, lease))));
+        }
+        return chain.thenRun(() -> publish(grants));
+    }
+
+    private List<RegionId> missingRegions(Set<RegionId> requested) {
+        Set<RegionId> held = leases.regions();
+        return requested.stream()
+                .filter(region -> !held.contains(region))
+                .sorted(REGION_ORDER)
+                .toList();
+    }
+
+    private CompletableFuture<Lease> acquireOne(RegionId region) {
+        Lease current = leases.get(region);
+        if (current != null) {
+            // Another overlapping acquisition may have published this Region while
+            // this request was waiting for an earlier Region in its ordered chain.
+            return CompletableFuture.completedFuture(current);
+        }
+        return pendingAcquisitions.computeIfAbsent(region, this::startAcquire);
+    }
+
+    private CompletableFuture<Lease> startAcquire(RegionId region) {
+        CompletableFuture<Lease> launched;
+        try {
+            launched = CompletableFuture.supplyAsync(() -> {
                 if (closed.get()) {
                     throw new IllegalStateException("lease coordinator is closed");
                 }
-                Lease lease = client.acquire(region);
-                if (!closed.get()) {
-                    leases.update(region, lease);
-                }
-            } finally {
-                pending.remove(region);
+                return client.acquire(region);
+            }, ioExecutor);
+        } catch (RejectedExecutionException exception) {
+            return CompletableFuture.failedFuture(exception);
+        }
+        CompletableFuture<Lease> future = launched;
+        future.whenComplete((lease, error) -> pendingAcquisitions.remove(region, future));
+        return future;
+    }
+
+    private void publish(List<Grant> grants) {
+        synchronized (lifecycle) {
+            if (closed.get()) {
+                throw new IllegalStateException("lease coordinator is closed");
             }
-        }, ioExecutor);
+            // All grants are committed only after the complete ordered request
+            // succeeded. A failed request never reaches this method, so no rollback
+            // window and no partially renewable footprint exists. Holding the
+            // lifecycle lock keeps shutdown from observing or causing a partial
+            // publication.
+            for (Grant grant : grants) {
+                leases.update(grant.region(), grant.lease());
+            }
+        }
     }
 
     private void renewDueLeases() {
@@ -69,56 +151,125 @@ public final class LeaseCoordinator implements AutoCloseable {
         }
         Instant now = Instant.now();
         for (var entry : leases.snapshot().entrySet()) {
-            if (entry.getValue().expiresAt().isAfter(now.plus(Duration.ofSeconds(2)))) {
+            Lease lease = entry.getValue();
+            if (lease.expiresAt().isAfter(now.plus(RENEWAL_MARGIN))) {
                 continue;
             }
             // Keep a still-valid lease while renewing in the background. Its
             // existing expiry remains authoritative; a slow sidecar must not
             // create a self-inflicted gap before the lease actually expires.
             RegionId region = entry.getKey();
-            long epoch = entry.getValue().epoch();
-            pending.computeIfAbsent(region, ignored -> CompletableFuture.runAsync(() -> {
+            long epoch = lease.epoch();
+            pendingRenewals.computeIfAbsent(region, ignored -> startRenewal(region, epoch));
+        }
+    }
+
+    private CompletableFuture<Void> startRenewal(RegionId region, long epoch) {
+        CompletableFuture<Void> launched;
+        try {
+            launched = CompletableFuture.runAsync(() -> {
                 try {
                     Lease renewed = client.renew(region, epoch);
-                    if (!closed.get()) {
-                        leases.update(region, renewed);
+                    if (renewed.epoch() != epoch) {
+                        throw new IllegalStateException("authority changed the epoch during renewal");
                     }
+                    // A release or a newer ownership response may have replaced this
+                    // entry while the RPC was in flight. Never resurrect a lease that
+                    // is no longer current.
+                    leases.refresh(region, epoch, renewed);
                 } catch (RuntimeException exception) {
                     leases.revoke(region, epoch);
                     throw new CompletionException(exception);
-                } finally {
-                    pending.remove(region);
                 }
-            }, ioExecutor).whenComplete((result, error) -> {
-                if (error != null) {
-                    leases.revoke(region, epoch);
-                }
-            }));
+            }, ioExecutor);
+        } catch (RejectedExecutionException exception) {
+            launched = CompletableFuture.failedFuture(exception);
         }
+        CompletableFuture<Void> future = launched;
+        future.whenComplete((ignored, error) -> pendingRenewals.remove(region, future));
+        return future;
     }
 
     /** Called by the tick path when the complete lock footprint is unavailable. */
     public void invalidate(RegionId region) {
-        leases.revoke(region);
+        Objects.requireNonNull(region, "region");
+        Lease current = leases.get(region);
+        if (current != null) {
+            leases.revoke(region, current.epoch());
+        }
+    }
+
+    /** Revokes only the named epoch, preserving an already activated newer ownership. */
+    public void invalidate(RegionId region, long epoch) {
+        Objects.requireNonNull(region, "region");
+        if (epoch <= 0) {
+            throw new IllegalArgumentException("epoch must be positive");
+        }
+        leases.revoke(region, epoch);
+    }
+
+    /**
+     * Stops local writes for the current lease and asks the authority to release
+     * it. Local invalidation happens before the RPC and does not depend on its
+     * outcome. A shared authority keeps the old expiry as a drain window, so a
+     * successful release does not make the Region immediately acquirable
+     * elsewhere; the returned future reports only the authority notification.
+     */
+    public CompletableFuture<Void> release(RegionId region) {
+        Objects.requireNonNull(region, "region");
+        Lease current = leases.get(region);
+        if (current == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return release(region, current.epoch());
+    }
+
+    /** Epoch-aware variant for a drain path that already captured the lease. */
+    public CompletableFuture<Void> release(RegionId region, long epoch) {
+        Objects.requireNonNull(region, "region");
+        if (epoch <= 0) {
+            throw new IllegalArgumentException("epoch must be positive");
+        }
+        leases.revoke(region, epoch);
+        if (closed.get()) {
+            return CompletableFuture.failedFuture(new IllegalStateException("lease coordinator is closed"));
+        }
+        try {
+            return CompletableFuture.runAsync(() -> {
+                try {
+                    client.release(region, epoch);
+                } catch (RuntimeException exception) {
+                    throw new CompletionException(exception);
+                }
+            }, ioExecutor);
+        } catch (RejectedExecutionException exception) {
+            return CompletableFuture.failedFuture(exception);
+        }
     }
 
     @Override
     public void close() {
-        if (!closed.compareAndSet(false, true)) {
-            return;
+        synchronized (lifecycle) {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
         }
         renewalExecutor.shutdownNow();
-        ioExecutor.shutdown();
-        pending.values().forEach(future -> future.cancel(true));
+        pendingAcquisitions.values().forEach(future -> future.cancel(true));
+        pendingRenewals.values().forEach(future -> future.cancel(true));
+        pendingFootprints.values().forEach(future -> future.cancel(true));
+        ioExecutor.shutdownNow();
         try {
-            if (!ioExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
+            client.close();
+        } finally {
+            try {
+                if (!ioExecutor.awaitTermination(SHUTDOWN_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                    ioExecutor.shutdownNow();
+                }
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
                 ioExecutor.shutdownNow();
             }
-        } catch (InterruptedException exception) {
-            Thread.currentThread().interrupt();
-            ioExecutor.shutdownNow();
-        } finally {
-            client.close();
         }
     }
 
@@ -126,5 +277,8 @@ public final class LeaseCoordinator implements AutoCloseable {
         Thread thread = new Thread(runnable, name);
         thread.setDaemon(true);
         return thread;
+    }
+
+    private record Grant(RegionId region, Lease lease) {
     }
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -595,4 +596,318 @@ func TestDuplicatePrimaryStoreLockIsRejected(t *testing.T) {
 		t.Fatalf("expected lock to be released on close: %v", err)
 	}
 	defer reopened.Close()
+}
+
+// testFootprint mirrors the JVM tick footprint: every Region a center Region
+// tick may mutate. The centers 100/100 and 104/100 leave an unowned column at
+// X=102 between their disjoint 3x3 sets.
+func testFootprint(centerX, centerZ int) []region.ID {
+	ids := make([]region.ID, 0, 9)
+	for x := centerX - 1; x <= centerX+1; x++ {
+		for z := centerZ - 1; z <= centerZ+1; z++ {
+			ids = append(ids, region.ID{World: "minecraft:overworld", X: x, Z: z})
+		}
+	}
+	return ids
+}
+
+func acquireTestFootprint(t *testing.T, ctx context.Context, service *Service, nodeID string, ids []region.ID, duration time.Duration) map[region.ID]Lease {
+	t.Helper()
+	leases := make(map[region.ID]Lease, len(ids))
+	for _, id := range ids {
+		lease, err := service.Acquire(ctx, nodeID, id, duration)
+		if err != nil {
+			t.Fatalf("acquire %s for %s: %v", id, nodeID, err)
+		}
+		leases[id] = lease
+	}
+	return leases
+}
+
+func countTestAuthorityRecords(t *testing.T, root string) int {
+	t.Helper()
+	count := 0
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() && entry.Name() == "authority.json" {
+			count++
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+func checkTestEpochFenced(t *testing.T, ctx context.Context, service *Service, id region.ID, nodeID string, epoch uint64) {
+	t.Helper()
+	if _, err := service.Renew(ctx, nodeID, id, epoch, time.Second); !errors.Is(err, region.ErrStaleEpoch) {
+		t.Fatalf("%s renewed fenced epoch %d of %s: got %v, want %v", nodeID, epoch, id, err, region.ErrStaleEpoch)
+	}
+	if _, err := service.AuthorizeWrite(ctx, nodeID, id, epoch); !errors.Is(err, region.ErrStaleEpoch) {
+		t.Fatalf("%s wrote with fenced epoch %d of %s: got %v, want %v", nodeID, epoch, id, err, region.ErrStaleEpoch)
+	}
+}
+
+func TestDisjointFootprintsHaveExclusiveIndependentRecords(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	store, service := openTestAuthority(t, t.TempDir(), &now)
+	left := testFootprint(100, 100)
+	right := testFootprint(104, 100)
+	const leftOwner, rightOwner = "node-a", "node-b"
+	leftDuration, rightDuration := time.Minute, 2*time.Minute
+
+	all := make([]region.ID, 0, len(left)+len(right))
+	distinct := make(map[region.ID]struct{}, len(left)+len(right))
+	for _, ids := range [][]region.ID{left, right} {
+		for _, id := range ids {
+			if _, exists := distinct[id]; exists {
+				t.Fatalf("fixture footprints overlap at %s", id)
+			}
+			distinct[id] = struct{}{}
+			all = append(all, id)
+		}
+	}
+	if len(distinct) != 18 {
+		t.Fatalf("expected 18 independent Regions, got %d", len(distinct))
+	}
+
+	leftLeases := acquireTestFootprint(t, ctx, service, leftOwner, left, leftDuration)
+	rightLeases := acquireTestFootprint(t, ctx, service, rightOwner, right, rightDuration)
+	for _, side := range []struct {
+		ids      []region.ID
+		leases   map[region.ID]Lease
+		owner    string
+		duration time.Duration
+	}{
+		{ids: left, leases: leftLeases, owner: leftOwner, duration: leftDuration},
+		{ids: right, leases: rightLeases, owner: rightOwner, duration: rightDuration},
+	} {
+		for _, id := range side.ids {
+			lease := side.leases[id]
+			if lease.Epoch != 1 || lease.Owner != side.owner || lease.State != region.Leader ||
+				!lease.ExpiresAt.Equal(now.Add(side.duration)) {
+				t.Fatalf("unexpected lease for %s: %+v", id, lease)
+			}
+		}
+	}
+
+	paths := make(map[string]region.ID, len(all))
+	for _, id := range all {
+		path := store.path(id)
+		if previous, exists := paths[path]; exists {
+			t.Fatalf("Regions %s and %s share authority path %s", previous, id, path)
+		}
+		paths[path] = id
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("missing authority record for %s: %v", id, err)
+		}
+	}
+	if count := countTestAuthorityRecords(t, store.root); count != 18 {
+		t.Fatalf("expected 18 authority records, got %d", count)
+	}
+
+	// A live lease stays exclusive even when the competing acquisition comes
+	// from an adjacent footprint.
+	for _, id := range left {
+		if _, err := service.Acquire(ctx, rightOwner, id, time.Minute); !errors.Is(err, region.ErrNotOwner) {
+			t.Fatalf("%s acquired overlapping Region %s: got %v, want %v", rightOwner, id, err, region.ErrNotOwner)
+		}
+	}
+	for _, id := range right {
+		if _, err := service.Acquire(ctx, leftOwner, id, time.Minute); !errors.Is(err, region.ErrNotOwner) {
+			t.Fatalf("%s acquired overlapping Region %s: got %v, want %v", leftOwner, id, err, region.ErrNotOwner)
+		}
+	}
+	// A third footprint centered at 102/100 overlaps both owners at X=101 and
+	// X=103. Its held Regions must reject the newcomer without disturbing the
+	// existing records; X=102 remains an independent, free record.
+	for _, id := range testFootprint(102, 100) {
+		if _, held := distinct[id]; !held {
+			continue
+		}
+		if _, err := service.Acquire(ctx, "node-c", id, time.Minute); !errors.Is(err, region.ErrNotOwner) {
+			t.Fatalf("node-c acquired held Region %s: got %v, want %v", id, err, region.ErrNotOwner)
+		}
+	}
+	for _, side := range []struct {
+		ids      []region.ID
+		owner    string
+		duration time.Duration
+	}{
+		{ids: left, owner: leftOwner, duration: leftDuration},
+		{ids: right, owner: rightOwner, duration: rightDuration},
+	} {
+		for _, id := range side.ids {
+			state, err := store.load(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.Epoch != 1 || state.Owner != side.owner || state.State != region.Leader ||
+				!state.ExpiresAt.Equal(now.Add(side.duration)) || state.Handoff != nil {
+				t.Fatalf("rejected overlapping acquisitions changed %s: %+v", id, state)
+			}
+		}
+	}
+}
+
+func TestRepeatedHandoffAlternatesOwnersWithMonotonicEpochs(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	_, service := openTestAuthority(t, t.TempDir(), &now)
+	id := testRegionID()
+
+	initial, err := service.Acquire(ctx, "node-a", id, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if initial.Epoch != 1 || initial.Owner != "node-a" || initial.State != region.Leader {
+		t.Fatalf("unexpected initial lease: %+v", initial)
+	}
+	lease := initial
+	legs := []struct {
+		source   string
+		target   string
+		duration time.Duration
+	}{
+		{source: "node-a", target: "node-b", duration: 90 * time.Second},
+		{source: "node-b", target: "node-a", duration: 2 * time.Minute},
+		{source: "node-a", target: "node-b", duration: time.Minute},
+	}
+	for index, leg := range legs {
+		// The fake clock advances through the same persisted drain boundary a
+		// wall-clock authority would enforce, without a slow test.
+		now = now.Add(10 * time.Second)
+		oldEpoch := lease.Epoch
+		oldExpiry := lease.ExpiresAt
+		wantEpoch := oldEpoch + 1
+
+		prepared, err := service.Prepare(ctx, leg.source, id, oldEpoch, leg.target, leg.duration)
+		if err != nil {
+			t.Fatalf("leg %d prepare %s -> %s: %v", index, leg.source, leg.target, err)
+		}
+		if prepared.Epoch != wantEpoch || prepared.Source != leg.source || prepared.Target != leg.target ||
+			prepared.Activated || !prepared.DrainUntil.Equal(oldExpiry) {
+			t.Fatalf("leg %d unexpected prepared plan: %+v", index, prepared)
+		}
+
+		// Prepare advances the persisted epoch immediately, so both the old
+		// source epoch and the unactivated target epoch are fenced.
+		checkTestEpochFenced(t, ctx, service, id, leg.source, oldEpoch)
+		if _, err := service.Renew(ctx, leg.source, id, wantEpoch, time.Minute); !errors.Is(err, region.ErrNotOwner) {
+			t.Fatalf("leg %d source renewed a migrating lease: %v", index, err)
+		}
+		if _, err := service.AuthorizeWrite(ctx, leg.source, id, wantEpoch); !errors.Is(err, region.ErrNotOwner) {
+			t.Fatalf("leg %d source wrote a migrating lease: %v", index, err)
+		}
+		if _, err := service.Renew(ctx, leg.target, id, wantEpoch, time.Minute); !errors.Is(err, region.ErrNotOwner) {
+			t.Fatalf("leg %d target renewed before activation: %v", index, err)
+		}
+		if _, err := service.AuthorizeWrite(ctx, leg.target, id, wantEpoch); !errors.Is(err, region.ErrNotOwner) {
+			t.Fatalf("leg %d target wrote before activation: %v", index, err)
+		}
+		if _, err := service.Acquire(ctx, leg.source, id, time.Minute); !errors.Is(err, ErrMigrationRequired) {
+			t.Fatalf("leg %d source reacquired a migrating Region: %v", index, err)
+		}
+		if _, err := service.Acquire(ctx, leg.target, id, time.Minute); !errors.Is(err, ErrMigrationRequired) {
+			t.Fatalf("leg %d target acquired a migrating Region: %v", index, err)
+		}
+
+		if _, err := service.Join(ctx, leg.source, prepared); !errors.Is(err, region.ErrNotOwner) {
+			t.Fatalf("leg %d source joined its own handoff: %v", index, err)
+		}
+		joined, err := service.Join(ctx, leg.target, prepared)
+		if err != nil {
+			t.Fatalf("leg %d join %s: %v", index, leg.target, err)
+		}
+		if joined.Epoch != wantEpoch || joined.Source != leg.source || joined.Target != leg.target ||
+			joined.Activated || !joined.DrainUntil.Equal(oldExpiry) {
+			t.Fatalf("leg %d unexpected joined plan: %+v", index, joined)
+		}
+
+		now = prepared.DrainUntil.Add(-time.Nanosecond)
+		if _, err := service.Activate(ctx, leg.target, joined); !errors.Is(err, ErrLeaseDraining) {
+			t.Fatalf("leg %d activated before drain: %v", index, err)
+		}
+		now = prepared.DrainUntil
+		activated, err := service.Activate(ctx, leg.target, joined)
+		if err != nil {
+			t.Fatalf("leg %d activate %s: %v", index, leg.target, err)
+		}
+		if !activated.Activated || activated.Epoch != wantEpoch || activated.Source != leg.source ||
+			activated.Target != leg.target || !activated.DrainUntil.Equal(oldExpiry) {
+			t.Fatalf("leg %d unexpected activated plan: %+v", index, activated)
+		}
+
+		// Activation fences every older epoch for both workers while granting
+		// the target epoch to the new owner only after the drain deadline.
+		checkTestEpochFenced(t, ctx, service, id, leg.source, oldEpoch)
+		checkTestEpochFenced(t, ctx, service, id, leg.target, oldEpoch)
+		if _, err := service.Renew(ctx, leg.source, id, wantEpoch, time.Second); !errors.Is(err, region.ErrNotOwner) {
+			t.Fatalf("leg %d old source renewed the target epoch: %v", index, err)
+		}
+		if _, err := service.AuthorizeWrite(ctx, leg.source, id, wantEpoch); !errors.Is(err, region.ErrNotOwner) {
+			t.Fatalf("leg %d old source wrote the target epoch: %v", index, err)
+		}
+		authorized, err := service.AuthorizeWrite(ctx, leg.target, id, wantEpoch)
+		if err != nil {
+			t.Fatalf("leg %d target wrote the activated epoch: %v", index, err)
+		}
+		if authorized.Epoch != wantEpoch || authorized.Owner != leg.target || authorized.State != region.Leader {
+			t.Fatalf("leg %d unexpected authorized lease: %+v", index, authorized)
+		}
+		renewed, err := service.Renew(ctx, leg.target, id, wantEpoch, time.Second)
+		if err != nil {
+			t.Fatalf("leg %d target renewed the activated epoch: %v", index, err)
+		}
+		if renewed.Epoch != wantEpoch || renewed.Owner != leg.target || renewed.State != region.Leader {
+			t.Fatalf("leg %d unexpected target lease: %+v", index, renewed)
+		}
+		if _, err := service.Acquire(ctx, leg.source, id, time.Minute); !errors.Is(err, region.ErrNotOwner) {
+			t.Fatalf("leg %d old source acquired the active lease: %v", index, err)
+		}
+		retry, err := service.Acquire(ctx, leg.target, id, time.Minute)
+		if err != nil {
+			t.Fatalf("leg %d target acquire retry: %v", index, err)
+		}
+		if retry.Epoch != wantEpoch || retry.Owner != leg.target || !retry.ExpiresAt.Equal(renewed.ExpiresAt) {
+			t.Fatalf("leg %d acquire retry changed the lease: %+v", index, retry)
+		}
+
+		if _, err := service.Complete(ctx, leg.target, activated); !errors.Is(err, region.ErrNotOwner) {
+			t.Fatalf("leg %d target completed its own handoff: %v", index, err)
+		}
+		completed, err := service.Complete(ctx, leg.source, activated)
+		if err != nil {
+			t.Fatalf("leg %d complete by %s: %v", index, leg.source, err)
+		}
+		if completed.Epoch != wantEpoch || completed.Owner != leg.target ||
+			completed.State != region.Leader || !completed.ExpiresAt.Equal(renewed.ExpiresAt) {
+			t.Fatalf("leg %d unexpected completed lease: %+v", index, completed)
+		}
+		if _, err := service.Complete(ctx, leg.source, activated); !errors.Is(err, ErrMigrationRequired) {
+			t.Fatalf("leg %d completion replay was accepted: %v", index, err)
+		}
+		// Completion keeps the old epoch fenced and the new owner writable.
+		checkTestEpochFenced(t, ctx, service, id, leg.source, oldEpoch)
+		afterComplete, err := service.AuthorizeWrite(ctx, leg.target, id, wantEpoch)
+		if err != nil {
+			t.Fatalf("leg %d target lost the completed epoch: %v", index, err)
+		}
+		if afterComplete.Owner != leg.target || afterComplete.Epoch != wantEpoch {
+			t.Fatalf("leg %d completed authorization changed owner: %+v", index, afterComplete)
+		}
+
+		if completed.Epoch != lease.Epoch+1 || !completed.ExpiresAt.After(lease.ExpiresAt) {
+			t.Fatalf("leg %d epoch or lease lifetime ran backwards: before=%+v after=%+v", index, lease, completed)
+		}
+		lease = completed
+	}
+	if lease.Epoch != 4 || lease.Owner != "node-b" || lease.State != region.Leader {
+		t.Fatalf("repeated handoff ended in an unexpected lease: %+v", lease)
+	}
 }
