@@ -148,6 +148,39 @@ func TestOpenRejectsCorruptHistoryWithoutRewritingIt(t *testing.T) {
 	}
 }
 
+func TestJournalFencesWriterAcrossEpochs(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir()
+	store := openJournal(t, path)
+	chunk := Chunk{Region: region.ID{World: "minecraft:overworld"}}
+	permit := func() error { return nil }
+	original := Write{Chunk: chunk, Writer: "node-a", Epoch: 1, OperationID: [16]byte{1}, Payload: []byte("old")}
+	if _, err := store.Append(ctx, original, permit); err != nil {
+		t.Fatal(err)
+	}
+	next := Write{Chunk: chunk, Writer: "node-b", Epoch: 1, OperationID: [16]byte{1}, PreviousSequence: 1, Payload: []byte("new")}
+	if _, err := store.Append(ctx, next, permit); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("a second writer used the same epoch: %v", err)
+	}
+	next.Epoch = 2
+	if receipt, err := store.Append(ctx, next, permit); err != nil || receipt.Sequence != 2 {
+		t.Fatalf("handoff did not advance sequence: %+v, %v", receipt, err)
+	}
+	original.PreviousSequence = 2
+	original.OperationID = [16]byte{2}
+	if _, err := store.Append(ctx, original, permit); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("journal allowed an epoch regression: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store = openJournal(t, path)
+	entry, err := store.Latest(ctx, chunk, permit)
+	if err != nil || entry.Write.Writer != "node-b" || entry.Write.Epoch != 2 || entry.Receipt.Sequence != 2 {
+		t.Fatalf("unexpected restored owner version: %+v, %v", entry, err)
+	}
+}
+
 func TestExclusiveJournalPrimary(t *testing.T) {
 	path := t.TempDir()
 	store := openJournal(t, path)
