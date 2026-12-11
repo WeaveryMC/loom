@@ -16,5 +16,6 @@ ADR 记录 Loom 做出重大决策的原因。内容保持简短，并链接实�
 | [0008](0008-ordered-checkpoint-handoff.zh-CN.md) | 通过不可变 checkpoint 和恢复回执实现有序双 JVM Region 交接 | Accepted |
 | [0009](0009-online-region-tick-fencing.zh-CN.md) | 使用原子租约和 epoch 保护普通在线 Region tick | Accepted |
 | [0010](0010-durable-chunk-journal.zh-CN.md) | 使用单主日志提交区块版本 | Accepted |
+| [0011](0011-atomic-region-snapshots.zh-CN.md) | 原子提交完整 Region 快照 | Accepted |
 
 新 ADR 应包含背景、决策、影响、替代方案和验证方式。被替换的决策标记为 superseded，并链接替代它的 ADR。
