@@ -2,7 +2,7 @@
 
 **English** | [简体中文](0010-durable-chunk-journal.zh-CN.md)
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-11
 
 ## Context
@@ -19,7 +19,7 @@ The ordered checkpoint handoff is still useful for moving a stopped Region. Neit
 
 ## Consequences
 
-The journal makes acknowledged versions recoverable after a **process** crash. It does not commit a whole Minecraft tick, player data, entities or POI, or guarantee that disk loss is recoverable. It is not a distributed transaction between the journal and a worker's `.mca` cache. One database writer and a complete integrity scan at startup are deliberate pilot limits; compaction, retention and ordinary-save rollout require separate work and evidence.
+The journal makes acknowledged versions recoverable after a **process** crash. It does not commit a whole Minecraft tick, player data, entities or POI, or guarantee that disk loss is recoverable. It is not a distributed transaction between the journal and a worker's `.mca` cache. One database writer and a complete integrity scan at startup are deliberate pilot limits. Slow storage can delay a lease renewal; the prototype may lose availability but must not extend an expired lease. Compaction, retention, renewal latency, and ordinary-save rollout require separate work and evidence.
 
 ## Alternatives
 
@@ -31,4 +31,4 @@ The journal makes acknowledged versions recoverable after a **process** crash. I
 - Local Go `test -race ./...`, `vet ./...`, and command builds passed. Standalone tests killed a process before commit and reopened the journal, preserved the last acknowledged version, and proved that concurrent retries return one sequence. Corrupt data and missing operation indexes were refused without rewriting the database.
 - The JVM bridge passed 21 tests and the previous server checkpoint/fence suite passed 40 focused tests. The damaged-checkpoint dual-JVM regression still returned `DATA_LOSS` without letting the old epoch write.
 - The authenticated primary and two real sidecars passed an abrupt restart test. A deliberately dropped reply to sequence 1 was recovered by the exact retry after SIGKILL. The new owner read the 4 MiB version at sequence 2, the retired owner could not change it, and stopping the primary did not enable fallback reads or writes.
-- Synthetic payloads are not Minecraft recovery evidence; the new dual-JVM chunk recovery is a separate acceptance gate.
+- A local Minecraft 26.3 Paperclip build passed the dual-JVM recovery run. A committed stone at epoch 1, sequence 1, then gold at sequence 2. After SIGKILL of A and the primary, the primary reopened the same journal. B had no preexisting target region file and verified the gold block twice at epoch 2, both times from the version written at epoch 1, sequence 2. B shut down cleanly and the runner removed both disposable worlds.
