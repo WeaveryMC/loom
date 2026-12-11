@@ -181,6 +181,19 @@ func TestJournalFencesWriterAcrossEpochs(t *testing.T) {
 	}
 }
 
+func TestReopeningAMissingJournalDoesNotCreateOne(t *testing.T) {
+	path := t.TempDir()
+	if store, err := OpenExisting(path); !errors.Is(err, os.ErrNotExist) {
+		if store != nil {
+			_ = store.Close()
+		}
+		t.Fatalf("paired journal was not missing: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(path, dbFileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused reopen created a database: %v", err)
+	}
+}
+
 func TestExclusiveJournalPrimary(t *testing.T) {
 	path := t.TempDir()
 	store := openJournal(t, path)

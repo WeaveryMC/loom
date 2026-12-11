@@ -57,6 +57,13 @@ func (store *Store) PrepareWorldStoreDirectory(directory string) error {
 	return nil
 }
 
+// WorldStoreBound reports whether startup must reopen, rather than initialize,
+// the paired journal. The authority directory's process lock is already held.
+func (store *Store) WorldStoreBound() (bool, error) {
+	binding, err := readWorldStoreBinding(filepath.Join(store.root, worldStoreBindingName))
+	return binding != nil, err
+}
+
 // BindWorldStore checks the durable pair before opening either RPC listener.
 // The caller holds the journal lock as well as this Store's process lock.
 func (store *Store) BindWorldStore(directory string, journal [16]byte) error {

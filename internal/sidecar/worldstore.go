@@ -73,6 +73,9 @@ func (service *WorldStoreAuthority) ReadChunk(ctx context.Context, request *worl
 	if err != nil {
 		return nil, worldStoreError(err)
 	}
+	if entry.Write.Epoch > request.GetEpoch() {
+		return nil, status.Error(codes.FailedPrecondition, "journal epoch is ahead of the Region lease")
+	}
 	return &worldstorev1.StoredChunk{Receipt: chunkReceipt(entry.Write, entry.Receipt), Payload: entry.Write.Payload}, nil
 }
 

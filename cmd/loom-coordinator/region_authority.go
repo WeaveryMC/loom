@@ -77,7 +77,15 @@ func runRegionAuthority(arguments []string) error {
 		if err := store.PrepareWorldStoreDirectory(*journalRoot); err != nil {
 			return err
 		}
-		journal, err = worldstore.Open(*journalRoot)
+		bound, err := store.WorldStoreBound()
+		if err != nil {
+			return err
+		}
+		if bound {
+			journal, err = worldstore.OpenExisting(*journalRoot)
+		} else {
+			journal, err = worldstore.Open(*journalRoot)
+		}
 		if err != nil {
 			return err
 		}

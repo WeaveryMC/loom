@@ -170,18 +170,29 @@ type Store struct {
 // database missing the schema is reported as ErrCorrupt and is never
 // reinitialized as empty. The bbolt exclusive lock rejects a second opener.
 func Open(dir string) (*Store, error) {
+	return openStore(dir, true)
+}
+
+// OpenExisting never initializes a journal. A paired authority must use it on restart.
+func OpenExisting(dir string) (*Store, error) {
+	return openStore(dir, false)
+}
+
+func openStore(dir string, create bool) (*Store, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, invalidf("store directory is required")
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("create worldstore directory: %w", err)
+	if create {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("create worldstore directory: %w", err)
+		}
 	}
 	path := filepath.Join(dir, dbFileName)
 
 	fresh := false
 	info, err := os.Lstat(path)
 	switch {
-	case errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, os.ErrNotExist) && create:
 		fresh = true
 	case err != nil:
 		return nil, fmt.Errorf("inspect worldstore database: %w", err)
@@ -193,7 +204,13 @@ func Open(dir string) (*Store, error) {
 		return nil, corruptf("database file %q is empty", path)
 	}
 
-	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: lockTimeout})
+	options := &bolt.Options{Timeout: lockTimeout}
+	if !fresh {
+		options.OpenFile = func(path string, flags int, mode os.FileMode) (*os.File, error) {
+			return os.OpenFile(path, flags&^os.O_CREATE, mode)
+		}
+	}
+	db, err := bolt.Open(path, 0o600, options)
 	if err != nil {
 		if errors.Is(err, bolt.ErrTimeout) {
 			return nil, fmt.Errorf("worldstore is already open by another primary: %w", err)
