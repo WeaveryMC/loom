@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	WorldStoreProtocol     = "/loom/worldstore/0.1.0"
-	WorldStoreMessageLimit = worldstore.MaxPayloadBytes + (64 << 10)
+	WorldStoreProtocol          = "/loom/worldstore/0.1.0"
+	WorldStoreChunkMessageLimit = worldstore.MaxPayloadBytes + (64 << 10)
+	WorldStoreMessageLimit      = worldstore.MaxSnapshotBytes + (64 << 10)
 )
 
 // WorldStoreAuthority serves durable data on a separate authenticated protocol.
@@ -64,12 +65,12 @@ func (service *WorldStoreAuthority) ReadChunk(ctx context.Context, request *worl
 	if err != nil {
 		return nil, worldStoreError(err)
 	}
-	var entry worldstore.Entry
-	err = service.authority.WithWritableLease(ctx, nodeID, chunk.Region, request.GetEpoch(), func(authorize func() error) error {
-		var err error
-		entry, err = service.store.Latest(ctx, chunk, authorize)
-		return err
-	})
+	if _, err := service.authority.AuthorizeWrite(ctx, nodeID, chunk.Region, request.GetEpoch()); err != nil {
+		return nil, worldStoreError(err)
+	}
+	// A read requires a live lease at entry, not a commit fence retained while
+	// payload checksums and copies are performed.
+	entry, err := service.store.Latest(ctx, chunk, func() error { return nil })
 	if err != nil {
 		return nil, worldStoreError(err)
 	}
@@ -77,6 +78,51 @@ func (service *WorldStoreAuthority) ReadChunk(ctx context.Context, request *worl
 		return nil, status.Error(codes.FailedPrecondition, "journal epoch is ahead of the Region lease")
 	}
 	return &worldstorev1.StoredChunk{Receipt: chunkReceipt(entry.Write, entry.Receipt), Payload: entry.Write.Payload}, nil
+}
+
+func (service *WorldStoreAuthority) CommitRegionSnapshot(ctx context.Context, request *worldstorev1.CommitRegionSnapshotRequest) (*worldstorev1.RegionSnapshotReceipt, error) {
+	nodeID, err := authenticatedWorker(ctx, service.members, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	write, err := parseSnapshotWrite(nodeID, request)
+	if err != nil {
+		return nil, worldStoreError(err)
+	}
+	var receipt worldstore.SnapshotReceipt
+	err = service.authority.WithWritableLease(ctx, nodeID, write.Region, write.Epoch, func(authorize func() error) error {
+		var err error
+		receipt, err = service.store.AppendSnapshot(ctx, write, authorize)
+		return err
+	})
+	if err != nil {
+		return nil, worldStoreError(err)
+	}
+	return snapshotReceipt(write, receipt), nil
+}
+
+func (service *WorldStoreAuthority) ReadLatestRegionSnapshot(ctx context.Context, request *worldstorev1.ReadLatestRegionSnapshotRequest) (*worldstorev1.StoredRegionSnapshot, error) {
+	nodeID, err := authenticatedWorker(ctx, service.members, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	id, err := parseRegion(request.GetRegion())
+	if err != nil {
+		return nil, worldStoreError(worldstore.ErrInvalid)
+	}
+	if _, err := service.authority.AuthorizeWrite(ctx, nodeID, id, request.GetEpoch()); err != nil {
+		return nil, worldStoreError(err)
+	}
+	snapshot, err := service.store.LatestSnapshot(ctx, id, func() error { return nil })
+	if err != nil {
+		return nil, worldStoreError(err)
+	}
+	if snapshot.Write.Epoch > request.GetEpoch() {
+		return nil, status.Error(codes.FailedPrecondition, "snapshot epoch is ahead of the Region lease")
+	}
+	return &worldstorev1.StoredRegionSnapshot{
+		Receipt: snapshotReceipt(snapshot.Write, snapshot.Receipt), Payload: snapshot.Write.Payload,
+	}, nil
 }
 
 // WorldStoreProxy serves only the JVM loopback interface. It never stores data.
@@ -102,7 +148,7 @@ func (proxy *WorldStoreProxy) CommitChunk(ctx context.Context, request *worldsto
 	}
 	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
 	defer cancel()
-	return proxy.upstream.CommitChunk(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreMessageLimit))
+	return proxy.upstream.CommitChunk(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreChunkMessageLimit))
 }
 
 func (proxy *WorldStoreProxy) ReadChunk(ctx context.Context, request *worldstorev1.ReadChunkRequest) (*worldstorev1.StoredChunk, error) {
@@ -114,7 +160,48 @@ func (proxy *WorldStoreProxy) ReadChunk(ctx context.Context, request *worldstore
 	}
 	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
 	defer cancel()
-	return proxy.upstream.ReadChunk(ctx, request, grpc.MaxCallRecvMsgSize(WorldStoreMessageLimit))
+	return proxy.upstream.ReadChunk(ctx, request, grpc.MaxCallRecvMsgSize(WorldStoreChunkMessageLimit))
+}
+
+func (proxy *WorldStoreProxy) CommitRegionSnapshot(ctx context.Context, request *worldstorev1.CommitRegionSnapshotRequest) (*worldstorev1.RegionSnapshotReceipt, error) {
+	if request.GetNodeId() != proxy.nodeID {
+		return nil, status.Error(codes.PermissionDenied, "node ID does not match this sidecar")
+	}
+	if _, err := parseSnapshotWrite(proxy.nodeID, request); err != nil {
+		return nil, worldStoreError(err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
+	defer cancel()
+	return proxy.upstream.CommitRegionSnapshot(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreMessageLimit))
+}
+
+func (proxy *WorldStoreProxy) ReadLatestRegionSnapshot(ctx context.Context, request *worldstorev1.ReadLatestRegionSnapshotRequest) (*worldstorev1.StoredRegionSnapshot, error) {
+	if request.GetNodeId() != proxy.nodeID {
+		return nil, status.Error(codes.PermissionDenied, "node ID does not match this sidecar")
+	}
+	if _, err := parseRegion(request.GetRegion()); err != nil {
+		return nil, worldStoreError(worldstore.ErrInvalid)
+	}
+	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
+	defer cancel()
+	return proxy.upstream.ReadLatestRegionSnapshot(ctx, request, grpc.MaxCallRecvMsgSize(WorldStoreMessageLimit))
+}
+
+func parseSnapshotWrite(nodeID string, request *worldstorev1.CommitRegionSnapshotRequest) (worldstore.SnapshotWrite, error) {
+	id, err := parseRegion(request.GetRegion())
+	if err != nil || request.GetPayloadFormat() != worldstore.SnapshotFormatV1 {
+		return worldstore.SnapshotWrite{}, worldstore.ErrInvalid
+	}
+	var operation [16]byte
+	if len(request.GetOperationId()) != len(operation) {
+		return worldstore.SnapshotWrite{}, worldstore.ErrInvalid
+	}
+	copy(operation[:], request.GetOperationId())
+	write := worldstore.SnapshotWrite{
+		Region: id, Writer: nodeID, Epoch: request.GetEpoch(), OperationID: operation,
+		PreviousSequence: request.GetPreviousSequence(), ChunkCount: request.GetChunkCount(), Payload: request.GetPayload(),
+	}
+	return write, write.Validate()
 }
 
 func parseChunkWrite(nodeID string, request *worldstorev1.CommitChunkRequest) (worldstore.Write, error) {
@@ -145,6 +232,13 @@ func chunkReceipt(write worldstore.Write, receipt worldstore.Receipt) *worldstor
 	return &worldstorev1.ChunkReceipt{
 		Chunk:        &worldstorev1.Chunk{Region: regionToProto(write.Chunk.Region), X: write.Chunk.X, Z: write.Chunk.Z},
 		WrittenEpoch: write.Epoch, OperationId: write.OperationID[:], Sequence: receipt.Sequence, Checksum: receipt.Checksum[:],
+	}
+}
+
+func snapshotReceipt(write worldstore.SnapshotWrite, receipt worldstore.SnapshotReceipt) *worldstorev1.RegionSnapshotReceipt {
+	return &worldstorev1.RegionSnapshotReceipt{
+		Region: regionToProto(write.Region), WrittenEpoch: write.Epoch, OperationId: write.OperationID[:],
+		Sequence: receipt.Sequence, Checksum: receipt.Checksum[:], WriterNodeId: write.Writer, ChunkCount: write.ChunkCount,
 	}
 }
 

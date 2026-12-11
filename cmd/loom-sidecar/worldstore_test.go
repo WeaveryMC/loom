@@ -21,7 +21,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const worldStoreTestMaxPayloadBytes = 4 << 20
+const (
+	worldStoreTestMaxPayloadBytes  = 4 << 20
+	worldStoreTestMaxSnapshotBytes = 64 << 20
+)
 
 func TestWorldStorePrimaryRestartProcesses(t *testing.T) {
 	if testing.Short() {
@@ -277,6 +280,58 @@ func TestWorldStorePrimaryRestartProcesses(t *testing.T) {
 		t.Fatalf("repeated read appended or changed the journal: first seq=%d, second seq=%d", stored.GetReceipt().GetSequence(), repeated.GetReceipt().GetSequence())
 	}
 
+	// A complete snapshot shares the Region sequence with chunk writes, but has
+	// its own predecessor chain and a payload limit above the single-chunk cap.
+	snapshotPayload := bytes.Repeat([]byte{0x6b}, worldStoreTestMaxPayloadBytes+1)
+	snapshotWrite := &worldstorev1.CommitRegionSnapshotRequest{
+		NodeId: nodeB, Region: id, Epoch: second.GetEpoch(), OperationId: bytes.Repeat([]byte{9}, 16),
+		PreviousSequence: 0, ChunkCount: 64, PayloadFormat: "moonrise-region-checkpoint-v1", Payload: snapshotPayload,
+	}
+	snapshotReceipt, err := worldStoreB.CommitRegionSnapshot(ctx, snapshotWrite)
+	if err != nil {
+		t.Fatalf("commit full-Region snapshot: %v", err)
+	}
+	requireRegionSnapshotReceipt(t, snapshotReceipt, snapshotWrite, 3)
+	snapshotReceipt, err = worldStoreB.CommitRegionSnapshot(ctx, snapshotWrite)
+	if err != nil {
+		t.Fatalf("exact full-Region snapshot retry: %v", err)
+	}
+	requireRegionSnapshotReceipt(t, snapshotReceipt, snapshotWrite, 3)
+
+	changedSnapshot := proto.Clone(snapshotWrite).(*worldstorev1.CommitRegionSnapshotRequest)
+	changedSnapshot.Payload = bytes.Repeat([]byte{0x6c}, len(snapshotPayload))
+	if _, err := worldStoreB.CommitRegionSnapshot(ctx, changedSnapshot); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("changed snapshot reused an operation ID: %v", err)
+	}
+	wrongSnapshotPrevious := proto.Clone(snapshotWrite).(*worldstorev1.CommitRegionSnapshotRequest)
+	wrongSnapshotPrevious.OperationId = bytes.Repeat([]byte{10}, 16)
+	wrongSnapshotPrevious.PreviousSequence = 1
+	if _, err := worldStoreB.CommitRegionSnapshot(ctx, wrongSnapshotPrevious); status.Code(err) != codes.Aborted {
+		t.Fatalf("snapshot with stale predecessor was accepted: %v", err)
+	}
+	staleSnapshot := proto.Clone(snapshotWrite).(*worldstorev1.CommitRegionSnapshotRequest)
+	staleSnapshot.NodeId = nodeA
+	staleSnapshot.Epoch = first.GetEpoch()
+	staleSnapshot.OperationId = bytes.Repeat([]byte{11}, 16)
+	staleSnapshot.PreviousSequence = 3
+	if _, err := worldStoreA.CommitRegionSnapshot(ctx, staleSnapshot); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("old source epoch committed a snapshot: %v", err)
+	}
+
+	snapshotRead := &worldstorev1.ReadLatestRegionSnapshotRequest{NodeId: nodeB, Region: id, Epoch: second.GetEpoch()}
+	storedSnapshot, err := worldStoreB.ReadLatestRegionSnapshot(ctx, snapshotRead)
+	if err != nil {
+		t.Fatalf("read full-Region snapshot: %v", err)
+	}
+	if !bytes.Equal(storedSnapshot.GetPayload(), snapshotPayload) {
+		t.Fatalf("snapshot read returned %d bytes, want %d", len(storedSnapshot.GetPayload()), len(snapshotPayload))
+	}
+	requireRegionSnapshotReceipt(t, storedSnapshot.GetReceipt(), snapshotWrite, 3)
+	repeatedSnapshot, err := worldStoreB.ReadLatestRegionSnapshot(ctx, snapshotRead)
+	if err != nil || !proto.Equal(storedSnapshot, repeatedSnapshot) {
+		t.Fatalf("repeated snapshot read changed the result: repeated=%v, err=%v", repeatedSnapshot, err)
+	}
+
 	primary.stop(t)
 	if primary.exitErr != nil {
 		t.Fatalf("coordinator did not stop cleanly: %v", primary.exitErr)
@@ -305,6 +360,14 @@ func TestWorldStorePrimaryRestartProcesses(t *testing.T) {
 	}
 	t.Logf("sidecar correctly refused a read without the primary: %v", err)
 
+	snapshotCtx, cancelSnapshot := context.WithTimeout(ctx, 5*time.Second)
+	storedSnapshot, err = worldStoreB.ReadLatestRegionSnapshot(snapshotCtx, snapshotRead)
+	cancelSnapshot()
+	if err == nil {
+		t.Fatalf("sidecar read a %d-byte snapshot without the primary by using a fallback", len(storedSnapshot.GetPayload()))
+	}
+	t.Logf("sidecar correctly refused a snapshot read without the primary: %v", err)
+
 	if !sidecarA.running() || !sidecarB.running() {
 		t.Fatal("a sidecar exited while reporting the missing primary")
 	}
@@ -322,8 +385,8 @@ func dialWorldStoreService(t *testing.T, address string, additional ...grpc.Dial
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithNoProxy(),
 		grpc.WithDefaultCallOptions(
-			grpc.MaxCallRecvMsgSize(worldStoreTestMaxPayloadBytes+64<<10),
-			grpc.MaxCallSendMsgSize(worldStoreTestMaxPayloadBytes+64<<10),
+			grpc.MaxCallRecvMsgSize(worldStoreTestMaxSnapshotBytes+64<<10),
+			grpc.MaxCallSendMsgSize(worldStoreTestMaxSnapshotBytes+64<<10),
 		),
 	}
 	options = append(options, additional...)
@@ -345,5 +408,19 @@ func requireWorldStoreReceipt(t *testing.T, receipt *worldstorev1.ChunkReceipt, 
 		!bytes.Equal(receipt.GetChecksum(), checksum[:]) {
 		t.Fatalf("unexpected WorldStore receipt: got %v, want sequence=%d, epoch=%d, operation=%x, checksum=%x",
 			receipt, sequence, request.GetEpoch(), request.GetOperationId(), checksum)
+	}
+}
+
+func requireRegionSnapshotReceipt(t *testing.T, receipt *worldstorev1.RegionSnapshotReceipt,
+	request *worldstorev1.CommitRegionSnapshotRequest, sequence uint64) {
+	t.Helper()
+	checksum := sha256.Sum256(request.GetPayload())
+	if receipt.GetSequence() != sequence || receipt.GetWrittenEpoch() != request.GetEpoch() ||
+		!proto.Equal(receipt.GetRegion(), request.GetRegion()) ||
+		!bytes.Equal(receipt.GetOperationId(), request.GetOperationId()) ||
+		!bytes.Equal(receipt.GetChecksum(), checksum[:]) || receipt.GetWriterNodeId() != request.GetNodeId() ||
+		receipt.GetChunkCount() != 64 {
+		t.Fatalf("unexpected Region snapshot receipt: got %v, want sequence=%d, epoch=%d, writer=%s",
+			receipt, sequence, request.GetEpoch(), request.GetNodeId())
 	}
 }
