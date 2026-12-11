@@ -107,16 +107,40 @@ func TestSharedRegionAuthorityProcesses(t *testing.T) {
 	checkpointsA := dialCheckpointService(t, addressA)
 	checkpointsB := dialCheckpointService(t, addressB)
 
-	leaseDuration := 3 * time.Second
+	// Keep the source drain window short so the smoke test stays bounded. The
+	// target grant must outlive the multi-megabyte checkpoint restore and
+	// receipt round trip; production workers use grants measured in minutes.
+	sourceLease := 3 * time.Second
+	targetLease := time.Minute
 	id := &regionv1.Region{World: "minecraft:overworld", X: 12, Z: -34}
-	first, err := clientA.Acquire(ctx, &regionv1.AcquireRequest{NodeId: nodeA, Region: id, LeaseDurationMs: leaseDuration.Milliseconds()})
+	renewTarget := func(purpose string, epoch uint64) {
+		t.Helper()
+		retryDeadline := time.Now().Add(20 * time.Second)
+		for {
+			renewed, err := clientB.Renew(ctx, &regionv1.RenewRequest{
+				NodeId: nodeB, Region: id, Epoch: epoch, LeaseDurationMs: targetLease.Milliseconds(),
+			})
+			if err == nil && renewed.GetOwner() == nodeB {
+				return
+			}
+			if !retryableLeaseRenewal(err) || !time.Now().Before(retryDeadline) {
+				t.Fatalf("%s: %v, %v", purpose, renewed, err)
+			}
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-ctx.Done():
+				t.Fatalf("%s: %v, %v", purpose, renewed, ctx.Err())
+			}
+		}
+	}
+	first, err := clientA.Acquire(ctx, &regionv1.AcquireRequest{NodeId: nodeA, Region: id, LeaseDurationMs: sourceLease.Milliseconds()})
 	if err != nil {
 		t.Fatalf("source acquire: %v", err)
 	}
 	if first.GetEpoch() != 1 || first.GetOwner() != nodeA || first.GetState() != "leader" {
 		t.Fatalf("unexpected source lease: %v", first)
 	}
-	if lease, err := clientB.Acquire(ctx, &regionv1.AcquireRequest{NodeId: nodeB, Region: id, LeaseDurationMs: leaseDuration.Milliseconds()}); status.Code(err) != codes.FailedPrecondition {
+	if lease, err := clientB.Acquire(ctx, &regionv1.AcquireRequest{NodeId: nodeB, Region: id, LeaseDurationMs: targetLease.Milliseconds()}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("target acquired an active Region: %v, %v", lease, err)
 	}
 
@@ -125,7 +149,7 @@ func TestSharedRegionAuthorityProcesses(t *testing.T) {
 		Region:          id,
 		Epoch:           first.GetEpoch(),
 		TargetNodeId:    nodeB,
-		LeaseDurationMs: leaseDuration.Milliseconds(),
+		LeaseDurationMs: targetLease.Milliseconds(),
 	})
 	if err != nil {
 		t.Fatalf("source prepare: %v", err)
@@ -194,12 +218,10 @@ func TestSharedRegionAuthorityProcesses(t *testing.T) {
 		activatedTransfer.GetSnapshot() != nil || activatedTransfer.GetAuthority() == nil {
 		t.Fatalf("unexpected activated handoff: %v", activatedTransfer)
 	}
-	if _, err := clientA.Renew(ctx, &regionv1.RenewRequest{NodeId: nodeA, Region: id, Epoch: first.GetEpoch(), LeaseDurationMs: leaseDuration.Milliseconds()}); status.Code(err) != codes.FailedPrecondition {
+	if _, err := clientA.Renew(ctx, &regionv1.RenewRequest{NodeId: nodeA, Region: id, Epoch: first.GetEpoch(), LeaseDurationMs: sourceLease.Milliseconds()}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("old source retained lease rights: %v", err)
 	}
-	if renewed, err := clientB.Renew(ctx, &regionv1.RenewRequest{NodeId: nodeB, Region: id, Epoch: activatedTransfer.GetEpoch(), LeaseDurationMs: leaseDuration.Milliseconds()}); err != nil || renewed.GetOwner() != nodeB {
-		t.Fatalf("target could not renew after activation: %v, %v", renewed, err)
-	}
+	renewTarget("target could not renew after activation", activatedTransfer.GetEpoch())
 
 	// The target activation envelope names node B; the source must not reuse it.
 	if _, err := clientA.CompleteTransfer(ctx, activated); status.Code(err) != codes.PermissionDenied {
@@ -226,7 +248,10 @@ func TestSharedRegionAuthorityProcesses(t *testing.T) {
 	if completed.GetOwner() != nodeB || completed.GetEpoch() != activatedTransfer.GetEpoch() || completed.GetState() != "leader" {
 		t.Fatalf("unexpected completed lease: %v", completed)
 	}
-	if lease, err := clientA.Acquire(ctx, &regionv1.AcquireRequest{NodeId: nodeA, Region: id, LeaseDurationMs: leaseDuration.Milliseconds()}); status.Code(err) != codes.FailedPrecondition {
+	// Renew immediately before the contention point so the source is rejected
+	// because the target owns a live lease, not because the grant expired.
+	renewTarget("target lease was not live before the final acquisition", completed.GetEpoch())
+	if lease, err := clientA.Acquire(ctx, &regionv1.AcquireRequest{NodeId: nodeA, Region: id, LeaseDurationMs: targetLease.Milliseconds()}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("source acquired the transferred Region: %v, %v", lease, err)
 	}
 
@@ -254,7 +279,7 @@ func TestSharedRegionAuthorityProcesses(t *testing.T) {
 		lease, err := candidate.client.Acquire(attemptCtx, &regionv1.AcquireRequest{
 			NodeId:          candidate.nodeID,
 			Region:          fresh,
-			LeaseDurationMs: leaseDuration.Milliseconds(),
+			LeaseDurationMs: targetLease.Milliseconds(),
 		})
 		cancelAttempt()
 		if err == nil {
@@ -271,6 +296,16 @@ func TestSharedRegionAuthorityProcesses(t *testing.T) {
 			t.Errorf("%s did not stop cleanly: %v", process.name, process.exitErr)
 		}
 	}
+}
+
+// retryableLeaseRenewal distinguishes transient authority transport failures
+// from a lease that has already expired and must not be revived by a retry.
+func retryableLeaseRenewal(err error) bool {
+	converted := status.Convert(err)
+	if strings.Contains(converted.Message(), region.ErrLeaseExpired.Error()) {
+		return false
+	}
+	return converted.Code() == codes.DeadlineExceeded || converted.Code() == codes.Unavailable
 }
 
 type childProcess struct {
