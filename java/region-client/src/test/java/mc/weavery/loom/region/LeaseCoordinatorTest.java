@@ -107,6 +107,35 @@ final class LeaseCoordinatorTest {
 
     @Test
     @Timeout(10)
+    void tickGateRetriesAfterSynchronouslyCompletedFailure() {
+        coordinator = coordinator(Duration.ofHours(1));
+        Instant expired = Instant.now().minusSeconds(1);
+        for (RegionId region : CENTER.lockFootprint()) {
+            leases.update(region, new Lease(1, NODE, Lease.State.LEADER, expired, 1));
+        }
+        TickLeaseGate gate = new TickLeaseGate(coordinator, leases, Duration.ofSeconds(1), warning -> { });
+
+        // No Region is missing from the table, so the coordinator completes synchronously while the
+        // expired leases make the gate's final validation fail. This must not poison the pending map.
+        assertThrows(CompletionException.class, () -> gate.awaitWritable(CENTER).join());
+        assertEquals(0, authority.acquireCalls.get());
+
+        Instant valid = Instant.now().plusSeconds(60);
+        for (RegionId region : CENTER.lockFootprint()) {
+            leases.update(region, new Lease(2, NODE, Lease.State.LEADER, valid, 2));
+        }
+        gate.awaitWritable(CENTER).join();
+        RegionId revoked = CENTER.lockFootprint().iterator().next();
+        leases.revoke(revoked, 2);
+
+        gate.awaitWritable(CENTER).join();
+
+        assertTrue(leases.canTick(CENTER));
+        assertEquals(1, authority.acquireCalls.get(), "the retry must acquire the newly missing Region");
+    }
+
+    @Test
+    @Timeout(10)
     void failedAcquisitionLeavesNoPartialFootprintAndRenewsNothing() throws Exception {
         coordinator = coordinator(Duration.ofMillis(50));
         authority.leaseSeconds = 1;
