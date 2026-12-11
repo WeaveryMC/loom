@@ -270,6 +270,497 @@ func (x *ReleaseRequest) GetEpoch() uint64 {
 	return 0
 }
 
+type AuthorizeWriteRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Region        *Region                `protobuf:"bytes,2,opt,name=region,proto3" json:"region,omitempty"`
+	Epoch         uint64                 `protobuf:"varint,3,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AuthorizeWriteRequest) Reset() {
+	*x = AuthorizeWriteRequest{}
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AuthorizeWriteRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AuthorizeWriteRequest) ProtoMessage() {}
+
+func (x *AuthorizeWriteRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AuthorizeWriteRequest.ProtoReflect.Descriptor instead.
+func (*AuthorizeWriteRequest) Descriptor() ([]byte, []int) {
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *AuthorizeWriteRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *AuthorizeWriteRequest) GetRegion() *Region {
+	if x != nil {
+		return x.Region
+	}
+	return nil
+}
+
+func (x *AuthorizeWriteRequest) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+type CheckpointMetadata struct {
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Id           string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Region       *Region                `protobuf:"bytes,2,opt,name=region,proto3" json:"region,omitempty"`
+	Epoch        uint64                 `protobuf:"varint,3,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	SourceNodeId string                 `protobuf:"bytes,4,opt,name=source_node_id,json=sourceNodeId,proto3" json:"source_node_id,omitempty"`
+	TargetNodeId string                 `protobuf:"bytes,5,opt,name=target_node_id,json=targetNodeId,proto3" json:"target_node_id,omitempty"`
+	Size         int64                  `protobuf:"varint,6,opt,name=size,proto3" json:"size,omitempty"`
+	Checksum     string                 `protobuf:"bytes,7,opt,name=checksum,proto3" json:"checksum,omitempty"`
+	CreatedAt    *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	// A separate, authenticated target receipt; not part of immutable checkpoint metadata.
+	Restored      bool                   `protobuf:"varint,9,opt,name=restored,proto3" json:"restored,omitempty"`
+	RestoredAt    *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=restored_at,json=restoredAt,proto3" json:"restored_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CheckpointMetadata) Reset() {
+	*x = CheckpointMetadata{}
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CheckpointMetadata) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CheckpointMetadata) ProtoMessage() {}
+
+func (x *CheckpointMetadata) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CheckpointMetadata.ProtoReflect.Descriptor instead.
+func (*CheckpointMetadata) Descriptor() ([]byte, []int) {
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *CheckpointMetadata) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *CheckpointMetadata) GetRegion() *Region {
+	if x != nil {
+		return x.Region
+	}
+	return nil
+}
+
+func (x *CheckpointMetadata) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *CheckpointMetadata) GetSourceNodeId() string {
+	if x != nil {
+		return x.SourceNodeId
+	}
+	return ""
+}
+
+func (x *CheckpointMetadata) GetTargetNodeId() string {
+	if x != nil {
+		return x.TargetNodeId
+	}
+	return ""
+}
+
+func (x *CheckpointMetadata) GetSize() int64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+func (x *CheckpointMetadata) GetChecksum() string {
+	if x != nil {
+		return x.Checksum
+	}
+	return ""
+}
+
+func (x *CheckpointMetadata) GetCreatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return nil
+}
+
+func (x *CheckpointMetadata) GetRestored() bool {
+	if x != nil {
+		return x.Restored
+	}
+	return false
+}
+
+func (x *CheckpointMetadata) GetRestoredAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.RestoredAt
+	}
+	return nil
+}
+
+type CheckpointReceiptRequest struct {
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	NodeId       string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	CheckpointId string                 `protobuf:"bytes,2,opt,name=checkpoint_id,json=checkpointId,proto3" json:"checkpoint_id,omitempty"`
+	SourceNodeId string                 `protobuf:"bytes,3,opt,name=source_node_id,json=sourceNodeId,proto3" json:"source_node_id,omitempty"`
+	// Required on the target JVM's loopback call; omitted on the forwarded peer call.
+	SourceAddress string  `protobuf:"bytes,4,opt,name=source_address,json=sourceAddress,proto3" json:"source_address,omitempty"`
+	Region        *Region `protobuf:"bytes,5,opt,name=region,proto3" json:"region,omitempty"`
+	Epoch         uint64  `protobuf:"varint,6,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	TargetNodeId  string  `protobuf:"bytes,7,opt,name=target_node_id,json=targetNodeId,proto3" json:"target_node_id,omitempty"`
+	// Binds the assertion to the immutable bytes returned by GetCheckpoint.
+	Checksum      string `protobuf:"bytes,8,opt,name=checksum,proto3" json:"checksum,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CheckpointReceiptRequest) Reset() {
+	*x = CheckpointReceiptRequest{}
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CheckpointReceiptRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CheckpointReceiptRequest) ProtoMessage() {}
+
+func (x *CheckpointReceiptRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CheckpointReceiptRequest.ProtoReflect.Descriptor instead.
+func (*CheckpointReceiptRequest) Descriptor() ([]byte, []int) {
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *CheckpointReceiptRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *CheckpointReceiptRequest) GetCheckpointId() string {
+	if x != nil {
+		return x.CheckpointId
+	}
+	return ""
+}
+
+func (x *CheckpointReceiptRequest) GetSourceNodeId() string {
+	if x != nil {
+		return x.SourceNodeId
+	}
+	return ""
+}
+
+func (x *CheckpointReceiptRequest) GetSourceAddress() string {
+	if x != nil {
+		return x.SourceAddress
+	}
+	return ""
+}
+
+func (x *CheckpointReceiptRequest) GetRegion() *Region {
+	if x != nil {
+		return x.Region
+	}
+	return nil
+}
+
+func (x *CheckpointReceiptRequest) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *CheckpointReceiptRequest) GetTargetNodeId() string {
+	if x != nil {
+		return x.TargetNodeId
+	}
+	return ""
+}
+
+func (x *CheckpointReceiptRequest) GetChecksum() string {
+	if x != nil {
+		return x.Checksum
+	}
+	return ""
+}
+
+type PutCheckpointRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Region        *Region                `protobuf:"bytes,2,opt,name=region,proto3" json:"region,omitempty"`
+	Epoch         uint64                 `protobuf:"varint,3,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	TargetNodeId  string                 `protobuf:"bytes,4,opt,name=target_node_id,json=targetNodeId,proto3" json:"target_node_id,omitempty"`
+	Payload       []byte                 `protobuf:"bytes,5,opt,name=payload,proto3" json:"payload,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PutCheckpointRequest) Reset() {
+	*x = PutCheckpointRequest{}
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PutCheckpointRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PutCheckpointRequest) ProtoMessage() {}
+
+func (x *PutCheckpointRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PutCheckpointRequest.ProtoReflect.Descriptor instead.
+func (*PutCheckpointRequest) Descriptor() ([]byte, []int) {
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *PutCheckpointRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *PutCheckpointRequest) GetRegion() *Region {
+	if x != nil {
+		return x.Region
+	}
+	return nil
+}
+
+func (x *PutCheckpointRequest) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *PutCheckpointRequest) GetTargetNodeId() string {
+	if x != nil {
+		return x.TargetNodeId
+	}
+	return ""
+}
+
+func (x *PutCheckpointRequest) GetPayload() []byte {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
+type GetCheckpointRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	CheckpointId  string                 `protobuf:"bytes,2,opt,name=checkpoint_id,json=checkpointId,proto3" json:"checkpoint_id,omitempty"`
+	SourceNodeId  string                 `protobuf:"bytes,3,opt,name=source_node_id,json=sourceNodeId,proto3" json:"source_node_id,omitempty"`
+	SourceAddress string                 `protobuf:"bytes,4,opt,name=source_address,json=sourceAddress,proto3" json:"source_address,omitempty"`
+	Region        *Region                `protobuf:"bytes,5,opt,name=region,proto3" json:"region,omitempty"`
+	Epoch         uint64                 `protobuf:"varint,6,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetCheckpointRequest) Reset() {
+	*x = GetCheckpointRequest{}
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetCheckpointRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetCheckpointRequest) ProtoMessage() {}
+
+func (x *GetCheckpointRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetCheckpointRequest.ProtoReflect.Descriptor instead.
+func (*GetCheckpointRequest) Descriptor() ([]byte, []int) {
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *GetCheckpointRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *GetCheckpointRequest) GetCheckpointId() string {
+	if x != nil {
+		return x.CheckpointId
+	}
+	return ""
+}
+
+func (x *GetCheckpointRequest) GetSourceNodeId() string {
+	if x != nil {
+		return x.SourceNodeId
+	}
+	return ""
+}
+
+func (x *GetCheckpointRequest) GetSourceAddress() string {
+	if x != nil {
+		return x.SourceAddress
+	}
+	return ""
+}
+
+func (x *GetCheckpointRequest) GetRegion() *Region {
+	if x != nil {
+		return x.Region
+	}
+	return nil
+}
+
+func (x *GetCheckpointRequest) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+type CheckpointPayload struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Metadata      *CheckpointMetadata    `protobuf:"bytes,1,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Payload       []byte                 `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CheckpointPayload) Reset() {
+	*x = CheckpointPayload{}
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CheckpointPayload) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CheckpointPayload) ProtoMessage() {}
+
+func (x *CheckpointPayload) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CheckpointPayload.ProtoReflect.Descriptor instead.
+func (*CheckpointPayload) Descriptor() ([]byte, []int) {
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *CheckpointPayload) GetMetadata() *CheckpointMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *CheckpointPayload) GetPayload() []byte {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
 type RegionSnapshot struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	FormatVersion  uint64                 `protobuf:"varint,1,opt,name=format_version,json=formatVersion,proto3" json:"format_version,omitempty"`
@@ -287,7 +778,7 @@ type RegionSnapshot struct {
 
 func (x *RegionSnapshot) Reset() {
 	*x = RegionSnapshot{}
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[4]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -299,7 +790,7 @@ func (x *RegionSnapshot) String() string {
 func (*RegionSnapshot) ProtoMessage() {}
 
 func (x *RegionSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[4]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -312,7 +803,7 @@ func (x *RegionSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegionSnapshot.ProtoReflect.Descriptor instead.
 func (*RegionSnapshot) Descriptor() ([]byte, []int) {
-	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{4}
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *RegionSnapshot) GetFormatVersion() uint64 {
@@ -378,6 +869,58 @@ func (x *RegionSnapshot) GetChecksum() string {
 	return ""
 }
 
+type AuthorityTransfer struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Region        *Region                `protobuf:"bytes,1,opt,name=region,proto3" json:"region,omitempty"`
+	DrainUntil    *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=drain_until,json=drainUntil,proto3" json:"drain_until,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AuthorityTransfer) Reset() {
+	*x = AuthorityTransfer{}
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AuthorityTransfer) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AuthorityTransfer) ProtoMessage() {}
+
+func (x *AuthorityTransfer) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AuthorityTransfer.ProtoReflect.Descriptor instead.
+func (*AuthorityTransfer) Descriptor() ([]byte, []int) {
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *AuthorityTransfer) GetRegion() *Region {
+	if x != nil {
+		return x.Region
+	}
+	return nil
+}
+
+func (x *AuthorityTransfer) GetDrainUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.DrainUntil
+	}
+	return nil
+}
+
 type Transfer struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	FormatVersion uint64                 `protobuf:"varint,1,opt,name=format_version,json=formatVersion,proto3" json:"format_version,omitempty"`
@@ -386,13 +929,15 @@ type Transfer struct {
 	Target        string                 `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
 	Snapshot      *RegionSnapshot        `protobuf:"bytes,5,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
 	Activated     bool                   `protobuf:"varint,6,opt,name=activated,proto3" json:"activated,omitempty"`
+	// Present instead of snapshot for a shared-authority handoff.
+	Authority     *AuthorityTransfer `protobuf:"bytes,7,opt,name=authority,proto3" json:"authority,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Transfer) Reset() {
 	*x = Transfer{}
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[5]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -404,7 +949,7 @@ func (x *Transfer) String() string {
 func (*Transfer) ProtoMessage() {}
 
 func (x *Transfer) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[5]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -417,7 +962,7 @@ func (x *Transfer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Transfer.ProtoReflect.Descriptor instead.
 func (*Transfer) Descriptor() ([]byte, []int) {
-	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{5}
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *Transfer) GetFormatVersion() uint64 {
@@ -462,6 +1007,13 @@ func (x *Transfer) GetActivated() bool {
 	return false
 }
 
+func (x *Transfer) GetAuthority() *AuthorityTransfer {
+	if x != nil {
+		return x.Authority
+	}
+	return nil
+}
+
 type TransferRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	NodeId          string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
@@ -475,7 +1027,7 @@ type TransferRequest struct {
 
 func (x *TransferRequest) Reset() {
 	*x = TransferRequest{}
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[6]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -487,7 +1039,7 @@ func (x *TransferRequest) String() string {
 func (*TransferRequest) ProtoMessage() {}
 
 func (x *TransferRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[6]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -500,7 +1052,7 @@ func (x *TransferRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TransferRequest.ProtoReflect.Descriptor instead.
 func (*TransferRequest) Descriptor() ([]byte, []int) {
-	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{6}
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *TransferRequest) GetNodeId() string {
@@ -539,16 +1091,19 @@ func (x *TransferRequest) GetLeaseDurationMs() int64 {
 }
 
 type TransferResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Transfer      *Transfer              `protobuf:"bytes,2,opt,name=transfer,proto3" json:"transfer,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	NodeId   string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Transfer *Transfer              `protobuf:"bytes,2,opt,name=transfer,proto3" json:"transfer,omitempty"`
+	// Required by the source sidecar for CompleteTransfer with shared authority.
+	// The receipt must match this ID, the plan target/Region, and epoch - 1.
+	CheckpointId  string `protobuf:"bytes,3,opt,name=checkpoint_id,json=checkpointId,proto3" json:"checkpoint_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TransferResponse) Reset() {
 	*x = TransferResponse{}
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[7]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -560,7 +1115,7 @@ func (x *TransferResponse) String() string {
 func (*TransferResponse) ProtoMessage() {}
 
 func (x *TransferResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[7]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -573,7 +1128,7 @@ func (x *TransferResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TransferResponse.ProtoReflect.Descriptor instead.
 func (*TransferResponse) Descriptor() ([]byte, []int) {
-	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{7}
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *TransferResponse) GetNodeId() string {
@@ -590,6 +1145,13 @@ func (x *TransferResponse) GetTransfer() *Transfer {
 	return nil
 }
 
+func (x *TransferResponse) GetCheckpointId() string {
+	if x != nil {
+		return x.CheckpointId
+	}
+	return ""
+}
+
 type LeaseResponse struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	Epoch          uint64                 `protobuf:"varint,1,opt,name=epoch,proto3" json:"epoch,omitempty"`
@@ -603,7 +1165,7 @@ type LeaseResponse struct {
 
 func (x *LeaseResponse) Reset() {
 	*x = LeaseResponse{}
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[8]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -615,7 +1177,7 @@ func (x *LeaseResponse) String() string {
 func (*LeaseResponse) ProtoMessage() {}
 
 func (x *LeaseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_loom_region_v1_region_proto_msgTypes[8]
+	mi := &file_proto_loom_region_v1_region_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -628,7 +1190,7 @@ func (x *LeaseResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LeaseResponse.ProtoReflect.Descriptor instead.
 func (*LeaseResponse) Descriptor() ([]byte, []int) {
-	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{8}
+	return file_proto_loom_region_v1_region_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *LeaseResponse) GetEpoch() uint64 {
@@ -687,7 +1249,50 @@ const file_proto_loom_region_v1_region_proto_rawDesc = "" +
 	"\x0eReleaseRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12.\n" +
 	"\x06region\x18\x02 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12\x14\n" +
-	"\x05epoch\x18\x03 \x01(\x04R\x05epoch\"\xa6\x03\n" +
+	"\x05epoch\x18\x03 \x01(\x04R\x05epoch\"v\n" +
+	"\x15AuthorizeWriteRequest\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12.\n" +
+	"\x06region\x18\x02 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12\x14\n" +
+	"\x05epoch\x18\x03 \x01(\x04R\x05epoch\"\xfa\x02\n" +
+	"\x12CheckpointMetadata\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12.\n" +
+	"\x06region\x18\x02 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12\x14\n" +
+	"\x05epoch\x18\x03 \x01(\x04R\x05epoch\x12$\n" +
+	"\x0esource_node_id\x18\x04 \x01(\tR\fsourceNodeId\x12$\n" +
+	"\x0etarget_node_id\x18\x05 \x01(\tR\ftargetNodeId\x12\x12\n" +
+	"\x04size\x18\x06 \x01(\x03R\x04size\x12\x1a\n" +
+	"\bchecksum\x18\a \x01(\tR\bchecksum\x129\n" +
+	"\n" +
+	"created_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x12\x1a\n" +
+	"\brestored\x18\t \x01(\bR\brestored\x12;\n" +
+	"\vrestored_at\x18\n" +
+	" \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"restoredAt\"\xad\x02\n" +
+	"\x18CheckpointReceiptRequest\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12#\n" +
+	"\rcheckpoint_id\x18\x02 \x01(\tR\fcheckpointId\x12$\n" +
+	"\x0esource_node_id\x18\x03 \x01(\tR\fsourceNodeId\x12%\n" +
+	"\x0esource_address\x18\x04 \x01(\tR\rsourceAddress\x12.\n" +
+	"\x06region\x18\x05 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12\x14\n" +
+	"\x05epoch\x18\x06 \x01(\x04R\x05epoch\x12$\n" +
+	"\x0etarget_node_id\x18\a \x01(\tR\ftargetNodeId\x12\x1a\n" +
+	"\bchecksum\x18\b \x01(\tR\bchecksum\"\xb5\x01\n" +
+	"\x14PutCheckpointRequest\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12.\n" +
+	"\x06region\x18\x02 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12\x14\n" +
+	"\x05epoch\x18\x03 \x01(\x04R\x05epoch\x12$\n" +
+	"\x0etarget_node_id\x18\x04 \x01(\tR\ftargetNodeId\x12\x18\n" +
+	"\apayload\x18\x05 \x01(\fR\apayload\"\xe7\x01\n" +
+	"\x14GetCheckpointRequest\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12#\n" +
+	"\rcheckpoint_id\x18\x02 \x01(\tR\fcheckpointId\x12$\n" +
+	"\x0esource_node_id\x18\x03 \x01(\tR\fsourceNodeId\x12%\n" +
+	"\x0esource_address\x18\x04 \x01(\tR\rsourceAddress\x12.\n" +
+	"\x06region\x18\x05 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12\x14\n" +
+	"\x05epoch\x18\x06 \x01(\x04R\x05epoch\"m\n" +
+	"\x11CheckpointPayload\x12>\n" +
+	"\bmetadata\x18\x01 \x01(\v2\".loom.region.v1.CheckpointMetadataR\bmetadata\x12\x18\n" +
+	"\apayload\x18\x02 \x01(\fR\apayload\"\xa6\x03\n" +
 	"\x0eRegionSnapshot\x12%\n" +
 	"\x0eformat_version\x18\x01 \x01(\x04R\rformatVersion\x12.\n" +
 	"\x06region\x18\x02 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12\x14\n" +
@@ -700,29 +1305,35 @@ const file_proto_loom_region_v1_region_proto_rawDesc = "" +
 	"\bchecksum\x18\t \x01(\tR\bchecksum\x1a9\n" +
 	"\vChunksEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"\xd1\x01\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"\x80\x01\n" +
+	"\x11AuthorityTransfer\x12.\n" +
+	"\x06region\x18\x01 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12;\n" +
+	"\vdrain_until\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"drainUntil\"\x92\x02\n" +
 	"\bTransfer\x12%\n" +
 	"\x0eformat_version\x18\x01 \x01(\x04R\rformatVersion\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x16\n" +
 	"\x06source\x18\x03 \x01(\tR\x06source\x12\x16\n" +
 	"\x06target\x18\x04 \x01(\tR\x06target\x12:\n" +
 	"\bsnapshot\x18\x05 \x01(\v2\x1e.loom.region.v1.RegionSnapshotR\bsnapshot\x12\x1c\n" +
-	"\tactivated\x18\x06 \x01(\bR\tactivated\"\xc2\x01\n" +
+	"\tactivated\x18\x06 \x01(\bR\tactivated\x12?\n" +
+	"\tauthority\x18\a \x01(\v2!.loom.region.v1.AuthorityTransferR\tauthority\"\xc2\x01\n" +
 	"\x0fTransferRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12.\n" +
 	"\x06region\x18\x02 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12\x14\n" +
 	"\x05epoch\x18\x03 \x01(\x04R\x05epoch\x12$\n" +
 	"\x0etarget_node_id\x18\x04 \x01(\tR\ftargetNodeId\x12*\n" +
-	"\x11lease_duration_ms\x18\x05 \x01(\x03R\x0fleaseDurationMs\"a\n" +
+	"\x11lease_duration_ms\x18\x05 \x01(\x03R\x0fleaseDurationMs\"\x86\x01\n" +
 	"\x10TransferResponse\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x124\n" +
-	"\btransfer\x18\x02 \x01(\v2\x18.loom.region.v1.TransferR\btransfer\"\xb3\x01\n" +
+	"\btransfer\x18\x02 \x01(\v2\x18.loom.region.v1.TransferR\btransfer\x12#\n" +
+	"\rcheckpoint_id\x18\x03 \x01(\tR\fcheckpointId\"\xb3\x01\n" +
 	"\rLeaseResponse\x12\x14\n" +
 	"\x05epoch\x18\x01 \x01(\x04R\x05epoch\x12\x14\n" +
 	"\x05owner\x18\x02 \x01(\tR\x05owner\x12\x14\n" +
 	"\x05state\x18\x03 \x01(\tR\x05state\x12D\n" +
 	"\x10lease_expires_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\x0eleaseExpiresAt\x12\x1a\n" +
-	"\bsequence\x18\x05 \x01(\x04R\bsequence2\x92\x05\n" +
+	"\bsequence\x18\x05 \x01(\x04R\bsequence2\xea\x05\n" +
 	"\rRegionService\x12H\n" +
 	"\aAcquire\x12\x1e.loom.region.v1.AcquireRequest\x1a\x1d.loom.region.v1.LeaseResponse\x12D\n" +
 	"\x05Renew\x12\x1c.loom.region.v1.RenewRequest\x1a\x1d.loom.region.v1.LeaseResponse\x12H\n" +
@@ -731,7 +1342,13 @@ const file_proto_loom_region_v1_region_proto_rawDesc = "" +
 	"\fJoinTransfer\x12 .loom.region.v1.TransferResponse\x1a .loom.region.v1.TransferResponse\x12V\n" +
 	"\x10ActivateTransfer\x12 .loom.region.v1.TransferResponse\x1a .loom.region.v1.TransferResponse\x12S\n" +
 	"\x10CompleteTransfer\x12 .loom.region.v1.TransferResponse\x1a\x1d.loom.region.v1.LeaseResponse\x12P\n" +
-	"\rAbortTransfer\x12 .loom.region.v1.TransferResponse\x1a\x1d.loom.region.v1.LeaseResponseBV\n" +
+	"\rAbortTransfer\x12 .loom.region.v1.TransferResponse\x1a\x1d.loom.region.v1.LeaseResponse\x12V\n" +
+	"\x0eAuthorizeWrite\x12%.loom.region.v1.AuthorizeWriteRequest\x1a\x1d.loom.region.v1.LeaseResponse2\x8b\x03\n" +
+	"\x11CheckpointService\x12Y\n" +
+	"\rPutCheckpoint\x12$.loom.region.v1.PutCheckpointRequest\x1a\".loom.region.v1.CheckpointMetadata\x12X\n" +
+	"\rGetCheckpoint\x12$.loom.region.v1.GetCheckpointRequest\x1a!.loom.region.v1.CheckpointPayload\x12_\n" +
+	"\x0fConfirmRestored\x12(.loom.region.v1.CheckpointReceiptRequest\x1a\".loom.region.v1.CheckpointMetadata\x12`\n" +
+	"\x10CheckpointStatus\x12(.loom.region.v1.CheckpointReceiptRequest\x1a\".loom.region.v1.CheckpointMetadataBV\n" +
 	"\x19mc.weavery.loom.region.v1P\x01Z7github.com/WeaveryMC/loom/proto/loom/region/v1;regionv1b\x06proto3"
 
 var (
@@ -746,52 +1363,80 @@ func file_proto_loom_region_v1_region_proto_rawDescGZIP() []byte {
 	return file_proto_loom_region_v1_region_proto_rawDescData
 }
 
-var file_proto_loom_region_v1_region_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_proto_loom_region_v1_region_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_proto_loom_region_v1_region_proto_goTypes = []any{
-	(*Region)(nil),                // 0: loom.region.v1.Region
-	(*AcquireRequest)(nil),        // 1: loom.region.v1.AcquireRequest
-	(*RenewRequest)(nil),          // 2: loom.region.v1.RenewRequest
-	(*ReleaseRequest)(nil),        // 3: loom.region.v1.ReleaseRequest
-	(*RegionSnapshot)(nil),        // 4: loom.region.v1.RegionSnapshot
-	(*Transfer)(nil),              // 5: loom.region.v1.Transfer
-	(*TransferRequest)(nil),       // 6: loom.region.v1.TransferRequest
-	(*TransferResponse)(nil),      // 7: loom.region.v1.TransferResponse
-	(*LeaseResponse)(nil),         // 8: loom.region.v1.LeaseResponse
-	nil,                           // 9: loom.region.v1.RegionSnapshot.ChunksEntry
-	(*timestamppb.Timestamp)(nil), // 10: google.protobuf.Timestamp
+	(*Region)(nil),                   // 0: loom.region.v1.Region
+	(*AcquireRequest)(nil),           // 1: loom.region.v1.AcquireRequest
+	(*RenewRequest)(nil),             // 2: loom.region.v1.RenewRequest
+	(*ReleaseRequest)(nil),           // 3: loom.region.v1.ReleaseRequest
+	(*AuthorizeWriteRequest)(nil),    // 4: loom.region.v1.AuthorizeWriteRequest
+	(*CheckpointMetadata)(nil),       // 5: loom.region.v1.CheckpointMetadata
+	(*CheckpointReceiptRequest)(nil), // 6: loom.region.v1.CheckpointReceiptRequest
+	(*PutCheckpointRequest)(nil),     // 7: loom.region.v1.PutCheckpointRequest
+	(*GetCheckpointRequest)(nil),     // 8: loom.region.v1.GetCheckpointRequest
+	(*CheckpointPayload)(nil),        // 9: loom.region.v1.CheckpointPayload
+	(*RegionSnapshot)(nil),           // 10: loom.region.v1.RegionSnapshot
+	(*AuthorityTransfer)(nil),        // 11: loom.region.v1.AuthorityTransfer
+	(*Transfer)(nil),                 // 12: loom.region.v1.Transfer
+	(*TransferRequest)(nil),          // 13: loom.region.v1.TransferRequest
+	(*TransferResponse)(nil),         // 14: loom.region.v1.TransferResponse
+	(*LeaseResponse)(nil),            // 15: loom.region.v1.LeaseResponse
+	nil,                              // 16: loom.region.v1.RegionSnapshot.ChunksEntry
+	(*timestamppb.Timestamp)(nil),    // 17: google.protobuf.Timestamp
 }
 var file_proto_loom_region_v1_region_proto_depIdxs = []int32{
 	0,  // 0: loom.region.v1.AcquireRequest.region:type_name -> loom.region.v1.Region
 	0,  // 1: loom.region.v1.RenewRequest.region:type_name -> loom.region.v1.Region
 	0,  // 2: loom.region.v1.ReleaseRequest.region:type_name -> loom.region.v1.Region
-	0,  // 3: loom.region.v1.RegionSnapshot.region:type_name -> loom.region.v1.Region
-	10, // 4: loom.region.v1.RegionSnapshot.lease_expires_at:type_name -> google.protobuf.Timestamp
-	9,  // 5: loom.region.v1.RegionSnapshot.chunks:type_name -> loom.region.v1.RegionSnapshot.ChunksEntry
-	4,  // 6: loom.region.v1.Transfer.snapshot:type_name -> loom.region.v1.RegionSnapshot
-	0,  // 7: loom.region.v1.TransferRequest.region:type_name -> loom.region.v1.Region
-	5,  // 8: loom.region.v1.TransferResponse.transfer:type_name -> loom.region.v1.Transfer
-	10, // 9: loom.region.v1.LeaseResponse.lease_expires_at:type_name -> google.protobuf.Timestamp
-	1,  // 10: loom.region.v1.RegionService.Acquire:input_type -> loom.region.v1.AcquireRequest
-	2,  // 11: loom.region.v1.RegionService.Renew:input_type -> loom.region.v1.RenewRequest
-	3,  // 12: loom.region.v1.RegionService.Release:input_type -> loom.region.v1.ReleaseRequest
-	6,  // 13: loom.region.v1.RegionService.PrepareTransfer:input_type -> loom.region.v1.TransferRequest
-	7,  // 14: loom.region.v1.RegionService.JoinTransfer:input_type -> loom.region.v1.TransferResponse
-	7,  // 15: loom.region.v1.RegionService.ActivateTransfer:input_type -> loom.region.v1.TransferResponse
-	7,  // 16: loom.region.v1.RegionService.CompleteTransfer:input_type -> loom.region.v1.TransferResponse
-	7,  // 17: loom.region.v1.RegionService.AbortTransfer:input_type -> loom.region.v1.TransferResponse
-	8,  // 18: loom.region.v1.RegionService.Acquire:output_type -> loom.region.v1.LeaseResponse
-	8,  // 19: loom.region.v1.RegionService.Renew:output_type -> loom.region.v1.LeaseResponse
-	8,  // 20: loom.region.v1.RegionService.Release:output_type -> loom.region.v1.LeaseResponse
-	7,  // 21: loom.region.v1.RegionService.PrepareTransfer:output_type -> loom.region.v1.TransferResponse
-	7,  // 22: loom.region.v1.RegionService.JoinTransfer:output_type -> loom.region.v1.TransferResponse
-	7,  // 23: loom.region.v1.RegionService.ActivateTransfer:output_type -> loom.region.v1.TransferResponse
-	8,  // 24: loom.region.v1.RegionService.CompleteTransfer:output_type -> loom.region.v1.LeaseResponse
-	8,  // 25: loom.region.v1.RegionService.AbortTransfer:output_type -> loom.region.v1.LeaseResponse
-	18, // [18:26] is the sub-list for method output_type
-	10, // [10:18] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	0,  // 3: loom.region.v1.AuthorizeWriteRequest.region:type_name -> loom.region.v1.Region
+	0,  // 4: loom.region.v1.CheckpointMetadata.region:type_name -> loom.region.v1.Region
+	17, // 5: loom.region.v1.CheckpointMetadata.created_at:type_name -> google.protobuf.Timestamp
+	17, // 6: loom.region.v1.CheckpointMetadata.restored_at:type_name -> google.protobuf.Timestamp
+	0,  // 7: loom.region.v1.CheckpointReceiptRequest.region:type_name -> loom.region.v1.Region
+	0,  // 8: loom.region.v1.PutCheckpointRequest.region:type_name -> loom.region.v1.Region
+	0,  // 9: loom.region.v1.GetCheckpointRequest.region:type_name -> loom.region.v1.Region
+	5,  // 10: loom.region.v1.CheckpointPayload.metadata:type_name -> loom.region.v1.CheckpointMetadata
+	0,  // 11: loom.region.v1.RegionSnapshot.region:type_name -> loom.region.v1.Region
+	17, // 12: loom.region.v1.RegionSnapshot.lease_expires_at:type_name -> google.protobuf.Timestamp
+	16, // 13: loom.region.v1.RegionSnapshot.chunks:type_name -> loom.region.v1.RegionSnapshot.ChunksEntry
+	0,  // 14: loom.region.v1.AuthorityTransfer.region:type_name -> loom.region.v1.Region
+	17, // 15: loom.region.v1.AuthorityTransfer.drain_until:type_name -> google.protobuf.Timestamp
+	10, // 16: loom.region.v1.Transfer.snapshot:type_name -> loom.region.v1.RegionSnapshot
+	11, // 17: loom.region.v1.Transfer.authority:type_name -> loom.region.v1.AuthorityTransfer
+	0,  // 18: loom.region.v1.TransferRequest.region:type_name -> loom.region.v1.Region
+	12, // 19: loom.region.v1.TransferResponse.transfer:type_name -> loom.region.v1.Transfer
+	17, // 20: loom.region.v1.LeaseResponse.lease_expires_at:type_name -> google.protobuf.Timestamp
+	1,  // 21: loom.region.v1.RegionService.Acquire:input_type -> loom.region.v1.AcquireRequest
+	2,  // 22: loom.region.v1.RegionService.Renew:input_type -> loom.region.v1.RenewRequest
+	3,  // 23: loom.region.v1.RegionService.Release:input_type -> loom.region.v1.ReleaseRequest
+	13, // 24: loom.region.v1.RegionService.PrepareTransfer:input_type -> loom.region.v1.TransferRequest
+	14, // 25: loom.region.v1.RegionService.JoinTransfer:input_type -> loom.region.v1.TransferResponse
+	14, // 26: loom.region.v1.RegionService.ActivateTransfer:input_type -> loom.region.v1.TransferResponse
+	14, // 27: loom.region.v1.RegionService.CompleteTransfer:input_type -> loom.region.v1.TransferResponse
+	14, // 28: loom.region.v1.RegionService.AbortTransfer:input_type -> loom.region.v1.TransferResponse
+	4,  // 29: loom.region.v1.RegionService.AuthorizeWrite:input_type -> loom.region.v1.AuthorizeWriteRequest
+	7,  // 30: loom.region.v1.CheckpointService.PutCheckpoint:input_type -> loom.region.v1.PutCheckpointRequest
+	8,  // 31: loom.region.v1.CheckpointService.GetCheckpoint:input_type -> loom.region.v1.GetCheckpointRequest
+	6,  // 32: loom.region.v1.CheckpointService.ConfirmRestored:input_type -> loom.region.v1.CheckpointReceiptRequest
+	6,  // 33: loom.region.v1.CheckpointService.CheckpointStatus:input_type -> loom.region.v1.CheckpointReceiptRequest
+	15, // 34: loom.region.v1.RegionService.Acquire:output_type -> loom.region.v1.LeaseResponse
+	15, // 35: loom.region.v1.RegionService.Renew:output_type -> loom.region.v1.LeaseResponse
+	15, // 36: loom.region.v1.RegionService.Release:output_type -> loom.region.v1.LeaseResponse
+	14, // 37: loom.region.v1.RegionService.PrepareTransfer:output_type -> loom.region.v1.TransferResponse
+	14, // 38: loom.region.v1.RegionService.JoinTransfer:output_type -> loom.region.v1.TransferResponse
+	14, // 39: loom.region.v1.RegionService.ActivateTransfer:output_type -> loom.region.v1.TransferResponse
+	15, // 40: loom.region.v1.RegionService.CompleteTransfer:output_type -> loom.region.v1.LeaseResponse
+	15, // 41: loom.region.v1.RegionService.AbortTransfer:output_type -> loom.region.v1.LeaseResponse
+	15, // 42: loom.region.v1.RegionService.AuthorizeWrite:output_type -> loom.region.v1.LeaseResponse
+	5,  // 43: loom.region.v1.CheckpointService.PutCheckpoint:output_type -> loom.region.v1.CheckpointMetadata
+	9,  // 44: loom.region.v1.CheckpointService.GetCheckpoint:output_type -> loom.region.v1.CheckpointPayload
+	5,  // 45: loom.region.v1.CheckpointService.ConfirmRestored:output_type -> loom.region.v1.CheckpointMetadata
+	5,  // 46: loom.region.v1.CheckpointService.CheckpointStatus:output_type -> loom.region.v1.CheckpointMetadata
+	34, // [34:47] is the sub-list for method output_type
+	21, // [21:34] is the sub-list for method input_type
+	21, // [21:21] is the sub-list for extension type_name
+	21, // [21:21] is the sub-list for extension extendee
+	0,  // [0:21] is the sub-list for field type_name
 }
 
 func init() { file_proto_loom_region_v1_region_proto_init() }
@@ -805,9 +1450,9 @@ func file_proto_loom_region_v1_region_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_loom_region_v1_region_proto_rawDesc), len(file_proto_loom_region_v1_region_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   10,
+			NumMessages:   17,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_proto_loom_region_v1_region_proto_goTypes,
 		DependencyIndexes: file_proto_loom_region_v1_region_proto_depIdxs,

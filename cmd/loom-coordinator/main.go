@@ -21,9 +21,12 @@ func main() {
 
 func run(arguments []string) error {
 	if len(arguments) == 0 {
-		return errors.New("usage: loom-coordinator <init|status|update|backup|restore|promote|prepare|join|activate|complete|abort> --node-id <id> --store <path> [options]")
+		return errors.New("usage: loom-coordinator <init|status|update|backup|restore|promote|prepare|join|activate|complete|abort|serve-region-authority> [options]")
 	}
 	command := arguments[0]
+	if command == "serve-region-authority" {
+		return runRegionAuthority(arguments[1:])
+	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	nodeID := flags.String("node-id", "", "stable node ID")
 	storePath := flags.String("store", "", "metadata store path")

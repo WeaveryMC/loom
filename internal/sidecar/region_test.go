@@ -80,6 +80,17 @@ func TestRegionLeaseAndTransferOverGRPC(t *testing.T) {
 	}
 }
 
+func TestRegionErrorDistinguishesLeaseExpiryFromStaleWrites(t *testing.T) {
+	if code := status.Code(regionError(region.ErrLeaseExpired)); code != codes.DeadlineExceeded {
+		t.Fatalf("lease expiry mapped to %s", code)
+	}
+	for _, err := range []error{region.ErrStaleEpoch, region.ErrNotOwner} {
+		if code := status.Code(regionError(err)); code != codes.FailedPrecondition {
+			t.Fatalf("stale write error %v mapped to %s", err, code)
+		}
+	}
+}
+
 func TestRegionValidationAndCorruptTransfer(t *testing.T) {
 	ctx := context.Background()
 	client := newRegionClient(t, ctx, "node-a", t.TempDir())

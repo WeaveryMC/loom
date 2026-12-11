@@ -8,10 +8,8 @@ option go_package = "github.com/WeaveryMC/loom/proto/loom/region/v1;regionv1";
 option java_package = "mc.weavery.loom.region.v1";
 option java_multiple_files = true;
 
-// RegionService is a loopback-only control-plane bridge, not a world-data API.
-// An authority must be shared by workers; independent stores cannot provide
-// cluster-wide exclusion. The initial sidecar embeds one local authority for
-// single-node tick integration tests only.
+// RegionService is the JVM's loopback control bridge. A shared authority serves
+// the same RPCs only inside an authenticated libp2p stream. Neither is a world-data API.
 service RegionService {
   rpc Acquire(AcquireRequest) returns (LeaseResponse);
   rpc Renew(RenewRequest) returns (LeaseResponse);
@@ -21,6 +19,18 @@ service RegionService {
   rpc ActivateTransfer(TransferResponse) returns (TransferResponse);
   rpc CompleteTransfer(TransferResponse) returns (LeaseResponse);
   rpc AbortTransfer(TransferResponse) returns (LeaseResponse);
+  // AuthorizeWrite checks the current lease at the actual storage commit boundary.
+  rpc AuthorizeWrite(AuthorizeWriteRequest) returns (LeaseResponse);
+}
+
+// CheckpointService transfers immutable checkpoint data separately from lease metadata.
+service CheckpointService {
+  rpc PutCheckpoint(PutCheckpointRequest) returns (CheckpointMetadata);
+  rpc GetCheckpoint(GetCheckpointRequest) returns (CheckpointPayload);
+  // The target asserts restoration of the exact payload checksum. node_id is the target.
+  rpc ConfirmRestored(CheckpointReceiptRequest) returns (CheckpointMetadata);
+  // The local source reads the persisted target receipt. node_id is the source.
+  rpc CheckpointStatus(CheckpointReceiptRequest) returns (CheckpointMetadata);
 }
 
 message Region {
@@ -48,6 +58,61 @@ message ReleaseRequest {
   uint64 epoch = 3;
 }
 
+message AuthorizeWriteRequest {
+  string node_id = 1;
+  Region region = 2;
+  uint64 epoch = 3;
+}
+
+message CheckpointMetadata {
+  string id = 1;
+  Region region = 2;
+  uint64 epoch = 3;
+  string source_node_id = 4;
+  string target_node_id = 5;
+  int64 size = 6;
+  string checksum = 7;
+  google.protobuf.Timestamp created_at = 8;
+  // A separate, authenticated target receipt; not part of immutable checkpoint metadata.
+  bool restored = 9;
+  google.protobuf.Timestamp restored_at = 10;
+}
+
+message CheckpointReceiptRequest {
+  string node_id = 1;
+  string checkpoint_id = 2;
+  string source_node_id = 3;
+  // Required on the target JVM's loopback call; omitted on the forwarded peer call.
+  string source_address = 4;
+  Region region = 5;
+  uint64 epoch = 6;
+  string target_node_id = 7;
+  // Binds the assertion to the immutable bytes returned by GetCheckpoint.
+  string checksum = 8;
+}
+
+message PutCheckpointRequest {
+  string node_id = 1;
+  Region region = 2;
+  uint64 epoch = 3;
+  string target_node_id = 4;
+  bytes payload = 5;
+}
+
+message GetCheckpointRequest {
+  string node_id = 1;
+  string checkpoint_id = 2;
+  string source_node_id = 3;
+  string source_address = 4;
+  Region region = 5;
+  uint64 epoch = 6;
+}
+
+message CheckpointPayload {
+  CheckpointMetadata metadata = 1;
+  bytes payload = 2;
+}
+
 message RegionSnapshot {
   uint64 format_version = 1;
   Region region = 2;
@@ -60,6 +125,11 @@ message RegionSnapshot {
   string checksum = 9;
 }
 
+message AuthorityTransfer {
+  Region region = 1;
+  google.protobuf.Timestamp drain_until = 2;
+}
+
 message Transfer {
   uint64 format_version = 1;
   uint64 epoch = 2;
@@ -67,6 +137,8 @@ message Transfer {
   string target = 4;
   RegionSnapshot snapshot = 5;
   bool activated = 6;
+  // Present instead of snapshot for a shared-authority handoff.
+  AuthorityTransfer authority = 7;
 }
 
 message TransferRequest {
@@ -80,6 +152,9 @@ message TransferRequest {
 message TransferResponse {
   string node_id = 1;
   Transfer transfer = 2;
+  // Required by the source sidecar for CompleteTransfer with shared authority.
+  // The receipt must match this ID, the plan target/Region, and epoch - 1.
+  string checkpoint_id = 3;
 }
 
 message LeaseResponse {

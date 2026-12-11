@@ -16,6 +16,15 @@ type Stream interface {
 	Reset() error
 }
 
+// PeerStream carries the identity verified by the transport handshake, not by the application payload.
+type PeerStream interface {
+	Stream
+	RemotePeerID() string
+	SetDeadline(time.Time) error
+	SetReadDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
+}
+
 // Config controls how a transport node listens and identifies itself.
 type Config struct {
 	IdentityPath             string

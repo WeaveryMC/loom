@@ -4,6 +4,7 @@ import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.StatusRuntimeException;
 import mc.weavery.loom.region.v1.AcquireRequest;
+import mc.weavery.loom.region.v1.AuthorizeWriteRequest;
 import mc.weavery.loom.region.v1.RegionServiceGrpc;
 import mc.weavery.loom.region.v1.ReleaseRequest;
 import mc.weavery.loom.region.v1.RenewRequest;
@@ -14,9 +15,11 @@ import mc.weavery.loom.region.v1.TransferResponse;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /** Local control-plane client. Call blocking methods off server tick threads. */
 public final class RegionControlClient implements AutoCloseable {
+    private static final Pattern CHECKPOINT_ID = Pattern.compile("[0-9a-f]{32}");
     private final String nodeId;
     private final Duration leaseDuration;
     private final Duration timeout;
@@ -49,6 +52,20 @@ public final class RegionControlClient implements AutoCloseable {
                 .setLeaseDurationMs(leaseDuration.toMillis()).build()));
     }
 
+    /** Validates the current lease at a storage commit boundary. */
+    public Lease authorizeWrite(RegionId id, long epoch) {
+        if (epoch <= 0) {
+            throw new IllegalArgumentException("epoch must be positive");
+        }
+        Lease lease = Lease.fromResponse(stub().authorizeWrite(AuthorizeWriteRequest.newBuilder()
+                .setNodeId(nodeId).setRegion(id.toProto()).setEpoch(epoch).build()));
+        if (lease.epoch() != epoch || !lease.owner().equals(nodeId) || lease.state() != Lease.State.LEADER
+                || !lease.expiresAt().isAfter(java.time.Instant.now())) {
+            throw new IllegalStateException("shared authority rejected the write epoch");
+        }
+        return lease;
+    }
+
     public Lease release(RegionId id, long epoch) {
         return Lease.fromResponse(stub().release(ReleaseRequest.newBuilder()
                 .setNodeId(nodeId).setRegion(id.toProto()).setEpoch(epoch).build()));
@@ -69,8 +86,21 @@ public final class RegionControlClient implements AutoCloseable {
         return stub().activateTransfer(TransferResponse.newBuilder().setNodeId(nodeId).setTransfer(transfer).build()).getTransfer();
     }
 
+    /** Local snapshot-mode completion. Shared-authority sidecars reject this without a receipt. */
     public Lease completeTransfer(Transfer transfer) {
-        return Lease.fromResponse(stub().completeTransfer(TransferResponse.newBuilder().setNodeId(nodeId).setTransfer(transfer).build()));
+        return completeTransfer(transfer, null);
+    }
+
+    /** Shared-authority completion bound to a verified target restore receipt. */
+    public Lease completeTransfer(Transfer transfer, String checkpointId) {
+        if (checkpointId != null && !CHECKPOINT_ID.matcher(checkpointId).matches()) {
+            throw new IllegalArgumentException("checkpoint ID must be 32 lowercase hex characters");
+        }
+        TransferResponse.Builder request = TransferResponse.newBuilder().setNodeId(nodeId).setTransfer(transfer);
+        if (checkpointId != null) {
+            request.setCheckpointId(checkpointId);
+        }
+        return Lease.fromResponse(stub().completeTransfer(request.build()));
     }
 
     public Lease abortTransfer(Transfer transfer) {

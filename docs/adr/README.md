@@ -13,5 +13,6 @@ ADRs record why Loom made significant decisions. Keep them short and link implem
 | [0005](0005-read-only-p2p-chunk-cache.md) | Build a versioned read-only P2P chunk cache into the first playable protocol | Accepted |
 | [0006](0006-optional-availability-profiles.md) | Support single-primary and replicated availability profiles | Accepted |
 | [0007](0007-gpl-v3-license.md) | License the main repository and server fork under GPL-3.0 | Accepted |
+| [0008](0008-ordered-checkpoint-handoff.md) | Order a two-JVM Region handoff through immutable checkpoints and restore receipts | Accepted |
 
 New ADRs should include context, decision, consequences, alternatives, and verification. Mark replaced decisions as superseded and link their replacements.

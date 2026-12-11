@@ -160,16 +160,27 @@ func (service *RegionService) AbortTransfer(ctx context.Context, request *region
 	return leaseResponse(snapshot, err)
 }
 
+func (service *RegionService) AuthorizeWrite(ctx context.Context, request *regionv1.AuthorizeWriteRequest) (*regionv1.LeaseResponse, error) {
+	worker, err := service.worker(request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	id, err := parseRegion(request.GetRegion())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return leaseResponse(worker.AuthorizeWrite(ctx, id, request.GetEpoch()))
+}
+
 func regionRequest(nodeID string, id *regionv1.Region, durationMS int64) (region.ID, time.Duration, error) {
 	parsed, err := parseRegion(id)
 	if err != nil || nodeID == "" {
 		return region.ID{}, 0, status.Error(codes.InvalidArgument, "node ID and a valid region are required")
 	}
-	duration := time.Duration(durationMS) * time.Millisecond
-	if duration < minimumLease || duration > maximumLease {
+	if durationMS < minimumLease.Milliseconds() || durationMS > maximumLease.Milliseconds() {
 		return region.ID{}, 0, status.Errorf(codes.InvalidArgument, "lease must be between %s and %s", minimumLease, maximumLease)
 	}
-	return parsed, duration, nil
+	return parsed, time.Duration(durationMS) * time.Millisecond, nil
 }
 
 func parseRegion(id *regionv1.Region) (region.ID, error) {
@@ -187,7 +198,12 @@ func regionError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, region.ErrStaleEpoch) || errors.Is(err, region.ErrNotOwner) || errors.Is(err, region.ErrLeaseExpired) {
+	if errors.Is(err, region.ErrLeaseExpired) {
+		// Expiry is not proof that the data is stale. Moonrise must retain the
+		// current write instead of discarding it like an old-epoch write.
+		return status.Error(codes.DeadlineExceeded, err.Error())
+	}
+	if errors.Is(err, region.ErrStaleEpoch) || errors.Is(err, region.ErrNotOwner) {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	}
 	log.Printf("region authority operation failed: %v", err)
