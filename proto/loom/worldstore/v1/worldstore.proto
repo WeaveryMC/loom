@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package loom.worldstore.v1;
+
+import "loom/region/v1/region.proto";
+
+option go_package = "github.com/WeaveryMC/loom/proto/loom/worldstore/v1;worldstorev1";
+option java_package = "mc.weavery.loom.worldstore.v1";
+option java_multiple_files = true;
+
+// Experimental primary for complete versions of CHUNK_DATA, not Region checkpoints.
+service WorldStoreService {
+  rpc CommitChunk(CommitChunkRequest) returns (ChunkReceipt);
+  rpc ReadChunk(ReadChunkRequest) returns (StoredChunk);
+}
+
+message Chunk {
+  loom.region.v1.Region region = 1;
+  int32 x = 2;
+  int32 z = 3;
+}
+
+message CommitChunkRequest {
+  string node_id = 1;
+  Chunk chunk = 2;
+  uint64 epoch = 3;
+  // A nonzero, 16-byte ID unique to the writer and Region. Retries reuse it and the exact bytes.
+  bytes operation_id = 4;
+  // The last committed sequence for this chunk, or zero for its first write.
+  uint64 previous_sequence = 5;
+  bytes payload = 6;
+}
+
+// A successful receipt describes the already durable version. It is not a lease.
+message ChunkReceipt {
+  uint64 sequence = 1;
+  bytes checksum = 2; // SHA-256 of payload.
+  Chunk chunk = 3;
+  uint64 written_epoch = 4;
+  bytes operation_id = 5;
+}
+
+message ReadChunkRequest {
+  string node_id = 1;
+  Chunk chunk = 2;
+  uint64 epoch = 3; // Current reader's epoch, not necessarily the version's written epoch.
+}
+
+message StoredChunk {
+  ChunkReceipt receipt = 1;
+  bytes payload = 2;
+}

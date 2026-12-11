@@ -27,7 +27,11 @@ func NewAuthorityService(service *authority.Service, members *authority.Membersh
 }
 
 func (service *AuthorityService) caller(ctx context.Context, claimed string) (string, error) {
-	id, ok := service.members.Caller(ctx)
+	return authenticatedWorker(ctx, service.members, claimed)
+}
+
+func authenticatedWorker(ctx context.Context, members *authority.Membership, claimed string) (string, error) {
+	id, ok := members.Caller(ctx)
 	if !ok {
 		return "", status.Error(codes.Unauthenticated, "an authenticated worker stream is required")
 	}

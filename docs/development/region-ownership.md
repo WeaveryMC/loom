@@ -14,7 +14,7 @@ This page describes the early development blob store, not live Minecraft NBT or 
 - The target joins as standby and activates with `epoch + 1`.
 - The source completes as follower; old owners and old epochs cannot write.
 - Abort is allowed only before activation.
-- Checkpoints and JSONL update logs are checksummed and atomically replaced.
+- Snapshots are checksummed and atomically replaced. The development JSONL update log is appended separately and is not crash-replayable. The separate durable chunk journal is described in [ADR 0010](../adr/0010-durable-chunk-journal.md).
 - Cache entries are valid only for their epoch and are invalidated on ownership changes.
 
 This is a single-primary recovery mechanism, not a consensus protocol or zero-data-loss guarantee.

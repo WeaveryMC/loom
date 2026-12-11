@@ -22,6 +22,7 @@ import (
 
 	regionv1 "github.com/WeaveryMC/loom/proto/loom/region/v1"
 	transportv1 "github.com/WeaveryMC/loom/proto/loom/transport/v1"
+	worldstorev1 "github.com/WeaveryMC/loom/proto/loom/worldstore/v1"
 )
 
 type addressFlags []string
@@ -152,6 +153,16 @@ func run(arguments []string) error {
 			return err
 		}
 		regionv1.RegisterRegionServiceServer(server, proxy)
+		dataConnection, err := authority.DialProtocol(node, *sharedAuthority, sidecar.WorldStoreProtocol)
+		if err != nil {
+			return err
+		}
+		defer dataConnection.Close()
+		worldStore, err := sidecar.NewWorldStoreProxy(*nodeID, worldstorev1.NewWorldStoreServiceClient(dataConnection))
+		if err != nil {
+			return err
+		}
+		worldstorev1.RegisterWorldStoreServiceServer(server, worldStore)
 	} else if *regionStore != "" {
 		store, err := region.NewFileStore(*regionStore)
 		if err != nil {
