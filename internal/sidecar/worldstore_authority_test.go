@@ -1,0 +1,129 @@
+package sidecar
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/WeaveryMC/loom/internal/authority"
+	"github.com/WeaveryMC/loom/internal/region"
+	"github.com/WeaveryMC/loom/internal/worldstore"
+	worldstorev1 "github.com/WeaveryMC/loom/proto/loom/worldstore/v1"
+)
+
+type blockingReadWorldStore struct {
+	entry   worldstore.Entry
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (store *blockingReadWorldStore) Append(context.Context, worldstore.Write, func() error) (worldstore.Receipt, error) {
+	return worldstore.Receipt{}, worldstore.ErrInvalid
+}
+
+func (store *blockingReadWorldStore) AppendSnapshot(context.Context, worldstore.SnapshotWrite, func() error) (worldstore.SnapshotReceipt, error) {
+	return worldstore.SnapshotReceipt{}, worldstore.ErrInvalid
+}
+
+func (store *blockingReadWorldStore) LatestSnapshot(context.Context, region.ID, func() error) (worldstore.Snapshot, error) {
+	return worldstore.Snapshot{}, worldstore.ErrInvalid
+}
+
+func (store *blockingReadWorldStore) Latest(ctx context.Context, _ worldstore.Chunk, authorize func() error) (worldstore.Entry, error) {
+	if err := authorize(); err != nil {
+		return worldstore.Entry{}, err
+	}
+	store.once.Do(func() { close(store.entered) })
+	select {
+	case <-store.release:
+		return store.entry, nil
+	case <-ctx.Done():
+		return worldstore.Entry{}, ctx.Err()
+	}
+}
+
+func TestReadChunkDoesNotHoldRegionOrderThroughPayloadRead(t *testing.T) {
+	ctx := context.Background()
+	store, err := authority.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	leases, err := authority.NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := region.ID{World: "minecraft:overworld"}
+	lease, err := leases.Acquire(ctx, "node-a", id, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := worldstore.Chunk{Region: id}
+	journal := &blockingReadWorldStore{
+		entry: worldstore.Entry{
+			Write:   worldstore.Write{Chunk: chunk, Writer: "node-a", Epoch: lease.Epoch, OperationID: [16]byte{1}, Payload: []byte("chunk payload")},
+			Receipt: worldstore.Receipt{Sequence: 1, Checksum: [32]byte{2}},
+		},
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	releaseRead := func() { releaseOnce.Do(func() { close(journal.release) }) }
+	defer releaseRead()
+	service := &WorldStoreAuthority{authority: leases, store: journal}
+	request := &worldstorev1.ReadChunkRequest{
+		NodeId: "node-a",
+		Chunk:  &worldstorev1.Chunk{Region: regionToProto(id)},
+		Epoch:  lease.Epoch,
+	}
+	type readResult struct {
+		entry *worldstorev1.StoredChunk
+		err   error
+	}
+	read := make(chan readResult, 1)
+	go func() {
+		entry, err := service.readChunk(ctx, "node-a", request)
+		read <- readResult{entry: entry, err: err}
+	}()
+	select {
+	case <-journal.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("read did not enter the journal")
+	}
+
+	// An Acquire retry takes the exclusive transition lock even though it does
+	// not change the record. It must not wait for the journal payload read.
+	acquired := make(chan error, 1)
+	go func() {
+		_, err := leases.Acquire(ctx, "node-a", id, time.Minute)
+		acquired <- err
+	}()
+	select {
+	case err := <-acquired:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Region acquisition waited for a journal read")
+	}
+	select {
+	case result := <-read:
+		t.Fatalf("blocked journal read returned early: %+v", result)
+	default:
+	}
+
+	releaseRead()
+	select {
+	case result := <-read:
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		if string(result.entry.GetPayload()) != "chunk payload" || result.entry.GetReceipt().GetSequence() != 1 {
+			t.Fatalf("unexpected stored chunk: %+v", result.entry)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("journal read did not finish")
+	}
+}

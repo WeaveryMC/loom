@@ -16,5 +16,6 @@ ADRs record why Loom made significant decisions. Keep them short and link implem
 | [0008](0008-ordered-checkpoint-handoff.md) | Order a two-JVM Region handoff through immutable checkpoints and restore receipts | Accepted |
 | [0009](0009-online-region-tick-fencing.md) | Fence ordinary online Region ticks with atomic leases and epochs | Accepted |
 | [0010](0010-durable-chunk-journal.md) | Commit chunk versions to a single-primary journal | Accepted |
+| [0011](0011-atomic-region-snapshots.md) | Commit complete Region snapshots atomically | Accepted |
 
 New ADRs should include context, decision, consequences, alternatives, and verification. Mark replaced decisions as superseded and link their replacements.

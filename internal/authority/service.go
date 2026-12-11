@@ -60,7 +60,7 @@ func (service *Service) Renew(ctx context.Context, nodeID string, id region.ID, 
 	if !validActorEpoch(nodeID, epoch) || !validDuration(duration) {
 		return Lease{}, ErrInvalidRequest
 	}
-	state, err := service.store.update(ctx, id, func(current record) (record, error) {
+	state, err := service.store.renew(ctx, id, func(current record) (record, error) {
 		if err := current.requireLeader(nodeID, epoch); err != nil {
 			return record{}, err
 		}
@@ -81,13 +81,14 @@ func (service *Service) AuthorizeWrite(ctx context.Context, nodeID string, id re
 	if !validActorEpoch(nodeID, epoch) {
 		return Lease{}, ErrInvalidRequest
 	}
-	state, err := service.store.withRegion(ctx, id, func(current record) (record, error) {
-		if err := service.requireWritable(current, nodeID, epoch); err != nil {
-			return record{}, err
-		}
-		return current, nil
-	})
-	return state.Lease, err
+	state, err := service.store.snapshot(ctx, id)
+	if err != nil {
+		return Lease{}, err
+	}
+	if err := service.requireWritable(state, nodeID, epoch); err != nil {
+		return Lease{}, err
+	}
+	return state.Lease, nil
 }
 
 // WithWritableLease holds the Region order boundary until local storage returns.
@@ -97,19 +98,18 @@ func (service *Service) WithWritableLease(ctx context.Context, nodeID string, id
 	if !validActorEpoch(nodeID, epoch) || use == nil {
 		return ErrInvalidRequest
 	}
-	_, err := service.store.withRegion(ctx, id, func(current record) (record, error) {
+	return service.store.withOrder(ctx, id, func(snapshot func() record) error {
 		authorize := func() error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			return service.requireWritable(current, nodeID, epoch)
+			return service.requireWritable(snapshot(), nodeID, epoch)
 		}
 		if err := authorize(); err != nil {
-			return record{}, err
+			return err
 		}
-		return current, use(authorize)
+		return use(authorize)
 	})
-	return err
 }
 
 func (service *Service) requireWritable(current record, nodeID string, epoch uint64) error {

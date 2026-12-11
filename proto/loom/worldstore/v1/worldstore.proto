@@ -12,6 +12,9 @@ option java_multiple_files = true;
 service WorldStoreService {
   rpc CommitChunk(CommitChunkRequest) returns (ChunkReceipt);
   rpc ReadChunk(ReadChunkRequest) returns (StoredChunk);
+  // One immutable full-Region checkpoint and its manifest in a single journal commit.
+  rpc CommitRegionSnapshot(CommitRegionSnapshotRequest) returns (RegionSnapshotReceipt);
+  rpc ReadLatestRegionSnapshot(ReadLatestRegionSnapshotRequest) returns (StoredRegionSnapshot);
 }
 
 message Chunk {
@@ -48,5 +51,40 @@ message ReadChunkRequest {
 
 message StoredChunk {
   ChunkReceipt receipt = 1;
+  bytes payload = 2;
+}
+
+message CommitRegionSnapshotRequest {
+  string node_id = 1;
+  loom.region.v1.Region region = 2;
+  uint64 epoch = 3;
+  // A stable 16-byte ID for this full snapshot, reused only with the exact same bytes.
+  bytes operation_id = 4;
+  // Previous full-snapshot sequence for this Region, or zero for the first snapshot.
+  uint64 previous_sequence = 5;
+  uint32 chunk_count = 6;
+  string payload_format = 7; // moonrise-region-checkpoint-v1
+  bytes payload = 8;
+}
+
+// The full snapshot and its manifest were durable before this receipt was returned.
+message RegionSnapshotReceipt {
+  loom.region.v1.Region region = 1;
+  uint64 sequence = 2;
+  uint64 written_epoch = 3;
+  bytes operation_id = 4;
+  bytes checksum = 5; // SHA-256 of the compressed snapshot payload.
+  string writer_node_id = 6;
+  uint32 chunk_count = 7;
+}
+
+message ReadLatestRegionSnapshotRequest {
+  string node_id = 1;
+  loom.region.v1.Region region = 2;
+  uint64 epoch = 3;
+}
+
+message StoredRegionSnapshot {
+  RegionSnapshotReceipt receipt = 1;
   bytes payload = 2;
 }
