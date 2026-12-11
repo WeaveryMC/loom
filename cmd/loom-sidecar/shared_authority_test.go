@@ -108,28 +108,28 @@ func TestSharedRegionAuthorityProcesses(t *testing.T) {
 	checkpointsB := dialCheckpointService(t, addressB)
 
 	// Keep the source drain window short so the smoke test stays bounded. The
-	// target grant must outlive the multi-megabyte checkpoint restore and
-	// receipt round trip; production workers use grants measured in minutes.
+	// target grant must outlive the multi-megabyte checkpoint and receipt round trip.
 	sourceLease := 3 * time.Second
 	targetLease := time.Minute
 	id := &regionv1.Region{World: "minecraft:overworld", X: 12, Z: -34}
 	renewTarget := func(purpose string, epoch uint64) {
 		t.Helper()
-		retryDeadline := time.Now().Add(20 * time.Second)
+		renewCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
 		for {
-			renewed, err := clientB.Renew(ctx, &regionv1.RenewRequest{
+			renewed, err := clientB.Renew(renewCtx, &regionv1.RenewRequest{
 				NodeId: nodeB, Region: id, Epoch: epoch, LeaseDurationMs: targetLease.Milliseconds(),
 			})
-			if err == nil && renewed.GetOwner() == nodeB {
+			if err == nil && renewed.GetOwner() == nodeB && renewed.GetEpoch() == epoch && renewed.GetState() == "leader" {
 				return
 			}
-			if !retryableLeaseRenewal(err) || !time.Now().Before(retryDeadline) {
+			if !retryableLeaseRenewal(err) || renewCtx.Err() != nil {
 				t.Fatalf("%s: %v, %v", purpose, renewed, err)
 			}
 			select {
 			case <-time.After(100 * time.Millisecond):
-			case <-ctx.Done():
-				t.Fatalf("%s: %v, %v", purpose, renewed, ctx.Err())
+			case <-renewCtx.Done():
+				t.Fatalf("%s: %v, %v", purpose, renewed, renewCtx.Err())
 			}
 		}
 	}
