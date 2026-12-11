@@ -48,12 +48,14 @@ func TestWorldStorePrimaryRestartProcesses(t *testing.T) {
 
 	startPrimary := func(listen string) (*childProcess, string) {
 		t.Helper()
+		// The advertised address includes the authenticated peer; the bind address does not.
+		bind, _, _ := strings.Cut(listen, "/p2p/")
 		primary := startCommand(t, coordinatorBinary,
 			"serve-region-authority",
 			"--store", leaseDirectory,
 			"--world-store", journalDirectory,
 			"--identity", identityCoordinator,
-			"--listen", listen,
+			"--listen", bind,
 			"--allow-worker", nodeA+"="+peerA,
 			"--allow-worker", nodeB+"="+peerB,
 		)
