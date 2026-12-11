@@ -16,6 +16,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /**
  * Keeps the local lease table current without performing network I/O on ticks.
@@ -73,9 +74,7 @@ public final class LeaseCoordinator implements AutoCloseable {
         if (requested.isEmpty()) {
             return CompletableFuture.completedFuture(null);
         }
-        CompletableFuture<Void> shared = pendingFootprints.computeIfAbsent(requested, this::startFootprintAcquire);
-        shared.whenComplete((ignored, error) -> pendingFootprints.remove(requested, shared));
-        return shared.copy();
+        return sharePending(pendingFootprints, requested, () -> startFootprintAcquire(requested)).copy();
     }
 
     private CompletableFuture<Void> startFootprintAcquire(Set<RegionId> requested) {
@@ -109,7 +108,7 @@ public final class LeaseCoordinator implements AutoCloseable {
             // this request was waiting for an earlier Region in its ordered chain.
             return CompletableFuture.completedFuture(current);
         }
-        return pendingAcquisitions.computeIfAbsent(region, this::startAcquire);
+        return sharePending(pendingAcquisitions, region, () -> startAcquire(region));
     }
 
     private CompletableFuture<Lease> startAcquire(RegionId region) {
@@ -124,9 +123,7 @@ public final class LeaseCoordinator implements AutoCloseable {
         } catch (RejectedExecutionException exception) {
             return CompletableFuture.failedFuture(exception);
         }
-        CompletableFuture<Lease> future = launched;
-        future.whenComplete((lease, error) -> pendingAcquisitions.remove(region, future));
-        return future;
+        return launched;
     }
 
     private void publish(List<Grant> grants) {
@@ -160,7 +157,7 @@ public final class LeaseCoordinator implements AutoCloseable {
             // create a self-inflicted gap before the lease actually expires.
             RegionId region = entry.getKey();
             long epoch = lease.epoch();
-            pendingRenewals.computeIfAbsent(region, ignored -> startRenewal(region, epoch));
+            sharePending(pendingRenewals, region, () -> startRenewal(region, epoch));
         }
     }
 
@@ -185,9 +182,7 @@ public final class LeaseCoordinator implements AutoCloseable {
         } catch (RejectedExecutionException exception) {
             launched = CompletableFuture.failedFuture(exception);
         }
-        CompletableFuture<Void> future = launched;
-        future.whenComplete((ignored, error) -> pendingRenewals.remove(region, future));
-        return future;
+        return launched;
     }
 
     /** Called by the tick path when the complete lock footprint is unavailable. */
@@ -271,6 +266,38 @@ public final class LeaseCoordinator implements AutoCloseable {
                 ioExecutor.shutdownNow();
             }
         }
+    }
+
+    /**
+     * Shares one in-flight operation without exposing its completion before the pending entry is
+     * removed. The placeholder is installed before work starts, so even an immediately completing
+     * client cannot leave a stale entry behind for the next acquisition or renewal.
+     */
+    private static <K, T> CompletableFuture<T> sharePending(
+            ConcurrentHashMap<K, CompletableFuture<T>> pending, K key,
+            Supplier<CompletableFuture<T>> start) {
+        CompletableFuture<T> future = new CompletableFuture<>();
+        CompletableFuture<T> existing = pending.putIfAbsent(key, future);
+        if (existing != null) {
+            return existing;
+        }
+        final CompletableFuture<T> launched;
+        try {
+            launched = Objects.requireNonNull(start.get());
+        } catch (RuntimeException | Error error) {
+            pending.remove(key, future);
+            future.completeExceptionally(error);
+            return future;
+        }
+        launched.whenComplete((value, error) -> {
+            pending.remove(key, future);
+            if (error != null) {
+                future.completeExceptionally(error);
+            } else {
+                future.complete(value);
+            }
+        });
+        return future;
     }
 
     private static Thread daemon(Runnable runnable, String name) {
