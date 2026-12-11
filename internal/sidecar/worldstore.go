@@ -6,6 +6,7 @@ import (
 	"log"
 
 	"github.com/WeaveryMC/loom/internal/authority"
+	"github.com/WeaveryMC/loom/internal/region"
 	"github.com/WeaveryMC/loom/internal/worldstore"
 	worldstorev1 "github.com/WeaveryMC/loom/proto/loom/worldstore/v1"
 	"google.golang.org/grpc"
@@ -25,7 +26,14 @@ type WorldStoreAuthority struct {
 	worldstorev1.UnimplementedWorldStoreServiceServer
 	authority *authority.Service
 	members   *authority.Membership
-	store     *worldstore.Store
+	store     worldStore
+}
+
+type worldStore interface {
+	Append(context.Context, worldstore.Write, func() error) (worldstore.Receipt, error)
+	Latest(context.Context, worldstore.Chunk, func() error) (worldstore.Entry, error)
+	AppendSnapshot(context.Context, worldstore.SnapshotWrite, func() error) (worldstore.SnapshotReceipt, error)
+	LatestSnapshot(context.Context, region.ID, func() error) (worldstore.Snapshot, error)
 }
 
 func NewWorldStoreAuthority(service *authority.Service, members *authority.Membership, store *worldstore.Store) (*WorldStoreAuthority, error) {
@@ -61,15 +69,19 @@ func (service *WorldStoreAuthority) ReadChunk(ctx context.Context, request *worl
 	if err != nil {
 		return nil, err
 	}
+	return service.readChunk(ctx, nodeID, request)
+}
+
+func (service *WorldStoreAuthority) readChunk(ctx context.Context, nodeID string, request *worldstorev1.ReadChunkRequest) (*worldstorev1.StoredChunk, error) {
 	chunk, err := parseChunk(request.GetChunk())
 	if err != nil {
 		return nil, worldStoreError(err)
 	}
+	// A read is admitted by a live lease but does not retain the ownership order
+	// boundary while the journal reads and copies its payload.
 	if _, err := service.authority.AuthorizeWrite(ctx, nodeID, chunk.Region, request.GetEpoch()); err != nil {
 		return nil, worldStoreError(err)
 	}
-	// A read requires a live lease at entry, not a commit fence retained while
-	// payload checksums and copies are performed.
 	entry, err := service.store.Latest(ctx, chunk, func() error { return nil })
 	if err != nil {
 		return nil, worldStoreError(err)
