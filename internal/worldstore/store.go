@@ -1,10 +1,12 @@
 // Package worldstore implements the single-primary authoritative append log for
-// chunk writes.
+// chunk writes and full-Region snapshots.
 //
 // A Store is a synchronous bbolt database. bbolt's exclusive file lock rejects a
-// second primary, and each Append is one durable transaction that allocates a
-// Region-wide sequence, records the chunk pointer, and indexes the operation for
-// idempotent retries. NoSync is never enabled.
+// second primary, and each Append or AppendSnapshot is one durable transaction
+// that allocates a shared Region-wide sequence, records the chunk pointer or
+// complete Region snapshot, and indexes the operation for idempotent retries.
+// Chunk writes and snapshots share epoch and writer fencing. NoSync is never
+// enabled.
 package worldstore
 
 import (
@@ -44,38 +46,47 @@ const (
 )
 
 const (
-	bucketMeta       = "meta"
-	bucketRegions    = "regions"
-	bucketChunks     = "chunks"
-	bucketEntries    = "entries"
-	bucketOperations = "operations"
+	bucketMeta               = "meta"
+	bucketRegions            = "regions"
+	bucketChunks             = "chunks"
+	bucketEntries            = "entries"
+	bucketOperations         = "operations"
+	bucketSnapshotEntries    = "snapshot-entries"
+	bucketSnapshotHeads      = "snapshot-heads"
+	bucketSnapshotOperations = "snapshot-operations"
 
 	metaSchemaKey   = "schema"
 	metaInstanceKey = "instance"
 
 	schemaMagic = "loom.worldstore.schema.v1"
 
-	entryDomain     = "loom/worldstore/entry/v1\x00"
-	regionDomain    = "loom/worldstore/region-index/v1\x00"
-	chunkDomain     = "loom/worldstore/chunk-index/v1\x00"
-	operationDomain = "loom/worldstore/operation-index/v1\x00"
-	instanceDomain  = "loom/worldstore/instance/v1\x00"
+	entryDomain             = "loom/worldstore/entry/v1\x00"
+	regionDomain            = "loom/worldstore/region-index/v1\x00"
+	chunkDomain             = "loom/worldstore/chunk-index/v1\x00"
+	operationDomain         = "loom/worldstore/operation-index/v1\x00"
+	snapshotEntryDomain     = "loom/worldstore/snapshot-entry/v1\x00"
+	snapshotHeadDomain      = "loom/worldstore/snapshot-head/v1\x00"
+	snapshotOperationDomain = "loom/worldstore/snapshot-operation/v1\x00"
+	instanceDomain          = "loom/worldstore/instance/v1\x00"
 )
+
+var snapshotBuckets = [...]string{bucketSnapshotEntries, bucketSnapshotHeads, bucketSnapshotOperations}
 
 var (
 	// ErrInvalid reports a request that violates the worldstore API contract.
 	ErrInvalid = errors.New("worldstore: invalid request")
 	// ErrRequestConflict reports that an OperationID was already committed with
-	// different write contents.
+	// different write or snapshot contents.
 	ErrRequestConflict = errors.New("worldstore: operation conflict")
 	// ErrVersionConflict reports that PreviousSequence does not match the latest
-	// committed sequence for the requested chunk.
+	// committed sequence for the requested chunk or snapshot.
 	ErrVersionConflict = errors.New("worldstore: previous sequence conflict")
-	// ErrNotFound reports that a valid store has no committed entry for a chunk.
-	ErrNotFound = errors.New("worldstore: chunk not found")
+	// ErrNotFound reports that a valid store has no committed entry for a chunk
+	// or Region snapshot.
+	ErrNotFound = errors.New("worldstore: entry not found")
 	// ErrCorrupt reports damaged or internally inconsistent persistent state.
 	ErrCorrupt = errors.New("worldstore: corrupt store")
-	// ErrExhausted reports that a Region has consumed its positive int64
+	// ErrExhausted reports that a Region has consumed its positive int64 shared
 	// sequence space.
 	ErrExhausted = errors.New("worldstore: sequence space exhausted")
 
@@ -93,14 +104,53 @@ type Chunk struct {
 // Validate checks the Region identity and that Region is the chunk's 8x8
 // Region, using an arithmetic right shift for negative coordinates.
 func (chunk Chunk) Validate() error {
-	if err := chunk.Region.Validate(); err != nil {
+	if err := validateRegionID(chunk.Region); err != nil {
 		return invalidf("chunk Region: %v", err)
-	}
-	if len(chunk.Region.World) > maxWorldBytes || chunk.Region.World == "." || chunk.Region.World == ".." {
-		return invalidf("invalid world name for the chunk journal")
 	}
 	if chunk.Region.X != int(chunk.X>>RegionShift) || chunk.Region.Z != int(chunk.Z>>RegionShift) {
 		return invalidf("chunk %d,%d belongs to Region %d,%d", chunk.X, chunk.Z, chunk.X>>RegionShift, chunk.Z>>RegionShift)
+	}
+	return nil
+}
+
+func validateRegionID(id region.ID) error {
+	if err := id.Validate(); err != nil {
+		return err
+	}
+	if len(id.World) > maxWorldBytes || id.World == "." || id.World == ".." {
+		return errors.New("invalid world name for the journal")
+	}
+	if int64(id.X) < math.MinInt32 || int64(id.X) > math.MaxInt32 ||
+		int64(id.Z) < math.MinInt32 || int64(id.Z) > math.MaxInt32 {
+		return errors.New("Region coordinates must fit in int32")
+	}
+	return nil
+}
+
+func validateWriter(writer string) error {
+	if len(writer) == 0 || len(writer) > maxWriterBytes {
+		return invalidf("writer must be 1..%d bytes", maxWriterBytes)
+	}
+	return nil
+}
+
+func validateEpoch(epoch uint64) error {
+	if epoch == 0 || epoch > math.MaxInt64 {
+		return invalidf("epoch must be in 1..%d", int64(math.MaxInt64))
+	}
+	return nil
+}
+
+func validateOperationID(operation [16]byte) error {
+	if operation == ([16]byte{}) {
+		return invalidf("operation ID must be nonzero")
+	}
+	return nil
+}
+
+func validatePreviousSequence(sequence uint64) error {
+	if sequence > math.MaxInt64 {
+		return invalidf("previous sequence must be at most %d", int64(math.MaxInt64))
 	}
 	return nil
 }
@@ -122,17 +172,17 @@ func (write Write) Validate() error {
 	if err := write.Chunk.Validate(); err != nil {
 		return err
 	}
-	if len(write.Writer) == 0 || len(write.Writer) > maxWriterBytes {
-		return invalidf("writer must be 1..%d bytes", maxWriterBytes)
+	if err := validateWriter(write.Writer); err != nil {
+		return err
 	}
-	if write.Epoch == 0 || write.Epoch > math.MaxInt64 {
-		return invalidf("epoch must be in 1..%d", int64(math.MaxInt64))
+	if err := validateEpoch(write.Epoch); err != nil {
+		return err
 	}
-	if write.OperationID == ([16]byte{}) {
-		return invalidf("operation ID must be nonzero")
+	if err := validateOperationID(write.OperationID); err != nil {
+		return err
 	}
-	if write.PreviousSequence > math.MaxInt64 {
-		return invalidf("previous sequence must be at most %d", int64(math.MaxInt64))
+	if err := validatePreviousSequence(write.PreviousSequence); err != nil {
+		return err
 	}
 	if len(write.Payload) == 0 || len(write.Payload) > MaxPayloadBytes {
 		return invalidf("payload must be 1..%d bytes", MaxPayloadBytes)
@@ -152,9 +202,9 @@ type Entry struct {
 	Receipt Receipt
 }
 
-// Store is a single-primary authoritative chunk append log. All methods are safe
-// for concurrent use; bbolt serializes write transactions and reads observe
-// committed snapshots.
+// Store is a single-primary authoritative append log for chunk versions and
+// full-Region snapshots. All methods are safe for concurrent use; bbolt
+// serializes write transactions and reads observe committed snapshots.
 type Store struct {
 	mu     sync.RWMutex
 	db     *bolt.DB
@@ -168,7 +218,9 @@ type Store struct {
 // A new database receives its schema and persistent instance ID in one
 // transaction and the directory is synced before Open returns. An existing
 // database missing the schema is reported as ErrCorrupt and is never
-// reinitialized as empty. The bbolt exclusive lock rejects a second opener.
+// reinitialized as empty. A valid legacy chunk journal is upgraded in place with
+// empty snapshot buckets after its history is verified. The bbolt exclusive lock
+// rejects a second opener.
 func Open(dir string) (*Store, error) {
 	return openStore(dir, true)
 }
@@ -237,6 +289,10 @@ func openStore(dir string, create bool) (*Store, error) {
 
 	id, err := readIdentity(db)
 	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := ensureSnapshotBuckets(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -439,12 +495,12 @@ func (store *Store) appendTx(tx *bolt.Tx, write Write) (Receipt, error) {
 		}
 	}
 	if regionExists {
-		head, err := loadEntry(tx, store.id, write.Chunk.Region, regionSequence, nil)
+		head, err := loadRegionHead(tx, store.id, write.Chunk.Region, regionSequence)
 		if err != nil {
 			return Receipt{}, err
 		}
-		if write.Epoch < head.Write.Epoch || write.Epoch == head.Write.Epoch && write.Writer != head.Write.Writer {
-			return Receipt{}, fmt.Errorf("%w: Region journal is fenced at epoch %d", ErrVersionConflict, head.Write.Epoch)
+		if write.Epoch < head.Epoch || write.Epoch == head.Epoch && write.Writer != head.Writer {
+			return Receipt{}, fmt.Errorf("%w: Region journal is fenced at epoch %d", ErrVersionConflict, head.Epoch)
 		}
 	}
 	if write.PreviousSequence != chunkSequence {
@@ -456,7 +512,7 @@ func (store *Store) appendTx(tx *bolt.Tx, write Write) (Receipt, error) {
 	sequence := regionSequence + 1
 
 	entryKey := encodeEntryKey(regionKey, sequence)
-	if entries.Get(entryKey) != nil {
+	if entries.Get(entryKey) != nil || tx.Bucket([]byte(bucketSnapshotEntries)).Get(entryKey) != nil {
 		return Receipt{}, corruptf("Region sequence %d is already occupied", sequence)
 	}
 	checksum := sha256.Sum256(write.Payload)
@@ -572,7 +628,10 @@ func initializeIfEmpty(db *bolt.DB) (bool, error) {
 			return nil
 		}
 		created = true
-		for _, name := range []string{bucketMeta, bucketRegions, bucketChunks, bucketEntries, bucketOperations} {
+		for _, name := range []string{
+			bucketMeta, bucketRegions, bucketChunks, bucketEntries, bucketOperations,
+			bucketSnapshotEntries, bucketSnapshotHeads, bucketSnapshotOperations,
+		} {
 			if _, err := tx.CreateBucket([]byte(name)); err != nil {
 				return fmt.Errorf("create bucket %q: %w", name, err)
 			}
@@ -598,7 +657,7 @@ func initializeIfEmpty(db *bolt.DB) (bool, error) {
 func readIdentity(db *bolt.DB) ([16]byte, error) {
 	var id [16]byte
 	err := db.View(func(tx *bolt.Tx) error {
-		if err := validateSchema(tx); err != nil {
+		if err := validateBaseSchema(tx); err != nil {
 			return err
 		}
 		loaded, err := decodeInstance(tx.Bucket([]byte(bucketMeta)).Get([]byte(metaInstanceKey)))
@@ -611,7 +670,43 @@ func readIdentity(db *bolt.DB) ([16]byte, error) {
 	return id, err
 }
 
-func validateSchema(tx *bolt.Tx) error {
+// ensureSnapshotBuckets upgrades a valid legacy chunk journal in place. A
+// database that has only some snapshot buckets is damaged and is never repaired
+// silently.
+func ensureSnapshotBuckets(db *bolt.DB) error {
+	var missing []string
+	err := db.View(func(tx *bolt.Tx) error {
+		for _, name := range snapshotBuckets {
+			if tx.Bucket([]byte(name)) == nil {
+				missing = append(missing, name)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("inspect snapshot journal buckets: %w", err)
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	if len(missing) != len(snapshotBuckets) {
+		return corruptf("snapshot journal buckets are incomplete")
+	}
+	err = db.Update(func(tx *bolt.Tx) error {
+		for _, name := range missing {
+			if _, err := tx.CreateBucket([]byte(name)); err != nil {
+				return fmt.Errorf("create bucket %q: %w", name, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("prepare snapshot journal buckets: %w", err)
+	}
+	return nil
+}
+
+func validateBaseSchema(tx *bolt.Tx) error {
 	meta := tx.Bucket([]byte(bucketMeta))
 	if meta == nil {
 		return corruptf("meta bucket is missing")
@@ -620,6 +715,18 @@ func validateSchema(tx *bolt.Tx) error {
 		return corruptf("schema marker is missing or invalid")
 	}
 	for _, name := range []string{bucketRegions, bucketChunks, bucketEntries, bucketOperations} {
+		if tx.Bucket([]byte(name)) == nil {
+			return corruptf("bucket %q is missing", name)
+		}
+	}
+	return nil
+}
+
+func validateSchema(tx *bolt.Tx) error {
+	if err := validateBaseSchema(tx); err != nil {
+		return err
+	}
+	for _, name := range snapshotBuckets {
 		if tx.Bucket([]byte(name)) == nil {
 			return corruptf("bucket %q is missing", name)
 		}
