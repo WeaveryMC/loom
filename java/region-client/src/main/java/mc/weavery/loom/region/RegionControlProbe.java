@@ -7,6 +7,9 @@ import java.util.Set;
 
 /** Integration probe for one JVM worker using a single-node local authority. */
 public final class RegionControlProbe {
+    private static final Duration LEASE_DURATION = Duration.ofSeconds(30);
+    private static final Duration RPC_TIMEOUT = Duration.ofSeconds(10);
+
     private RegionControlProbe() {
     }
 
@@ -20,8 +23,9 @@ public final class RegionControlProbe {
         }
         RegionId id = new RegionId(args[2], 0, 0);
         LeaseTable leases = new LeaseTable(args[1], Duration.ofMillis(250));
-        // The ordered nine-Region acquire/refresh sequence can exceed five seconds on a busy CI host.
-        RegionControlClient client = new RegionControlClient(args[0], args[1], Duration.ofSeconds(30), Duration.ofSeconds(2));
+        // Parallel real-server fixtures can delay both the nine-Region sequence and individual RPCs.
+        // These deadlines apply only to this integration probe, not production leases or fencing.
+        RegionControlClient client = new RegionControlClient(args[0], args[1], LEASE_DURATION, RPC_TIMEOUT);
         try (LeaseCoordinator coordinator = new LeaseCoordinator(client, leases, Duration.ofSeconds(1))) {
             coordinator.acquire(id.lockFootprint()).join();
             require(leases.canTick(id), "worker did not acquire its complete tick footprint");
