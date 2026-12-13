@@ -47,10 +47,11 @@ ADR 0009 保护普通 Region tick 和 Moonrise 提交，但最初的验收脚本
 
 ## 验证
 
-以下验证于 2026-12-13 通过：
+以下验证于 2026-12-14 通过：
 
-- Loom [#26](https://github.com/WeaveryMC/loom/pull/26) 修复 tick gate 同步完成时的 pending 重试，并以 `aa4a9aff8c1339ccb3111d02a1fbf909868abe5a` 合并；Go race 全套测试、vet、默认分支 CI 和 23 项 region-client 测试通过。ShreddedPaper 聚焦 Loom 套件通过 102 项测试，完整回归通过 10,394 个服务端测试（22 个跳过），零失败、零错误。
+- Loom [#26](https://github.com/WeaveryMC/loom/pull/26) 修复 tick gate 同步完成时的 pending 重试，并以 `aa4a9aff8c1339ccb3111d02a1fbf909868abe5a` 合并。Loom [#28](https://github.com/WeaveryMC/loom/pull/28) 增大仅用于集成 preflight 的租约窗口，并以 `dcbbd10cd3b61a0687a8e6f03da6d10a791dd668` 合并；[#29](https://github.com/WeaveryMC/loom/pull/29) 只增大该探针的单次 RPC 截止时间，并以 `1bfe79d77ab6717fb6a4fc3236161b016be44f39` 合并。Go race 全套测试、vet、默认分支 CI 和 23 项 region-client 测试通过。ShreddedPaper 聚焦 Loom 套件通过 102 项测试，完整回归通过 10,394 个服务端测试（22 个跳过），零失败、零错误。35 项验收工具回归通过，覆盖严格 quit 证据和 launcher 退出后的进程组清理。
 - 既有双 JVM tick runner 再次通过 24 组重叠受保护 tick、续租、冲突拒绝和 sidecar/coordinator 故障失败关闭检查。完整启动恢复 runner 也通过两次恢复、只读复用、分叉/部分目标拒绝和损坏 journal 失败关闭检查。
 - 两个 sidecar 均通过带认证的 acquire/renew/release preflight。A、B 分别在 `Done (` 前完成 Overworld `100,100` 与 `104,100` 的 epoch-1 准入。两个独立 TCP 客户端完成真实 login/configuration/PLAY 和物品使用，放置金块，在普通 `save-all flush` 期间保持在线，并正常断开。
-- 只读审计在线和正常停服后均通过。A 的 play_time 为 106/412，B 为 181/479。玩家 NBT 位置/物品栏与精确落盘的金块一致。没有授权失败、stale discard、closed/unfenced write、off-main 错误、tick 探针或 WorldStore 探针/自动保存；全部一次性进程和目录均已清理。
-- 验收 paperclip SHA-256：`9198c8235127ca48591c0f5b0e9448d6c51f3f77a86a077cf5f720e77e07a6de`。匹配的原版 jar SHA-256：`d052f14d7a173734fba553711e5b570162e2f2a313267ee31a21b975a679be64`。该证据仅覆盖受限真实玩家切片，不证明玩家迁移、已复制的共享 world-store、跨 Region 一致性、生产性能、公网能力或自动 failover。
+- 只读审计在线和正常停服后均通过。A 的 play_time 为 107/370，B 为 149/402。玩家 NBT 位置/物品栏与精确落盘的金块一致。没有授权失败、stale discard、closed/unfenced write、off-main 错误、tick 探针或 WorldStore 探针/自动保存；全部一次性进程和目录均已清理。
+- 另一项单 JVM 验收让一名真实 TCP 玩家从 `100,100` 跨到 `101,100`。直接观察得到 `fromCount=0`、`toCount=1`，两个 Region 都是 `node-a` 的 epoch-1 LEADER，玩家 NBT Pos 属于 `101,100`，chunk `808,800` 精确为金块。主动断开后恰好一条 quit 记录匹配玩家 UUID 与目标 Region，并证明源、目标 Region 均无该玩家。play_time 从在线 107 增长到正常停服后的 1470，没有位置纠正、反向或重复 membership、transfer、ownership 失败或其他禁止的 tick/存储状态。
+- 两项最终玩法验收在同一主机上顺序运行，未放宽正式租约或 RPC 截止时间。验收 paperclip SHA-256：`6aa6aed44b57c0d6284805376a8829baaccae8ddfd2b735abf13c5d80ca877a2`。匹配的原版 jar SHA-256：`d052f14d7a173734fba553711e5b570162e2f2a313267ee31a21b975a679be64`。该证据仅覆盖受限真实玩家和同一 JVM 相邻跨界切片，不证明玩家迁移、已复制的共享 world-store、跨 Region 一致性、生产性能、公网能力或自动 failover。
