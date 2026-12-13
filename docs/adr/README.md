@@ -18,5 +18,6 @@ ADRs record why Loom made significant decisions. Keep them short and link implem
 | [0010](0010-durable-chunk-journal.md) | Commit chunk versions to a single-primary journal | Accepted |
 | [0011](0011-atomic-region-snapshots.md) | Commit complete Region snapshots atomically | Accepted |
 | [0012](0012-startup-region-recovery.md) | Gate server readiness on startup Region recovery | Accepted |
+| [0013](0013-real-player-region-admission.md) | Admit real players only into ready Regions | Accepted |
 
 New ADRs should include context, decision, consequences, alternatives, and verification. Mark replaced decisions as superseded and link their replacements.
