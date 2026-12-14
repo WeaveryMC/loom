@@ -20,6 +20,7 @@ import (
 	"github.com/WeaveryMC/loom/internal/transport"
 	"google.golang.org/grpc"
 
+	playerv1 "github.com/WeaveryMC/loom/proto/loom/player/v1"
 	regionv1 "github.com/WeaveryMC/loom/proto/loom/region/v1"
 	transportv1 "github.com/WeaveryMC/loom/proto/loom/transport/v1"
 	worldstorev1 "github.com/WeaveryMC/loom/proto/loom/worldstore/v1"
@@ -65,6 +66,7 @@ func run(arguments []string) error {
 	regionStore := flags.String("region-store", "", "single-node development region authority directory")
 	checkpointStore := flags.String("checkpoint-store", "", "independent checkpoint replica directory")
 	sharedAuthority := flags.String("authority", "", "shared Region authority multiaddress, including its Peer ID")
+	playerSessions := flags.Bool("player-sessions", false, "enable the experimental player session authority proxy")
 	grpcAddress := flags.String("grpc", "127.0.0.1:50051", "local gRPC listen address")
 	holePunch := flags.Bool("hole-punch", false, "enable DCUtR hole punching")
 	var listen addressFlags
@@ -81,6 +83,9 @@ func run(arguments []string) error {
 	}
 	if *sharedAuthority != "" && *regionStore != "" {
 		return errors.New("--authority and --region-store are mutually exclusive")
+	}
+	if *playerSessions && *sharedAuthority == "" {
+		return errors.New("--player-sessions requires --authority; no local fallback is available")
 	}
 	if (*sharedAuthority != "" || *regionStore != "" || *checkpointStore != "") && *nodeID == "" {
 		return errors.New("--node-id is required with --authority, --region-store, or --checkpoint-store")
@@ -153,6 +158,13 @@ func run(arguments []string) error {
 			return err
 		}
 		regionv1.RegisterRegionServiceServer(server, proxy)
+		if *playerSessions {
+			playerProxy, err := sidecar.NewPlayerSessionProxy(*nodeID, playerv1.NewPlayerSessionServiceClient(connection))
+			if err != nil {
+				return err
+			}
+			playerv1.RegisterPlayerSessionServiceServer(server, playerProxy)
+		}
 		dataConnection, err := authority.DialProtocol(node, *sharedAuthority, sidecar.WorldStoreProtocol)
 		if err != nil {
 			return err

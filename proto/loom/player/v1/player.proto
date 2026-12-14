@@ -1,0 +1,94 @@
+syntax = "proto3";
+
+package loom.player.v1;
+
+option go_package = "github.com/WeaveryMC/loom/proto/loom/player/v1;playerv1";
+option java_package = "mc.weavery.loom.player.v1";
+option java_multiple_files = true;
+
+// PlayerSessionService orders player-only handoffs. The target already owns its
+// Region footprint; this service never moves Region leases or world data.
+// The same API is exposed on the JVM's loopback sidecar and on authenticated
+// allowlisted libp2p streams to the shared session authority.
+service PlayerSessionService {
+  rpc Acquire(PlayerSessionAcquireRequest) returns (PlayerSessionResponse);
+  rpc Query(PlayerSessionQueryRequest) returns (PlayerSessionResponse);
+  rpc Begin(PlayerSessionBeginRequest) returns (PlayerSessionResponse);
+  rpc Seal(PlayerSessionSealRequest) returns (PlayerSessionResponse);
+  rpc TargetReady(PlayerSessionTransitionRequest) returns (PlayerSessionResponse);
+  rpc Commit(PlayerSessionTransitionRequest) returns (PlayerSessionResponse);
+  rpc PrepareJoin(PlayerSessionTransitionRequest) returns (PlayerSessionJoinResponse);
+  rpc JoinComplete(PlayerSessionTransitionRequest) returns (PlayerSessionResponse);
+}
+
+enum PlayerSessionState {
+  PLAYER_SESSION_STATE_UNSPECIFIED = 0;
+  PLAYER_SESSION_STATE_ACTIVE = 1;
+  PLAYER_SESSION_STATE_SEALING = 2;
+  PLAYER_SESSION_STATE_SEALED = 3;
+  PLAYER_SESSION_STATE_TARGET_READY = 4;
+  PLAYER_SESSION_STATE_COMMITTED = 5;
+}
+
+message PlayerSession {
+  uint64 format_version = 1;
+  string player_uuid = 2;
+  uint64 session_epoch = 3;
+  // Empty while SEALED or TARGET_READY has no writer.
+  string owner_node_id = 4;
+  PlayerSessionState state = 5;
+  string source_node_id = 6;
+  string target_node_id = 7;
+  string transfer_id = 8;
+  uint64 transfer_source_epoch = 9;
+  string snapshot_checksum = 10;
+  int64 snapshot_size = 11;
+}
+
+message PlayerSessionAcquireRequest {
+  string node_id = 1;
+  string player_uuid = 2;
+}
+
+message PlayerSessionQueryRequest {
+  string node_id = 1;
+  string player_uuid = 2;
+}
+
+message PlayerSessionBeginRequest {
+  string node_id = 1;
+  string player_uuid = 2;
+  uint64 expected_session_epoch = 3;
+  string target_node_id = 4;
+  string transfer_id = 5;
+}
+
+message PlayerSessionSealRequest {
+  string node_id = 1;
+  string player_uuid = 2;
+  string transfer_id = 3;
+  // The source epoch. Seal atomically publishes source epoch + 1.
+  uint64 expected_session_epoch = 4;
+  bytes snapshot = 5;
+  string snapshot_checksum = 6;
+}
+
+message PlayerSessionTransitionRequest {
+  string node_id = 1;
+  string player_uuid = 2;
+  string transfer_id = 3;
+  uint64 expected_session_epoch = 4;
+  string snapshot_checksum = 5;
+}
+
+message PlayerSessionResponse {
+  PlayerSession session = 1;
+}
+
+message PlayerSessionJoinResponse {
+  PlayerSession session = 1;
+  // Present only while restore_required is true.
+  bytes snapshot = 2;
+  // Remains true across same-target retries until JoinComplete succeeds.
+  bool restore_required = 3;
+}
