@@ -63,6 +63,7 @@ type Record struct {
 	TransferSourceEpoch uint64 `json:"transfer_source_epoch"`
 	SnapshotChecksum    string `json:"snapshot_checksum"`
 	SnapshotSize        int64  `json:"snapshot_size"`
+	TransferSent        bool   `json:"transfer_sent"`
 }
 
 var (
@@ -186,6 +187,7 @@ func (store *Store) Begin(ctx context.Context, nodeID, playerUUID string, expect
 		next.TransferSourceEpoch = expectedEpoch
 		next.SnapshotChecksum = ""
 		next.SnapshotSize = 0
+		next.TransferSent = false
 		if err := snapshots.Delete(key); err != nil {
 			return Record{}, false, err
 		}
@@ -292,6 +294,11 @@ func (store *Store) Commit(ctx context.Context, nodeID, playerUUID, transferID s
 }
 
 func (store *Store) PrepareJoin(ctx context.Context, nodeID, playerUUID, transferID string, expectedEpoch uint64, checksum string) (Record, []byte, bool, error) {
+	return store.PrepareJoinWithIntent(ctx, nodeID, playerUUID, transferID, expectedEpoch, checksum, true)
+}
+
+// PrepareJoinWithIntent admits a real transfer, or a post-send ordinary LOGIN recovery.
+func (store *Store) PrepareJoinWithIntent(ctx context.Context, nodeID, playerUUID, transferID string, expectedEpoch uint64, checksum string, transferredIntent bool) (Record, []byte, bool, error) {
 	if err := validateTransition(nodeID, playerUUID, transferID, expectedEpoch, checksum); err != nil {
 		return Record{}, nil, false, err
 	}
@@ -313,7 +320,15 @@ func (store *Store) PrepareJoin(ctx context.Context, nodeID, playerUUID, transfe
 		switch current.State {
 		case Active:
 			return nil
-		case Sealed, TargetReady, Committed:
+		case Sealed, TargetReady:
+			if !transferredIntent {
+				return ErrPermission
+			}
+			restore = true
+		case Committed:
+			if !transferredIntent && !current.TransferSent {
+				return ErrPermission
+			}
 			restore = true
 		default:
 			return ErrConflict
@@ -333,6 +348,30 @@ func (store *Store) PrepareJoin(ctx context.Context, nodeID, playerUUID, transfe
 		return Record{}, nil, false, err
 	}
 	return result, snapshot, restore, nil
+}
+
+// MarkTransferSent records the source's post-Connection.send event without moving ownership.
+func (store *Store) MarkTransferSent(ctx context.Context, nodeID, playerUUID, transferID string, expectedEpoch uint64, checksum string) (Record, error) {
+	if err := validateTransition(nodeID, playerUUID, transferID, expectedEpoch, checksum); err != nil {
+		return Record{}, err
+	}
+	return store.update(ctx, playerUUID, func(current Record, found bool, _ *bolt.Bucket, _ []byte) (Record, bool, error) {
+		if !found {
+			return Record{}, false, ErrNotFound
+		}
+		if err := requireTransition(current, nodeID, current.SourceNodeID, transferID, expectedEpoch, checksum); err != nil {
+			return Record{}, false, err
+		}
+		if current.State != Committed && current.State != Active {
+			return Record{}, false, ErrConflict
+		}
+		if current.TransferSent {
+			return current, false, nil
+		}
+		next := current
+		next.TransferSent = true
+		return next, true, nil
+	})
 }
 
 func (store *Store) JoinComplete(ctx context.Context, nodeID, playerUUID, transferID string, expectedEpoch uint64, checksum string) (Record, error) {
@@ -461,6 +500,9 @@ func (record Record) validate() error {
 		!validLowerHex(record.TransferID, 32) || !validEpoch(record.TransferSourceEpoch) || record.TransferSourceEpoch == maxEpoch) {
 		return errors.New("invalid player session record transfer")
 	}
+	if record.TransferSent && !hasTransfer {
+		return errors.New("untransferred player session has transfer_sent set")
+	}
 	if (record.SnapshotChecksum == "") != (record.SnapshotSize == 0) || record.SnapshotChecksum != "" &&
 		(!validLowerHex(record.SnapshotChecksum, 64) || record.SnapshotSize < 1 || record.SnapshotSize > MaxSnapshotBytes) {
 		return errors.New("invalid player session record snapshot metadata")
@@ -480,11 +522,11 @@ func (record Record) validate() error {
 			return errors.New("invalid completed player session tombstone")
 		}
 	case Sealing:
-		if !hasTransfer || record.OwnerNodeID != record.SourceNodeID || record.SessionEpoch != record.TransferSourceEpoch || record.SnapshotChecksum != "" {
+		if !hasTransfer || record.OwnerNodeID != record.SourceNodeID || record.SessionEpoch != record.TransferSourceEpoch || record.SnapshotChecksum != "" || record.TransferSent {
 			return errors.New("invalid sealing player session")
 		}
 	case Sealed, TargetReady:
-		if !hasTransfer || record.OwnerNodeID != "" || record.SessionEpoch != record.TransferSourceEpoch+1 || record.SnapshotChecksum == "" {
+		if !hasTransfer || record.OwnerNodeID != "" || record.SessionEpoch != record.TransferSourceEpoch+1 || record.SnapshotChecksum == "" || record.TransferSent {
 			return errors.New("invalid sealed player session")
 		}
 	case Committed:

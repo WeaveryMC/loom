@@ -79,6 +79,56 @@ func (PlayerSessionState) EnumDescriptor() ([]byte, []int) {
 	return file_proto_loom_player_v1_player_proto_rawDescGZIP(), []int{0}
 }
 
+type PlayerSessionJoinIntent int32
+
+const (
+	// Legacy PrepareJoin callers did not carry an intent and retain TRANSFER semantics.
+	PlayerSessionJoinIntent_PLAYER_SESSION_JOIN_INTENT_UNSPECIFIED PlayerSessionJoinIntent = 0
+	PlayerSessionJoinIntent_PLAYER_SESSION_JOIN_INTENT_TRANSFER    PlayerSessionJoinIntent = 1
+	PlayerSessionJoinIntent_PLAYER_SESSION_JOIN_INTENT_LOGIN       PlayerSessionJoinIntent = 2
+)
+
+// Enum value maps for PlayerSessionJoinIntent.
+var (
+	PlayerSessionJoinIntent_name = map[int32]string{
+		0: "PLAYER_SESSION_JOIN_INTENT_UNSPECIFIED",
+		1: "PLAYER_SESSION_JOIN_INTENT_TRANSFER",
+		2: "PLAYER_SESSION_JOIN_INTENT_LOGIN",
+	}
+	PlayerSessionJoinIntent_value = map[string]int32{
+		"PLAYER_SESSION_JOIN_INTENT_UNSPECIFIED": 0,
+		"PLAYER_SESSION_JOIN_INTENT_TRANSFER":    1,
+		"PLAYER_SESSION_JOIN_INTENT_LOGIN":       2,
+	}
+)
+
+func (x PlayerSessionJoinIntent) Enum() *PlayerSessionJoinIntent {
+	p := new(PlayerSessionJoinIntent)
+	*p = x
+	return p
+}
+
+func (x PlayerSessionJoinIntent) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (PlayerSessionJoinIntent) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_loom_player_v1_player_proto_enumTypes[1].Descriptor()
+}
+
+func (PlayerSessionJoinIntent) Type() protoreflect.EnumType {
+	return &file_proto_loom_player_v1_player_proto_enumTypes[1]
+}
+
+func (x PlayerSessionJoinIntent) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use PlayerSessionJoinIntent.Descriptor instead.
+func (PlayerSessionJoinIntent) EnumDescriptor() ([]byte, []int) {
+	return file_proto_loom_player_v1_player_proto_rawDescGZIP(), []int{1}
+}
+
 type PlayerSession struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	FormatVersion uint64                 `protobuf:"varint,1,opt,name=format_version,json=formatVersion,proto3" json:"format_version,omitempty"`
@@ -93,8 +143,10 @@ type PlayerSession struct {
 	TransferSourceEpoch uint64             `protobuf:"varint,9,opt,name=transfer_source_epoch,json=transferSourceEpoch,proto3" json:"transfer_source_epoch,omitempty"`
 	SnapshotChecksum    string             `protobuf:"bytes,10,opt,name=snapshot_checksum,json=snapshotChecksum,proto3" json:"snapshot_checksum,omitempty"`
 	SnapshotSize        int64              `protobuf:"varint,11,opt,name=snapshot_size,json=snapshotSize,proto3" json:"snapshot_size,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Old persisted records and old peers decode the absent value as false.
+	TransferSent  bool `protobuf:"varint,12,opt,name=transfer_sent,json=transferSent,proto3" json:"transfer_sent,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PlayerSession) Reset() {
@@ -202,6 +254,13 @@ func (x *PlayerSession) GetSnapshotSize() int64 {
 		return x.SnapshotSize
 	}
 	return 0
+}
+
+func (x *PlayerSession) GetTransferSent() bool {
+	if x != nil {
+		return x.TransferSent
+	}
+	return false
 }
 
 type PlayerSessionAcquireRequest struct {
@@ -476,8 +535,10 @@ type PlayerSessionTransitionRequest struct {
 	TransferId           string                 `protobuf:"bytes,3,opt,name=transfer_id,json=transferId,proto3" json:"transfer_id,omitempty"`
 	ExpectedSessionEpoch uint64                 `protobuf:"varint,4,opt,name=expected_session_epoch,json=expectedSessionEpoch,proto3" json:"expected_session_epoch,omitempty"`
 	SnapshotChecksum     string                 `protobuf:"bytes,5,opt,name=snapshot_checksum,json=snapshotChecksum,proto3" json:"snapshot_checksum,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// PrepareJoin only. UNSPECIFIED preserves the legacy TRANSFER behavior.
+	JoinIntent    PlayerSessionJoinIntent `protobuf:"varint,6,opt,name=join_intent,json=joinIntent,proto3,enum=loom.player.v1.PlayerSessionJoinIntent" json:"join_intent,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PlayerSessionTransitionRequest) Reset() {
@@ -543,6 +604,13 @@ func (x *PlayerSessionTransitionRequest) GetSnapshotChecksum() string {
 		return x.SnapshotChecksum
 	}
 	return ""
+}
+
+func (x *PlayerSessionTransitionRequest) GetJoinIntent() PlayerSessionJoinIntent {
+	if x != nil {
+		return x.JoinIntent
+	}
+	return PlayerSessionJoinIntent_PLAYER_SESSION_JOIN_INTENT_UNSPECIFIED
 }
 
 type PlayerSessionResponse struct {
@@ -655,7 +723,7 @@ var File_proto_loom_player_v1_player_proto protoreflect.FileDescriptor
 
 const file_proto_loom_player_v1_player_proto_rawDesc = "" +
 	"\n" +
-	"!proto/loom/player/v1/player.proto\x12\x0eloom.player.v1\"\xcd\x03\n" +
+	"!proto/loom/player/v1/player.proto\x12\x0eloom.player.v1\"\xf2\x03\n" +
 	"\rPlayerSession\x12%\n" +
 	"\x0eformat_version\x18\x01 \x01(\x04R\rformatVersion\x12\x1f\n" +
 	"\vplayer_uuid\x18\x02 \x01(\tR\n" +
@@ -670,7 +738,8 @@ const file_proto_loom_player_v1_player_proto_rawDesc = "" +
 	"\x15transfer_source_epoch\x18\t \x01(\x04R\x13transferSourceEpoch\x12+\n" +
 	"\x11snapshot_checksum\x18\n" +
 	" \x01(\tR\x10snapshotChecksum\x12#\n" +
-	"\rsnapshot_size\x18\v \x01(\x03R\fsnapshotSize\"W\n" +
+	"\rsnapshot_size\x18\v \x01(\x03R\fsnapshotSize\x12#\n" +
+	"\rtransfer_sent\x18\f \x01(\bR\ftransferSent\"W\n" +
 	"\x1bPlayerSessionAcquireRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n" +
 	"\vplayer_uuid\x18\x02 \x01(\tR\n" +
@@ -695,7 +764,7 @@ const file_proto_loom_player_v1_player_proto_rawDesc = "" +
 	"transferId\x124\n" +
 	"\x16expected_session_epoch\x18\x04 \x01(\x04R\x14expectedSessionEpoch\x12\x1a\n" +
 	"\bsnapshot\x18\x05 \x01(\fR\bsnapshot\x12+\n" +
-	"\x11snapshot_checksum\x18\x06 \x01(\tR\x10snapshotChecksum\"\xde\x01\n" +
+	"\x11snapshot_checksum\x18\x06 \x01(\tR\x10snapshotChecksum\"\xa8\x02\n" +
 	"\x1ePlayerSessionTransitionRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n" +
 	"\vplayer_uuid\x18\x02 \x01(\tR\n" +
@@ -703,7 +772,9 @@ const file_proto_loom_player_v1_player_proto_rawDesc = "" +
 	"\vtransfer_id\x18\x03 \x01(\tR\n" +
 	"transferId\x124\n" +
 	"\x16expected_session_epoch\x18\x04 \x01(\x04R\x14expectedSessionEpoch\x12+\n" +
-	"\x11snapshot_checksum\x18\x05 \x01(\tR\x10snapshotChecksum\"P\n" +
+	"\x11snapshot_checksum\x18\x05 \x01(\tR\x10snapshotChecksum\x12H\n" +
+	"\vjoin_intent\x18\x06 \x01(\x0e2'.loom.player.v1.PlayerSessionJoinIntentR\n" +
+	"joinIntent\"P\n" +
 	"\x15PlayerSessionResponse\x127\n" +
 	"\asession\x18\x01 \x01(\v2\x1d.loom.player.v1.PlayerSessionR\asession\"\x9b\x01\n" +
 	"\x19PlayerSessionJoinResponse\x127\n" +
@@ -716,14 +787,19 @@ const file_proto_loom_player_v1_player_proto_rawDesc = "" +
 	"\x1cPLAYER_SESSION_STATE_SEALING\x10\x02\x12\x1f\n" +
 	"\x1bPLAYER_SESSION_STATE_SEALED\x10\x03\x12%\n" +
 	"!PLAYER_SESSION_STATE_TARGET_READY\x10\x04\x12\"\n" +
-	"\x1ePLAYER_SESSION_STATE_COMMITTED\x10\x052\x9c\x06\n" +
+	"\x1ePLAYER_SESSION_STATE_COMMITTED\x10\x05*\x94\x01\n" +
+	"\x17PlayerSessionJoinIntent\x12*\n" +
+	"&PLAYER_SESSION_JOIN_INTENT_UNSPECIFIED\x10\x00\x12'\n" +
+	"#PLAYER_SESSION_JOIN_INTENT_TRANSFER\x10\x01\x12$\n" +
+	" PLAYER_SESSION_JOIN_INTENT_LOGIN\x10\x022\x87\a\n" +
 	"\x14PlayerSessionService\x12]\n" +
 	"\aAcquire\x12+.loom.player.v1.PlayerSessionAcquireRequest\x1a%.loom.player.v1.PlayerSessionResponse\x12Y\n" +
 	"\x05Query\x12).loom.player.v1.PlayerSessionQueryRequest\x1a%.loom.player.v1.PlayerSessionResponse\x12Y\n" +
 	"\x05Begin\x12).loom.player.v1.PlayerSessionBeginRequest\x1a%.loom.player.v1.PlayerSessionResponse\x12W\n" +
 	"\x04Seal\x12(.loom.player.v1.PlayerSessionSealRequest\x1a%.loom.player.v1.PlayerSessionResponse\x12d\n" +
 	"\vTargetReady\x12..loom.player.v1.PlayerSessionTransitionRequest\x1a%.loom.player.v1.PlayerSessionResponse\x12_\n" +
-	"\x06Commit\x12..loom.player.v1.PlayerSessionTransitionRequest\x1a%.loom.player.v1.PlayerSessionResponse\x12h\n" +
+	"\x06Commit\x12..loom.player.v1.PlayerSessionTransitionRequest\x1a%.loom.player.v1.PlayerSessionResponse\x12i\n" +
+	"\x10MarkTransferSent\x12..loom.player.v1.PlayerSessionTransitionRequest\x1a%.loom.player.v1.PlayerSessionResponse\x12h\n" +
 	"\vPrepareJoin\x12..loom.player.v1.PlayerSessionTransitionRequest\x1a).loom.player.v1.PlayerSessionJoinResponse\x12e\n" +
 	"\fJoinComplete\x12..loom.player.v1.PlayerSessionTransitionRequest\x1a%.loom.player.v1.PlayerSessionResponseBV\n" +
 	"\x19mc.weavery.loom.player.v1P\x01Z7github.com/WeaveryMC/loom/proto/loom/player/v1;playerv1b\x06proto3"
@@ -740,44 +816,48 @@ func file_proto_loom_player_v1_player_proto_rawDescGZIP() []byte {
 	return file_proto_loom_player_v1_player_proto_rawDescData
 }
 
-var file_proto_loom_player_v1_player_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_proto_loom_player_v1_player_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
 var file_proto_loom_player_v1_player_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_proto_loom_player_v1_player_proto_goTypes = []any{
 	(PlayerSessionState)(0),                // 0: loom.player.v1.PlayerSessionState
-	(*PlayerSession)(nil),                  // 1: loom.player.v1.PlayerSession
-	(*PlayerSessionAcquireRequest)(nil),    // 2: loom.player.v1.PlayerSessionAcquireRequest
-	(*PlayerSessionQueryRequest)(nil),      // 3: loom.player.v1.PlayerSessionQueryRequest
-	(*PlayerSessionBeginRequest)(nil),      // 4: loom.player.v1.PlayerSessionBeginRequest
-	(*PlayerSessionSealRequest)(nil),       // 5: loom.player.v1.PlayerSessionSealRequest
-	(*PlayerSessionTransitionRequest)(nil), // 6: loom.player.v1.PlayerSessionTransitionRequest
-	(*PlayerSessionResponse)(nil),          // 7: loom.player.v1.PlayerSessionResponse
-	(*PlayerSessionJoinResponse)(nil),      // 8: loom.player.v1.PlayerSessionJoinResponse
+	(PlayerSessionJoinIntent)(0),           // 1: loom.player.v1.PlayerSessionJoinIntent
+	(*PlayerSession)(nil),                  // 2: loom.player.v1.PlayerSession
+	(*PlayerSessionAcquireRequest)(nil),    // 3: loom.player.v1.PlayerSessionAcquireRequest
+	(*PlayerSessionQueryRequest)(nil),      // 4: loom.player.v1.PlayerSessionQueryRequest
+	(*PlayerSessionBeginRequest)(nil),      // 5: loom.player.v1.PlayerSessionBeginRequest
+	(*PlayerSessionSealRequest)(nil),       // 6: loom.player.v1.PlayerSessionSealRequest
+	(*PlayerSessionTransitionRequest)(nil), // 7: loom.player.v1.PlayerSessionTransitionRequest
+	(*PlayerSessionResponse)(nil),          // 8: loom.player.v1.PlayerSessionResponse
+	(*PlayerSessionJoinResponse)(nil),      // 9: loom.player.v1.PlayerSessionJoinResponse
 }
 var file_proto_loom_player_v1_player_proto_depIdxs = []int32{
 	0,  // 0: loom.player.v1.PlayerSession.state:type_name -> loom.player.v1.PlayerSessionState
-	1,  // 1: loom.player.v1.PlayerSessionResponse.session:type_name -> loom.player.v1.PlayerSession
-	1,  // 2: loom.player.v1.PlayerSessionJoinResponse.session:type_name -> loom.player.v1.PlayerSession
-	2,  // 3: loom.player.v1.PlayerSessionService.Acquire:input_type -> loom.player.v1.PlayerSessionAcquireRequest
-	3,  // 4: loom.player.v1.PlayerSessionService.Query:input_type -> loom.player.v1.PlayerSessionQueryRequest
-	4,  // 5: loom.player.v1.PlayerSessionService.Begin:input_type -> loom.player.v1.PlayerSessionBeginRequest
-	5,  // 6: loom.player.v1.PlayerSessionService.Seal:input_type -> loom.player.v1.PlayerSessionSealRequest
-	6,  // 7: loom.player.v1.PlayerSessionService.TargetReady:input_type -> loom.player.v1.PlayerSessionTransitionRequest
-	6,  // 8: loom.player.v1.PlayerSessionService.Commit:input_type -> loom.player.v1.PlayerSessionTransitionRequest
-	6,  // 9: loom.player.v1.PlayerSessionService.PrepareJoin:input_type -> loom.player.v1.PlayerSessionTransitionRequest
-	6,  // 10: loom.player.v1.PlayerSessionService.JoinComplete:input_type -> loom.player.v1.PlayerSessionTransitionRequest
-	7,  // 11: loom.player.v1.PlayerSessionService.Acquire:output_type -> loom.player.v1.PlayerSessionResponse
-	7,  // 12: loom.player.v1.PlayerSessionService.Query:output_type -> loom.player.v1.PlayerSessionResponse
-	7,  // 13: loom.player.v1.PlayerSessionService.Begin:output_type -> loom.player.v1.PlayerSessionResponse
-	7,  // 14: loom.player.v1.PlayerSessionService.Seal:output_type -> loom.player.v1.PlayerSessionResponse
-	7,  // 15: loom.player.v1.PlayerSessionService.TargetReady:output_type -> loom.player.v1.PlayerSessionResponse
-	7,  // 16: loom.player.v1.PlayerSessionService.Commit:output_type -> loom.player.v1.PlayerSessionResponse
-	8,  // 17: loom.player.v1.PlayerSessionService.PrepareJoin:output_type -> loom.player.v1.PlayerSessionJoinResponse
-	7,  // 18: loom.player.v1.PlayerSessionService.JoinComplete:output_type -> loom.player.v1.PlayerSessionResponse
-	11, // [11:19] is the sub-list for method output_type
-	3,  // [3:11] is the sub-list for method input_type
-	3,  // [3:3] is the sub-list for extension type_name
-	3,  // [3:3] is the sub-list for extension extendee
-	0,  // [0:3] is the sub-list for field type_name
+	1,  // 1: loom.player.v1.PlayerSessionTransitionRequest.join_intent:type_name -> loom.player.v1.PlayerSessionJoinIntent
+	2,  // 2: loom.player.v1.PlayerSessionResponse.session:type_name -> loom.player.v1.PlayerSession
+	2,  // 3: loom.player.v1.PlayerSessionJoinResponse.session:type_name -> loom.player.v1.PlayerSession
+	3,  // 4: loom.player.v1.PlayerSessionService.Acquire:input_type -> loom.player.v1.PlayerSessionAcquireRequest
+	4,  // 5: loom.player.v1.PlayerSessionService.Query:input_type -> loom.player.v1.PlayerSessionQueryRequest
+	5,  // 6: loom.player.v1.PlayerSessionService.Begin:input_type -> loom.player.v1.PlayerSessionBeginRequest
+	6,  // 7: loom.player.v1.PlayerSessionService.Seal:input_type -> loom.player.v1.PlayerSessionSealRequest
+	7,  // 8: loom.player.v1.PlayerSessionService.TargetReady:input_type -> loom.player.v1.PlayerSessionTransitionRequest
+	7,  // 9: loom.player.v1.PlayerSessionService.Commit:input_type -> loom.player.v1.PlayerSessionTransitionRequest
+	7,  // 10: loom.player.v1.PlayerSessionService.MarkTransferSent:input_type -> loom.player.v1.PlayerSessionTransitionRequest
+	7,  // 11: loom.player.v1.PlayerSessionService.PrepareJoin:input_type -> loom.player.v1.PlayerSessionTransitionRequest
+	7,  // 12: loom.player.v1.PlayerSessionService.JoinComplete:input_type -> loom.player.v1.PlayerSessionTransitionRequest
+	8,  // 13: loom.player.v1.PlayerSessionService.Acquire:output_type -> loom.player.v1.PlayerSessionResponse
+	8,  // 14: loom.player.v1.PlayerSessionService.Query:output_type -> loom.player.v1.PlayerSessionResponse
+	8,  // 15: loom.player.v1.PlayerSessionService.Begin:output_type -> loom.player.v1.PlayerSessionResponse
+	8,  // 16: loom.player.v1.PlayerSessionService.Seal:output_type -> loom.player.v1.PlayerSessionResponse
+	8,  // 17: loom.player.v1.PlayerSessionService.TargetReady:output_type -> loom.player.v1.PlayerSessionResponse
+	8,  // 18: loom.player.v1.PlayerSessionService.Commit:output_type -> loom.player.v1.PlayerSessionResponse
+	8,  // 19: loom.player.v1.PlayerSessionService.MarkTransferSent:output_type -> loom.player.v1.PlayerSessionResponse
+	9,  // 20: loom.player.v1.PlayerSessionService.PrepareJoin:output_type -> loom.player.v1.PlayerSessionJoinResponse
+	8,  // 21: loom.player.v1.PlayerSessionService.JoinComplete:output_type -> loom.player.v1.PlayerSessionResponse
+	13, // [13:22] is the sub-list for method output_type
+	4,  // [4:13] is the sub-list for method input_type
+	4,  // [4:4] is the sub-list for extension type_name
+	4,  // [4:4] is the sub-list for extension extendee
+	0,  // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_proto_loom_player_v1_player_proto_init() }
@@ -790,7 +870,7 @@ func file_proto_loom_player_v1_player_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_loom_player_v1_player_proto_rawDesc), len(file_proto_loom_player_v1_player_proto_rawDesc)),
-			NumEnums:      1,
+			NumEnums:      2,
 			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   1,

@@ -17,6 +17,8 @@ service PlayerSessionService {
   rpc Seal(PlayerSessionSealRequest) returns (PlayerSessionResponse);
   rpc TargetReady(PlayerSessionTransitionRequest) returns (PlayerSessionResponse);
   rpc Commit(PlayerSessionTransitionRequest) returns (PlayerSessionResponse);
+  // Called by the source only after Connection.send has queued the transfer packet.
+  rpc MarkTransferSent(PlayerSessionTransitionRequest) returns (PlayerSessionResponse);
   rpc PrepareJoin(PlayerSessionTransitionRequest) returns (PlayerSessionJoinResponse);
   rpc JoinComplete(PlayerSessionTransitionRequest) returns (PlayerSessionResponse);
 }
@@ -28,6 +30,13 @@ enum PlayerSessionState {
   PLAYER_SESSION_STATE_SEALED = 3;
   PLAYER_SESSION_STATE_TARGET_READY = 4;
   PLAYER_SESSION_STATE_COMMITTED = 5;
+}
+
+enum PlayerSessionJoinIntent {
+  // Legacy PrepareJoin callers did not carry an intent and retain TRANSFER semantics.
+  PLAYER_SESSION_JOIN_INTENT_UNSPECIFIED = 0;
+  PLAYER_SESSION_JOIN_INTENT_TRANSFER = 1;
+  PLAYER_SESSION_JOIN_INTENT_LOGIN = 2;
 }
 
 message PlayerSession {
@@ -43,6 +52,8 @@ message PlayerSession {
   uint64 transfer_source_epoch = 9;
   string snapshot_checksum = 10;
   int64 snapshot_size = 11;
+  // Old persisted records and old peers decode the absent value as false.
+  bool transfer_sent = 12;
 }
 
 message PlayerSessionAcquireRequest {
@@ -79,6 +90,8 @@ message PlayerSessionTransitionRequest {
   string transfer_id = 3;
   uint64 expected_session_epoch = 4;
   string snapshot_checksum = 5;
+  // PrepareJoin only. UNSPECIFIED preserves the legacy TRANSFER behavior.
+  PlayerSessionJoinIntent join_intent = 6;
 }
 
 message PlayerSessionResponse {

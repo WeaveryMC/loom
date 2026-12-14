@@ -211,6 +211,124 @@ func TestLifecycleIdempotencyAndRestart(t *testing.T) {
 	}
 }
 
+func TestTransferSentRecoveryAndLegacyRecord(t *testing.T) {
+	root := t.TempDir()
+	store := openTestStore(t, root)
+	ctx := context.Background()
+	transferID := strings.Repeat("4", 32)
+	payload := []byte("immutable post-send recovery snapshot")
+	_, checksum := sealedForTest(t, store, testPlayer, transferID, payload)
+	if _, err := store.TargetReady(ctx, nodeB, testPlayer, transferID, 2, checksum); err != nil {
+		t.Fatalf("TargetReady: %v", err)
+	}
+	if _, err := store.Commit(ctx, nodeA, testPlayer, transferID, 2, checksum); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close before legacy rewrite: %v", err)
+	}
+
+	// Simulate a record written before transfer_sent existed: JSON absence means false.
+	db, err := bolt.Open(filepath.Join(root, "sessions.db"), 0o600, nil)
+	if err != nil {
+		t.Fatalf("open legacy record: %v", err)
+	}
+	err = db.Update(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte("records"))
+		encoded := bytes.Clone(bucket.Get([]byte(testPlayer)))
+		var legacy map[string]any
+		if err := json.Unmarshal(encoded, &legacy); err != nil {
+			return err
+		}
+		delete(legacy, "transfer_sent")
+		encoded, err = json.Marshal(legacy)
+		if err != nil {
+			return err
+		}
+		return bucket.Put([]byte(testPlayer), encoded)
+	})
+	if closeErr := db.Close(); closeErr != nil && err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		t.Fatalf("rewrite legacy record: %v", err)
+	}
+	store = openTestStore(t, root)
+	committed, err := store.Query(ctx, nodeB, testPlayer)
+	if err != nil || committed.TransferSent {
+		t.Fatalf("legacy COMMITTED record = %+v, %v; transferSent must default false", committed, err)
+	}
+	if _, snapshot, restore, err := store.PrepareJoinWithIntent(ctx, nodeB, testPlayer, transferID, 2, checksum, false); !errors.Is(err, session.ErrPermission) || snapshot != nil || restore {
+		t.Fatalf("pre-send LOGIN leaked a restore: snapshot=%x restore=%v err=%v", snapshot, restore, err)
+	}
+	if _, snapshot, restore, err := store.PrepareJoin(ctx, nodeB, testPlayer, transferID, 2, checksum); err != nil || !restore || !bytes.Equal(snapshot, payload) {
+		t.Fatalf("legacy TRANSFER intent was not preserved: snapshot=%x restore=%v err=%v", snapshot, restore, err)
+	}
+
+	if _, err := store.MarkTransferSent(ctx, nodeB, testPlayer, transferID, 2, checksum); !errors.Is(err, session.ErrPermission) {
+		t.Fatalf("target marked source send: %v", err)
+	}
+	sent, err := store.MarkTransferSent(ctx, nodeA, testPlayer, transferID, 2, checksum)
+	if err != nil || !sent.TransferSent || sent.State != session.Committed || sent.OwnerNodeID != nodeB {
+		t.Fatalf("MarkTransferSent = %+v, %v", sent, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close after send marker: %v", err)
+	}
+	store = openTestStore(t, root)
+
+	for name, call := range map[string]func() error{
+		"wrong UUID": func() error {
+			_, _, _, err := store.PrepareJoinWithIntent(ctx, nodeB, "123e4567-e89b-42d3-a456-426614174001", transferID, 2, checksum, false)
+			return err
+		},
+		"wrong epoch": func() error {
+			_, _, _, err := store.PrepareJoinWithIntent(ctx, nodeB, testPlayer, transferID, 3, checksum, false)
+			return err
+		},
+		"wrong transfer": func() error {
+			_, _, _, err := store.PrepareJoinWithIntent(ctx, nodeB, testPlayer, strings.Repeat("5", 32), 2, checksum, false)
+			return err
+		},
+		"wrong checksum": func() error {
+			_, _, _, err := store.PrepareJoinWithIntent(ctx, nodeB, testPlayer, transferID, 2, strings.Repeat("0", 64), false)
+			return err
+		},
+		"wrong node": func() error {
+			_, _, _, err := store.PrepareJoinWithIntent(ctx, nodeA, testPlayer, transferID, 2, checksum, false)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := call(); !errors.Is(err, session.ErrConflict) && !errors.Is(err, session.ErrPermission) && !errors.Is(err, session.ErrNotFound) {
+				t.Fatalf("mismatched recovery credentials succeeded or returned wrong error: %v", err)
+			}
+		})
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		record, snapshot, restore, err := store.PrepareJoinWithIntent(ctx, nodeB, testPlayer, transferID, 2, checksum, false)
+		if err != nil || !record.TransferSent || !restore || !bytes.Equal(snapshot, payload) {
+			t.Fatalf("post-send LOGIN recovery %d = %+v, restore=%v, snapshot=%x, err=%v", attempt, record, restore, snapshot, err)
+		}
+		snapshot[0] ^= 0xff
+	}
+	repeated, err := store.MarkTransferSent(ctx, nodeA, testPlayer, transferID, 2, checksum)
+	if err != nil || !repeated.TransferSent {
+		t.Fatalf("idempotent send marker after restart = %+v, %v", repeated, err)
+	}
+	completed, err := store.JoinComplete(ctx, nodeB, testPlayer, transferID, 2, checksum)
+	if err != nil || completed.State != session.Active || !completed.TransferSent || completed.OwnerNodeID != nodeB {
+		t.Fatalf("JoinComplete lost recovery tombstone: %+v, %v", completed, err)
+	}
+	active, snapshot, restore, err := store.PrepareJoinWithIntent(ctx, nodeB, testPlayer, transferID, 2, checksum, false)
+	if err != nil || active != completed || restore || snapshot != nil {
+		t.Fatalf("ACTIVE ordinary reconnect changed semantics: %+v snapshot=%x restore=%v err=%v", active, snapshot, restore, err)
+	}
+	if _, err := store.Acquire(ctx, nodeA, testPlayer); !errors.Is(err, session.ErrConflict) {
+		t.Fatalf("old source reacquired player after recovery: %v", err)
+	}
+}
+
 func TestAuthorizationAndConflicts(t *testing.T) {
 	store := openTestStore(t, t.TempDir())
 	ctx := context.Background()
@@ -232,6 +350,9 @@ func TestAuthorizationAndConflicts(t *testing.T) {
 	}
 	if _, err := store.Commit(ctx, nodeA, testPlayer, transferID, 2, checksum); !errors.Is(err, session.ErrConflict) {
 		t.Fatalf("Commit before TargetReady error = %v", err)
+	}
+	if _, err := store.MarkTransferSent(ctx, nodeA, testPlayer, transferID, 2, checksum); !errors.Is(err, session.ErrConflict) {
+		t.Fatalf("SEALED send marker enabled recovery: %v", err)
 	}
 	for name, call := range map[string]func() error{
 		"wrong transfer": func() error {
@@ -433,6 +554,10 @@ func TestContextCancellationAndClose(t *testing.T) {
 		},
 		"Commit": func() error {
 			_, err := store.Commit(context.Background(), nodeA, testPlayer, transferID, 2, checksum)
+			return err
+		},
+		"MarkTransferSent": func() error {
+			_, err := store.MarkTransferSent(context.Background(), nodeA, testPlayer, transferID, 2, checksum)
 			return err
 		},
 		"PrepareJoin": func() error {

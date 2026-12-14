@@ -184,6 +184,26 @@ func TestPlayerSessionAuthorityProcesses(t *testing.T) {
 		t.Fatalf("source commit: %v", err)
 	}
 	requirePlayerSession(t, committed.GetSession(), playerUUID, playerv1.PlayerSessionState_PLAYER_SESSION_STATE_COMMITTED, nodeB, 2)
+	ordinaryTransition := &playerv1.PlayerSessionTransitionRequest{
+		NodeId: nodeB, PlayerUuid: playerUUID, TransferId: transferID, ExpectedSessionEpoch: 2, SnapshotChecksum: checksum,
+		JoinIntent: playerv1.PlayerSessionJoinIntent_PLAYER_SESSION_JOIN_INTENT_LOGIN,
+	}
+	if response, err := clientB.PrepareJoin(ctx, ordinaryTransition); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("ordinary LOGIN before Connection.send marker succeeded: %v, %v", response, err)
+	}
+	if response, err := clientB.MarkTransferSent(ctx, ordinaryTransition); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("target marked the source transfer packet sent: %v, %v", response, err)
+	}
+	sent, err := clientA.MarkTransferSent(ctx, sourceTransition)
+	if err != nil || !sent.GetSession().GetTransferSent() {
+		t.Fatalf("source MarkTransferSent = %v, %v", sent, err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		recovered, err := clientB.PrepareJoin(ctx, ordinaryTransition)
+		if err != nil || !recovered.GetSession().GetTransferSent() || !recovered.GetRestoreRequired() || !bytes.Equal(recovered.GetSnapshot(), payload) {
+			t.Fatalf("ordinary LOGIN recovery %d = %v, %v", attempt, recovered, err)
+		}
+	}
 	committedJoin, err := clientB.PrepareJoin(ctx, targetTransition)
 	if err != nil {
 		t.Fatalf("target prepare join after commit: %v", err)

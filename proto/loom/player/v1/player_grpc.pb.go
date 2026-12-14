@@ -19,14 +19,15 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	PlayerSessionService_Acquire_FullMethodName      = "/loom.player.v1.PlayerSessionService/Acquire"
-	PlayerSessionService_Query_FullMethodName        = "/loom.player.v1.PlayerSessionService/Query"
-	PlayerSessionService_Begin_FullMethodName        = "/loom.player.v1.PlayerSessionService/Begin"
-	PlayerSessionService_Seal_FullMethodName         = "/loom.player.v1.PlayerSessionService/Seal"
-	PlayerSessionService_TargetReady_FullMethodName  = "/loom.player.v1.PlayerSessionService/TargetReady"
-	PlayerSessionService_Commit_FullMethodName       = "/loom.player.v1.PlayerSessionService/Commit"
-	PlayerSessionService_PrepareJoin_FullMethodName  = "/loom.player.v1.PlayerSessionService/PrepareJoin"
-	PlayerSessionService_JoinComplete_FullMethodName = "/loom.player.v1.PlayerSessionService/JoinComplete"
+	PlayerSessionService_Acquire_FullMethodName          = "/loom.player.v1.PlayerSessionService/Acquire"
+	PlayerSessionService_Query_FullMethodName            = "/loom.player.v1.PlayerSessionService/Query"
+	PlayerSessionService_Begin_FullMethodName            = "/loom.player.v1.PlayerSessionService/Begin"
+	PlayerSessionService_Seal_FullMethodName             = "/loom.player.v1.PlayerSessionService/Seal"
+	PlayerSessionService_TargetReady_FullMethodName      = "/loom.player.v1.PlayerSessionService/TargetReady"
+	PlayerSessionService_Commit_FullMethodName           = "/loom.player.v1.PlayerSessionService/Commit"
+	PlayerSessionService_MarkTransferSent_FullMethodName = "/loom.player.v1.PlayerSessionService/MarkTransferSent"
+	PlayerSessionService_PrepareJoin_FullMethodName      = "/loom.player.v1.PlayerSessionService/PrepareJoin"
+	PlayerSessionService_JoinComplete_FullMethodName     = "/loom.player.v1.PlayerSessionService/JoinComplete"
 )
 
 // PlayerSessionServiceClient is the client API for PlayerSessionService service.
@@ -44,6 +45,8 @@ type PlayerSessionServiceClient interface {
 	Seal(ctx context.Context, in *PlayerSessionSealRequest, opts ...grpc.CallOption) (*PlayerSessionResponse, error)
 	TargetReady(ctx context.Context, in *PlayerSessionTransitionRequest, opts ...grpc.CallOption) (*PlayerSessionResponse, error)
 	Commit(ctx context.Context, in *PlayerSessionTransitionRequest, opts ...grpc.CallOption) (*PlayerSessionResponse, error)
+	// Called by the source only after Connection.send has queued the transfer packet.
+	MarkTransferSent(ctx context.Context, in *PlayerSessionTransitionRequest, opts ...grpc.CallOption) (*PlayerSessionResponse, error)
 	PrepareJoin(ctx context.Context, in *PlayerSessionTransitionRequest, opts ...grpc.CallOption) (*PlayerSessionJoinResponse, error)
 	JoinComplete(ctx context.Context, in *PlayerSessionTransitionRequest, opts ...grpc.CallOption) (*PlayerSessionResponse, error)
 }
@@ -116,6 +119,16 @@ func (c *playerSessionServiceClient) Commit(ctx context.Context, in *PlayerSessi
 	return out, nil
 }
 
+func (c *playerSessionServiceClient) MarkTransferSent(ctx context.Context, in *PlayerSessionTransitionRequest, opts ...grpc.CallOption) (*PlayerSessionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PlayerSessionResponse)
+	err := c.cc.Invoke(ctx, PlayerSessionService_MarkTransferSent_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *playerSessionServiceClient) PrepareJoin(ctx context.Context, in *PlayerSessionTransitionRequest, opts ...grpc.CallOption) (*PlayerSessionJoinResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(PlayerSessionJoinResponse)
@@ -151,6 +164,8 @@ type PlayerSessionServiceServer interface {
 	Seal(context.Context, *PlayerSessionSealRequest) (*PlayerSessionResponse, error)
 	TargetReady(context.Context, *PlayerSessionTransitionRequest) (*PlayerSessionResponse, error)
 	Commit(context.Context, *PlayerSessionTransitionRequest) (*PlayerSessionResponse, error)
+	// Called by the source only after Connection.send has queued the transfer packet.
+	MarkTransferSent(context.Context, *PlayerSessionTransitionRequest) (*PlayerSessionResponse, error)
 	PrepareJoin(context.Context, *PlayerSessionTransitionRequest) (*PlayerSessionJoinResponse, error)
 	JoinComplete(context.Context, *PlayerSessionTransitionRequest) (*PlayerSessionResponse, error)
 	mustEmbedUnimplementedPlayerSessionServiceServer()
@@ -180,6 +195,9 @@ func (UnimplementedPlayerSessionServiceServer) TargetReady(context.Context, *Pla
 }
 func (UnimplementedPlayerSessionServiceServer) Commit(context.Context, *PlayerSessionTransitionRequest) (*PlayerSessionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Commit not implemented")
+}
+func (UnimplementedPlayerSessionServiceServer) MarkTransferSent(context.Context, *PlayerSessionTransitionRequest) (*PlayerSessionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method MarkTransferSent not implemented")
 }
 func (UnimplementedPlayerSessionServiceServer) PrepareJoin(context.Context, *PlayerSessionTransitionRequest) (*PlayerSessionJoinResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method PrepareJoin not implemented")
@@ -316,6 +334,24 @@ func _PlayerSessionService_Commit_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _PlayerSessionService_MarkTransferSent_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PlayerSessionTransitionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PlayerSessionServiceServer).MarkTransferSent(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PlayerSessionService_MarkTransferSent_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PlayerSessionServiceServer).MarkTransferSent(ctx, req.(*PlayerSessionTransitionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _PlayerSessionService_PrepareJoin_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(PlayerSessionTransitionRequest)
 	if err := dec(in); err != nil {
@@ -382,6 +418,10 @@ var PlayerSessionService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Commit",
 			Handler:    _PlayerSessionService_Commit_Handler,
+		},
+		{
+			MethodName: "MarkTransferSent",
+			Handler:    _PlayerSessionService_MarkTransferSent_Handler,
 		},
 		{
 			MethodName: "PrepareJoin",

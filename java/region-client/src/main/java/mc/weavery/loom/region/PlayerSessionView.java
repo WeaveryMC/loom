@@ -15,7 +15,15 @@ public record PlayerSessionView(
         String transferId,
         long transferSourceEpoch,
         String snapshotChecksum,
-        long snapshotSize) {
+        long snapshotSize,
+        boolean transferSent) {
+
+    public PlayerSessionView(long formatVersion, UUID playerUuid, long sessionEpoch, String ownerNodeId,
+                             State state, String sourceNodeId, String targetNodeId, String transferId,
+                             long transferSourceEpoch, String snapshotChecksum, long snapshotSize) {
+        this(formatVersion, playerUuid, sessionEpoch, ownerNodeId, state, sourceNodeId, targetNodeId,
+                transferId, transferSourceEpoch, snapshotChecksum, snapshotSize, false);
+    }
 
     public PlayerSessionView {
         Objects.requireNonNull(playerUuid, "playerUuid");

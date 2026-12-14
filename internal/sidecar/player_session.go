@@ -84,12 +84,29 @@ func (service *PlayerSessionAuthority) Commit(ctx context.Context, request *play
 	return playerSessionResponse(service.store.Commit(ctx, nodeID, request.GetPlayerUuid(), request.GetTransferId(), request.GetExpectedSessionEpoch(), request.GetSnapshotChecksum()))
 }
 
+func (service *PlayerSessionAuthority) MarkTransferSent(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionResponse, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	return playerSessionResponse(service.store.MarkTransferSent(ctx, nodeID, request.GetPlayerUuid(), request.GetTransferId(), request.GetExpectedSessionEpoch(), request.GetSnapshotChecksum()))
+}
+
 func (service *PlayerSessionAuthority) PrepareJoin(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionJoinResponse, error) {
 	nodeID, err := service.caller(ctx, request.GetNodeId())
 	if err != nil {
 		return nil, err
 	}
-	record, snapshot, restoreRequired, err := service.store.PrepareJoin(ctx, nodeID, request.GetPlayerUuid(), request.GetTransferId(), request.GetExpectedSessionEpoch(), request.GetSnapshotChecksum())
+	transferredIntent := true
+	switch request.GetJoinIntent() {
+	case playerv1.PlayerSessionJoinIntent_PLAYER_SESSION_JOIN_INTENT_UNSPECIFIED,
+		playerv1.PlayerSessionJoinIntent_PLAYER_SESSION_JOIN_INTENT_TRANSFER:
+	case playerv1.PlayerSessionJoinIntent_PLAYER_SESSION_JOIN_INTENT_LOGIN:
+		transferredIntent = false
+	default:
+		return nil, status.Error(codes.InvalidArgument, "unknown player session join intent")
+	}
+	record, snapshot, restoreRequired, err := service.store.PrepareJoinWithIntent(ctx, nodeID, request.GetPlayerUuid(), request.GetTransferId(), request.GetExpectedSessionEpoch(), request.GetSnapshotChecksum(), transferredIntent)
 	if err != nil {
 		return nil, playerSessionError(err)
 	}
@@ -130,6 +147,7 @@ func playerSessionProto(record session.Record) *playerv1.PlayerSession {
 		OwnerNodeId: record.OwnerNodeID, State: state, SourceNodeId: record.SourceNodeID, TargetNodeId: record.TargetNodeID,
 		TransferId: record.TransferID, TransferSourceEpoch: record.TransferSourceEpoch,
 		SnapshotChecksum: record.SnapshotChecksum, SnapshotSize: record.SnapshotSize,
+		TransferSent: record.TransferSent,
 	}
 }
 
@@ -188,6 +206,10 @@ func (proxy *PlayerSessionProxy) TargetReady(ctx context.Context, request *playe
 
 func (proxy *PlayerSessionProxy) Commit(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionResponse, error) {
 	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.Commit)
+}
+
+func (proxy *PlayerSessionProxy) MarkTransferSent(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionResponse, error) {
+	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.MarkTransferSent)
 }
 
 func (proxy *PlayerSessionProxy) PrepareJoin(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionJoinResponse, error) {
