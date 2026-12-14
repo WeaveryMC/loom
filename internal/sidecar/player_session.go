@@ -1,0 +1,211 @@
+package sidecar
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/WeaveryMC/loom/internal/authority"
+	"github.com/WeaveryMC/loom/internal/session"
+	playerv1 "github.com/WeaveryMC/loom/proto/loom/player/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+const playerSessionTimeout = 30 * time.Second
+
+// PlayerSessionAuthority serves the player-only state machine to authenticated workers.
+type PlayerSessionAuthority struct {
+	playerv1.UnimplementedPlayerSessionServiceServer
+	store   *session.Store
+	members *authority.Membership
+}
+
+func NewPlayerSessionAuthority(store *session.Store, members *authority.Membership) (*PlayerSessionAuthority, error) {
+	if store == nil || members == nil {
+		return nil, errors.New("player session store and worker allowlist are required")
+	}
+	return &PlayerSessionAuthority{store: store, members: members}, nil
+}
+
+func (service *PlayerSessionAuthority) caller(ctx context.Context, claimed string) (string, error) {
+	return authenticatedWorker(ctx, service.members, claimed)
+}
+
+func (service *PlayerSessionAuthority) Acquire(ctx context.Context, request *playerv1.PlayerSessionAcquireRequest) (*playerv1.PlayerSessionResponse, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	return playerSessionResponse(service.store.Acquire(ctx, nodeID, request.GetPlayerUuid()))
+}
+
+func (service *PlayerSessionAuthority) Query(ctx context.Context, request *playerv1.PlayerSessionQueryRequest) (*playerv1.PlayerSessionResponse, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	return playerSessionResponse(service.store.Query(ctx, nodeID, request.GetPlayerUuid()))
+}
+
+func (service *PlayerSessionAuthority) Begin(ctx context.Context, request *playerv1.PlayerSessionBeginRequest) (*playerv1.PlayerSessionResponse, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	if !service.members.HasNode(request.GetTargetNodeId()) {
+		return nil, status.Error(codes.InvalidArgument, "transfer target must be an allowlisted worker")
+	}
+	return playerSessionResponse(service.store.Begin(ctx, nodeID, request.GetPlayerUuid(), request.GetExpectedSessionEpoch(), request.GetTargetNodeId(), request.GetTransferId()))
+}
+
+func (service *PlayerSessionAuthority) Seal(ctx context.Context, request *playerv1.PlayerSessionSealRequest) (*playerv1.PlayerSessionResponse, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	return playerSessionResponse(service.store.Seal(ctx, nodeID, request.GetPlayerUuid(), request.GetTransferId(), request.GetExpectedSessionEpoch(), request.GetSnapshot(), request.GetSnapshotChecksum()))
+}
+
+func (service *PlayerSessionAuthority) TargetReady(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionResponse, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	return playerSessionResponse(service.store.TargetReady(ctx, nodeID, request.GetPlayerUuid(), request.GetTransferId(), request.GetExpectedSessionEpoch(), request.GetSnapshotChecksum()))
+}
+
+func (service *PlayerSessionAuthority) Commit(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionResponse, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	return playerSessionResponse(service.store.Commit(ctx, nodeID, request.GetPlayerUuid(), request.GetTransferId(), request.GetExpectedSessionEpoch(), request.GetSnapshotChecksum()))
+}
+
+func (service *PlayerSessionAuthority) PrepareJoin(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionJoinResponse, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	record, snapshot, restoreRequired, err := service.store.PrepareJoin(ctx, nodeID, request.GetPlayerUuid(), request.GetTransferId(), request.GetExpectedSessionEpoch(), request.GetSnapshotChecksum())
+	if err != nil {
+		return nil, playerSessionError(err)
+	}
+	return &playerv1.PlayerSessionJoinResponse{Session: playerSessionProto(record), Snapshot: snapshot, RestoreRequired: restoreRequired}, nil
+}
+
+func (service *PlayerSessionAuthority) JoinComplete(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionResponse, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	return playerSessionResponse(service.store.JoinComplete(ctx, nodeID, request.GetPlayerUuid(), request.GetTransferId(), request.GetExpectedSessionEpoch(), request.GetSnapshotChecksum()))
+}
+
+func playerSessionResponse(record session.Record, err error) (*playerv1.PlayerSessionResponse, error) {
+	if err != nil {
+		return nil, playerSessionError(err)
+	}
+	return &playerv1.PlayerSessionResponse{Session: playerSessionProto(record)}, nil
+}
+
+func playerSessionProto(record session.Record) *playerv1.PlayerSession {
+	state := playerv1.PlayerSessionState_PLAYER_SESSION_STATE_UNSPECIFIED
+	switch record.State {
+	case session.Active:
+		state = playerv1.PlayerSessionState_PLAYER_SESSION_STATE_ACTIVE
+	case session.Sealing:
+		state = playerv1.PlayerSessionState_PLAYER_SESSION_STATE_SEALING
+	case session.Sealed:
+		state = playerv1.PlayerSessionState_PLAYER_SESSION_STATE_SEALED
+	case session.TargetReady:
+		state = playerv1.PlayerSessionState_PLAYER_SESSION_STATE_TARGET_READY
+	case session.Committed:
+		state = playerv1.PlayerSessionState_PLAYER_SESSION_STATE_COMMITTED
+	}
+	return &playerv1.PlayerSession{
+		FormatVersion: record.FormatVersion, PlayerUuid: record.PlayerUUID, SessionEpoch: record.SessionEpoch,
+		OwnerNodeId: record.OwnerNodeID, State: state, SourceNodeId: record.SourceNodeID, TargetNodeId: record.TargetNodeID,
+		TransferId: record.TransferID, TransferSourceEpoch: record.TransferSourceEpoch,
+		SnapshotChecksum: record.SnapshotChecksum, SnapshotSize: record.SnapshotSize,
+	}
+}
+
+func playerSessionError(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return status.FromContextError(err).Err()
+	case errors.Is(err, session.ErrInvalidRequest):
+		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, session.ErrNotFound):
+		return status.Error(codes.NotFound, err.Error())
+	case errors.Is(err, session.ErrConflict):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, session.ErrPermission):
+		return status.Error(codes.PermissionDenied, err.Error())
+	case errors.Is(err, session.ErrClosed):
+		return status.Error(codes.Unavailable, err.Error())
+	default:
+		return status.Error(codes.Internal, "player session authority failed")
+	}
+}
+
+// PlayerSessionProxy binds loopback callers to this sidecar and never falls back to a local authority.
+type PlayerSessionProxy struct {
+	playerv1.UnimplementedPlayerSessionServiceServer
+	nodeID   string
+	upstream playerv1.PlayerSessionServiceClient
+}
+
+func NewPlayerSessionProxy(nodeID string, upstream playerv1.PlayerSessionServiceClient) (*PlayerSessionProxy, error) {
+	if !authority.ValidNodeID(nodeID) || upstream == nil {
+		return nil, errors.New("valid node ID and upstream player session authority are required")
+	}
+	return &PlayerSessionProxy{nodeID: nodeID, upstream: upstream}, nil
+}
+
+func (proxy *PlayerSessionProxy) Acquire(ctx context.Context, request *playerv1.PlayerSessionAcquireRequest) (*playerv1.PlayerSessionResponse, error) {
+	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.Acquire)
+}
+
+func (proxy *PlayerSessionProxy) Query(ctx context.Context, request *playerv1.PlayerSessionQueryRequest) (*playerv1.PlayerSessionResponse, error) {
+	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.Query)
+}
+
+func (proxy *PlayerSessionProxy) Begin(ctx context.Context, request *playerv1.PlayerSessionBeginRequest) (*playerv1.PlayerSessionResponse, error) {
+	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.Begin)
+}
+
+func (proxy *PlayerSessionProxy) Seal(ctx context.Context, request *playerv1.PlayerSessionSealRequest) (*playerv1.PlayerSessionResponse, error) {
+	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.Seal)
+}
+
+func (proxy *PlayerSessionProxy) TargetReady(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionResponse, error) {
+	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.TargetReady)
+}
+
+func (proxy *PlayerSessionProxy) Commit(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionResponse, error) {
+	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.Commit)
+}
+
+func (proxy *PlayerSessionProxy) PrepareJoin(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionJoinResponse, error) {
+	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.PrepareJoin)
+}
+
+func (proxy *PlayerSessionProxy) JoinComplete(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionResponse, error) {
+	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.JoinComplete)
+}
+
+func forwardPlayerSession[T interface{ GetNodeId() string }, R any](ctx context.Context, nodeID string, request T, call func(context.Context, T, ...grpc.CallOption) (R, error)) (R, error) {
+	if request.GetNodeId() != nodeID {
+		var result R
+		return result, status.Error(codes.PermissionDenied, "node ID does not match this sidecar")
+	}
+	ctx, cancel := context.WithTimeout(ctx, playerSessionTimeout)
+	defer cancel()
+	return call(ctx, request,
+		grpc.MaxCallRecvMsgSize(session.MaxSnapshotBytes+64<<10),
+		grpc.MaxCallSendMsgSize(session.MaxSnapshotBytes+64<<10))
+}

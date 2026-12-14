@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"github.com/WeaveryMC/loom/internal/authority"
+	"github.com/WeaveryMC/loom/internal/session"
 	"github.com/WeaveryMC/loom/internal/sidecar"
 	"github.com/WeaveryMC/loom/internal/transport"
 	"github.com/WeaveryMC/loom/internal/worldstore"
+	playerv1 "github.com/WeaveryMC/loom/proto/loom/player/v1"
 	regionv1 "github.com/WeaveryMC/loom/proto/loom/region/v1"
 	worldstorev1 "github.com/WeaveryMC/loom/proto/loom/worldstore/v1"
 	"google.golang.org/grpc"
@@ -49,6 +51,7 @@ func (workers workerFlags) Set(value string) error {
 func runRegionAuthority(arguments []string) error {
 	flags := flag.NewFlagSet("serve-region-authority", flag.ContinueOnError)
 	root := flags.String("store", "", "dedicated local directory for Region lease records")
+	playerSessionRoot := flags.String("player-session-store", "", "experimental independent player session bbolt directory")
 	journalRoot := flags.String("world-store", "", "separate local directory for the experimental chunk journal")
 	identity := flags.String("identity", ".loom/region-authority.key", "libp2p identity key path")
 	var listen, advertise multiaddrs
@@ -103,6 +106,14 @@ func runRegionAuthority(arguments []string) error {
 	if err != nil {
 		return err
 	}
+	var playerSessions *session.Store
+	if *playerSessionRoot != "" {
+		playerSessions, err = session.Open(*playerSessionRoot)
+		if err != nil {
+			return err
+		}
+		defer playerSessions.Close()
+	}
 	if len(listen) == 0 {
 		listen = multiaddrs{"/ip4/127.0.0.1/udp/0/quic-v1"}
 	}
@@ -120,9 +131,21 @@ func runRegionAuthority(arguments []string) error {
 		return err
 	}
 	defer listener.Close()
-	server := grpc.NewServer(grpc.ConnectionTimeout(5*time.Second), grpc.MaxConcurrentStreams(32), grpc.MaxRecvMsgSize(64<<10))
+	serverOptions := []grpc.ServerOption{grpc.ConnectionTimeout(5 * time.Second), grpc.MaxConcurrentStreams(32), grpc.MaxRecvMsgSize(64 << 10)}
+	if playerSessions != nil {
+		serverOptions = append(serverOptions, grpc.MaxRecvMsgSize(session.MaxSnapshotBytes+64<<10),
+			grpc.MaxSendMsgSize(session.MaxSnapshotBytes+64<<10))
+	}
+	server := grpc.NewServer(serverOptions...)
 	defer server.Stop()
 	regionv1.RegisterRegionServiceServer(server, bridge)
+	if playerSessions != nil {
+		playerService, err := sidecar.NewPlayerSessionAuthority(playerSessions, members)
+		if err != nil {
+			return err
+		}
+		playerv1.RegisterPlayerSessionServiceServer(server, playerService)
+	}
 	stopServer := context.AfterFunc(ctx, server.Stop)
 	defer stopServer()
 
