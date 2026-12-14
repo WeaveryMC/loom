@@ -87,4 +87,7 @@ ADR 0008–0012 在 JVM 之间建立有序 Region 交接、原子快照和启动
 以下于 2026-12-14 完成：
 
 - Loom [#31](https://github.com/WeaveryMC/loom/pull/31) 以 `e25d9969101b5961c8163ad1b8c53ec0f24b1294` 合并。Go `go test -race ./...` 和 `go vet ./...` 通过，其中包括一个多进程测试：coordinator 向两个 allowlisted sidecar 提供玩家会话权威，完整状态机经 loopback 客户端运行；5 MiB 快照穿过 loopback 与已认证 libp2p 两跳，`PrepareJoin` 重试在 `Commit` 前后返回同一恢复字节，`JoinComplete` 之后 `PrepareJoin` 返回不带恢复字节的 `ACTIVE`，旧源重新获取被拒绝。Java bridge 通过 31 项测试，其中 8 项是玩家会话客户端测试。
-- 以下工作尚未完成，不作通过声明：在 A 捕获并 seal、在 B 恢复并准入、发送原版 transfer 数据包、抑制三个已捕获文件的源端保存并调用 `JoinComplete` 的服务端集成；以及使用真实 TCP 客户端的双 JVM A→B 验收。进行中的服务端代码、已编写的验收 runner 和 loopback 客户端实验都不是端到端迁移的证据。生产认证、公网/NAT、性能、自动 failover 和共享 world-store 仍未验证。
+- ShreddedPaper 已完成源端冻结/捕获/seal、目标目的地映射与恢复、原版 transfer、真实 TRANSFER intent 和 single-flight 登录检查、异步 `JoinComplete`，以及源端 no-save/no-drop 移除。一次真实失败暴露了冻结调度器无法执行 transfer 任务的问题；最终实现改为直接让 transfer 入队，只恢复退出调度，同时保持玩家保存封闭。第二会话客户端也只有在 registry/tags 精确一致时才复用它们，不再重复初始化进程全局 registry。
+- 完整 Loom 套件通过 149 项测试，零失败、零错误、零跳过。36 项既有 harness 回归和 67 项迁移反伪装/顺序回归通过。最终构建也通过普通双 JVM 玩法验收。
+- 真实双 JVM 验收使用 `LoomMigrateA`（`333126e9-7d55-3df5-bdc9-317937ed5bb8`）、迁移 `cb179e1eb5314431b60d2e6bab147c77` 和会话 epoch 2。同一客户端进程和 UUID 完成 `SEALED → TARGET_READY → COMMITTED → TRANSFER → ADMITTED`，从 A 的 `100,100` 迁移到 B 已拥有的 `104,100`，在两个节点都放置金块，但没有转移 Region。play_time 从 107 增长到在线 2397 和停服后的 2765。B 的物品栏和精确方块通过磁盘审计；A 没有迁移后的新方块，三个源玩家文件在迁移后与停服后逐字节一致。全部一次性进程和临时文件均已清理。验收 paperclip SHA-256：`3bb5cd938ae4995fc1a6ac95b05a45d0d9bba33d9ead374a0d197c6b370233db`。
+- 范围仍是同一主机、离线模式、双 JVM 玩家会话交接。物理多机可用性、生产认证、公网/NAT、性能、自动 failover、任意 Region 迁移和共享 world-store 仍未验证。
