@@ -7,6 +7,7 @@ import io.grpc.stub.StreamObserver;
 import mc.weavery.loom.player.v1.PlayerSession;
 import mc.weavery.loom.player.v1.PlayerSessionAcquireRequest;
 import mc.weavery.loom.player.v1.PlayerSessionBeginRequest;
+import mc.weavery.loom.player.v1.PlayerSessionJoinIntent;
 import mc.weavery.loom.player.v1.PlayerSessionJoinResponse;
 import mc.weavery.loom.player.v1.PlayerSessionQueryRequest;
 import mc.weavery.loom.player.v1.PlayerSessionResponse;
@@ -55,6 +56,7 @@ final class PlayerSessionClientTest {
     private PlayerSessionSealRequest sealRequest;
     private PlayerSessionTransitionRequest targetReadyRequest;
     private PlayerSessionTransitionRequest commitRequest;
+    private PlayerSessionTransitionRequest markTransferSentRequest;
     private PlayerSessionTransitionRequest joinCompleteRequest;
     private final List<PlayerSessionTransitionRequest> prepareJoinRequests = new CopyOnWriteArrayList<>();
 
@@ -108,6 +110,14 @@ final class PlayerSessionClientTest {
                                        StreamObserver<PlayerSessionResponse> observer) {
                         calls.add("commit");
                         commitRequest = request;
+                        reply(observer);
+                    }
+
+                    @Override
+                    public void markTransferSent(PlayerSessionTransitionRequest request,
+                                                 StreamObserver<PlayerSessionResponse> observer) {
+                        calls.add("markTransferSent");
+                        markTransferSentRequest = request;
                         reply(observer);
                     }
 
@@ -196,6 +206,14 @@ final class PlayerSessionClientTest {
         assertEquals("node-b", source.commit(PLAYER, TRANSFER, 2, CHECKSUM).ownerNodeId());
         assertTransition(commitRequest, "node-a");
 
+        nextSession = transferred(PlayerSessionState.PLAYER_SESSION_STATE_COMMITTED, 2, "node-b",
+                CHECKSUM, SNAPSHOT.length).toBuilder().setTransferSent(true).build();
+        PlayerSessionView marked = source.markTransferSent(PLAYER, TRANSFER, 2, CHECKSUM);
+        assertTrue(marked.transferSent());
+        assertTransition(markTransferSentRequest, "node-a");
+        assertEquals(PlayerSessionJoinIntent.PLAYER_SESSION_JOIN_INTENT_UNSPECIFIED,
+                markTransferSentRequest.getJoinIntent());
+
         PrepareJoinResult first = target.prepareJoin(PLAYER, TRANSFER, 2, CHECKSUM);
         PrepareJoinResult retry = target.prepareJoin(PLAYER, TRANSFER, 2, CHECKSUM);
         assertTrue(first.restoreRequired());
@@ -203,19 +221,114 @@ final class PlayerSessionClientTest {
         assertArrayEquals(SNAPSHOT, first.snapshot());
         assertArrayEquals(first.snapshot(), retry.snapshot());
         assertEquals(2, prepareJoinRequests.size());
-        prepareJoinRequests.forEach(request -> assertTransition(request, "node-b"));
+        prepareJoinRequests.forEach(request -> {
+            assertTransition(request, "node-b");
+            assertEquals(PlayerSessionJoinIntent.PLAYER_SESSION_JOIN_INTENT_TRANSFER,
+                    request.getJoinIntent());
+        });
         byte[] exposed = first.snapshot();
         exposed[0] = 99;
         assertArrayEquals(SNAPSHOT, first.snapshot());
 
         nextSession = transferred(PlayerSessionState.PLAYER_SESSION_STATE_ACTIVE, 2, "node-b",
-                CHECKSUM, SNAPSHOT.length);
+                CHECKSUM, SNAPSHOT.length).toBuilder().setTransferSent(true).build();
         PlayerSessionView active = target.joinComplete(PLAYER, TRANSFER, 2, CHECKSUM);
         assertEquals(PlayerSessionView.State.ACTIVE, active.state());
         assertEquals("node-b", active.ownerNodeId());
         assertTransition(joinCompleteRequest, "node-b");
         assertEquals(List.of("acquire", "query", "begin", "seal", "targetReady", "commit",
-                "prepareJoin", "prepareJoin", "joinComplete"), calls);
+                "markTransferSent", "prepareJoin", "prepareJoin", "joinComplete"), calls);
+    }
+
+    @Test
+    void ordinaryLoginUsesLoginIntentAndRequiresSentCommitUnlessAlreadyActive() {
+        nextSession = transferred(PlayerSessionState.PLAYER_SESSION_STATE_COMMITTED, 2, "node-b",
+                CHECKSUM, SNAPSHOT.length);
+        assertThrows(IllegalStateException.class,
+                () -> target.prepareJoin(PLAYER, TRANSFER, 2, CHECKSUM, false));
+
+        nextSession = transferred(PlayerSessionState.PLAYER_SESSION_STATE_COMMITTED, 2, "node-b",
+                CHECKSUM, SNAPSHOT.length).toBuilder().setTransferSent(true).build();
+        PrepareJoinResult recovered = target.prepareJoin(PLAYER, TRANSFER, 2, CHECKSUM, false);
+        assertTrue(recovered.restoreRequired());
+        assertTrue(recovered.session().transferSent());
+        assertArrayEquals(SNAPSHOT, recovered.snapshot());
+
+        restoreRequired = false;
+        nextSession = transferred(PlayerSessionState.PLAYER_SESSION_STATE_ACTIVE, 2, "node-b",
+                CHECKSUM, SNAPSHOT.length);
+        PrepareJoinResult reconnected = target.prepareJoin(PLAYER, TRANSFER, 2, CHECKSUM, false);
+        assertFalse(reconnected.restoreRequired());
+        assertEquals(0, reconnected.snapshot().length);
+
+        assertEquals(3, prepareJoinRequests.size());
+        prepareJoinRequests.forEach(request -> {
+            assertTransition(request, "node-b");
+            assertEquals(PlayerSessionJoinIntent.PLAYER_SESSION_JOIN_INTENT_LOGIN,
+                    request.getJoinIntent());
+        });
+    }
+
+    @Test
+    void transferSentMappingRejectsNonTombstonesAndLegacyConstructorDefaultsFalse() {
+        nextSession = transferred(PlayerSessionState.PLAYER_SESSION_STATE_SEALING, 1, "node-a",
+                "", 0).toBuilder().setTransferSent(true).build();
+        assertThrows(IllegalStateException.class, () -> source.query(PLAYER));
+        for (PlayerSessionState state : List.of(PlayerSessionState.PLAYER_SESSION_STATE_SEALED,
+                PlayerSessionState.PLAYER_SESSION_STATE_TARGET_READY)) {
+            nextSession = transferred(state, 2, "", CHECKSUM, SNAPSHOT.length)
+                    .toBuilder().setTransferSent(true).build();
+            assertThrows(IllegalStateException.class, () -> source.query(PLAYER));
+        }
+        nextSession = active("node-a", 1).toBuilder().setTransferSent(true).build();
+        assertThrows(IllegalStateException.class, () -> source.query(PLAYER));
+
+        nextSession = transferred(PlayerSessionState.PLAYER_SESSION_STATE_COMMITTED, 2, "node-b",
+                CHECKSUM, SNAPSHOT.length).toBuilder().setTransferSent(true).build();
+        assertTrue(source.query(PLAYER).transferSent());
+        nextSession = transferred(PlayerSessionState.PLAYER_SESSION_STATE_ACTIVE, 2, "node-b",
+                CHECKSUM, SNAPSHOT.length).toBuilder().setTransferSent(true).build();
+        assertTrue(source.query(PLAYER).transferSent());
+
+        PlayerSessionView legacy = new PlayerSessionView(1, PLAYER, 1, "node-a",
+                PlayerSessionView.State.ACTIVE, "", "", "", 0, "", 0);
+        assertFalse(legacy.transferSent());
+    }
+
+    @Test
+    void markTransferSentRejectsTargetCallerFlagStateAndResponseMismatches() {
+        nextSession = transferred(PlayerSessionState.PLAYER_SESSION_STATE_COMMITTED, 2, "node-b",
+                CHECKSUM, SNAPSHOT.length).toBuilder().setTransferSent(true).build();
+        assertThrows(IllegalStateException.class,
+                () -> target.markTransferSent(PLAYER, TRANSFER, 2, CHECKSUM));
+        assertTransition(markTransferSentRequest, "node-b");
+
+        nextSession = transferred(PlayerSessionState.PLAYER_SESSION_STATE_COMMITTED, 2, "node-b",
+                CHECKSUM, SNAPSHOT.length);
+        assertThrows(IllegalStateException.class,
+                () -> source.markTransferSent(PLAYER, TRANSFER, 2, CHECKSUM));
+        nextSession = transferred(PlayerSessionState.PLAYER_SESSION_STATE_TARGET_READY, 2, "",
+                CHECKSUM, SNAPSHOT.length);
+        assertThrows(IllegalStateException.class,
+                () -> source.markTransferSent(PLAYER, TRANSFER, 2, CHECKSUM));
+        nextSession = transferred(PlayerSessionState.PLAYER_SESSION_STATE_COMMITTED, 2, "node-b",
+                CHECKSUM, SNAPSHOT.length).toBuilder().setTransferSent(true)
+                .setTransferId(OTHER_TRANSFER).build();
+        assertThrows(IllegalStateException.class,
+                () -> source.markTransferSent(PLAYER, TRANSFER, 2, CHECKSUM));
+        nextSession = transferred(PlayerSessionState.PLAYER_SESSION_STATE_COMMITTED, 3, "node-b",
+                CHECKSUM, SNAPSHOT.length).toBuilder().setTransferSent(true).build();
+        assertThrows(IllegalStateException.class,
+                () -> source.markTransferSent(PLAYER, TRANSFER, 2, CHECKSUM));
+        nextSession = transferred(PlayerSessionState.PLAYER_SESSION_STATE_COMMITTED, 2, "node-b",
+                "0".repeat(64), SNAPSHOT.length).toBuilder().setTransferSent(true).build();
+        assertThrows(IllegalStateException.class,
+                () -> source.markTransferSent(PLAYER, TRANSFER, 2, CHECKSUM));
+        nextSession = transferred(PlayerSessionState.PLAYER_SESSION_STATE_COMMITTED, 2, "node-b",
+                CHECKSUM, SNAPSHOT.length).toBuilder().setTransferSent(true)
+                .setOwnerNodeId("node-a").build();
+        assertThrows(IllegalStateException.class,
+                () -> source.markTransferSent(PLAYER, TRANSFER, 2, CHECKSUM));
     }
 
     @Test
@@ -374,6 +487,8 @@ final class PlayerSessionClientTest {
         assertThrows(IllegalArgumentException.class,
                 () -> target.targetReady(PLAYER, TRANSFER, -1, CHECKSUM));
         assertThrows(IllegalArgumentException.class, () -> source.commit(PLAYER, "bad", 2, CHECKSUM));
+        assertThrows(IllegalArgumentException.class,
+                () -> source.markTransferSent(PLAYER, TRANSFER, 0, CHECKSUM));
         assertThrows(IllegalArgumentException.class,
                 () -> target.prepareJoin(PLAYER, TRANSFER, 2, CHECKSUM.toUpperCase()));
         assertThrows(IllegalArgumentException.class, () -> target.joinComplete(null, TRANSFER, 2, CHECKSUM));

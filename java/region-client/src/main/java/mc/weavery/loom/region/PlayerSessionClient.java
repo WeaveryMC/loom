@@ -6,6 +6,7 @@ import io.grpc.ManagedChannelBuilder;
 import mc.weavery.loom.player.v1.PlayerSession;
 import mc.weavery.loom.player.v1.PlayerSessionAcquireRequest;
 import mc.weavery.loom.player.v1.PlayerSessionBeginRequest;
+import mc.weavery.loom.player.v1.PlayerSessionJoinIntent;
 import mc.weavery.loom.player.v1.PlayerSessionJoinResponse;
 import mc.weavery.loom.player.v1.PlayerSessionQueryRequest;
 import mc.weavery.loom.player.v1.PlayerSessionResponse;
@@ -156,10 +157,37 @@ public final class PlayerSessionClient implements AutoCloseable {
         return observe(session);
     }
 
-    public PrepareJoinResult prepareJoin(UUID playerUuid, String transferId, long expectedSessionEpoch,
-                                         String snapshotChecksum) {
+    /** Called by the source only after the transfer packet has been queued by Connection.send. */
+    public PlayerSessionView markTransferSent(UUID playerUuid, String transferId, long expectedSessionEpoch,
+                                              String snapshotChecksum) {
         PlayerSessionTransitionRequest request = transitionRequest(
                 playerUuid, transferId, expectedSessionEpoch, snapshotChecksum);
+        PlayerSessionView session = session(stub().markTransferSent(request), playerUuid);
+        require(session.transferSent()
+                        && (session.state() == PlayerSessionView.State.COMMITTED
+                        || session.state() == PlayerSessionView.State.ACTIVE)
+                        && session.sourceNodeId().equals(nodeId) && !session.targetNodeId().equals(nodeId)
+                        && session.ownerNodeId().equals(session.targetNodeId())
+                        && session.transferId().equals(transferId) && session.sessionEpoch() == expectedSessionEpoch
+                        && session.transferSourceEpoch() == expectedSessionEpoch - 1
+                        && session.snapshotChecksum().equals(snapshotChecksum) && session.snapshotSize() > 0,
+                "MarkTransferSent response changed the source transfer identity, ownership, or snapshot");
+        return observe(session);
+    }
+
+    public PrepareJoinResult prepareJoin(UUID playerUuid, String transferId, long expectedSessionEpoch,
+                                         String snapshotChecksum) {
+        return prepareJoin(playerUuid, transferId, expectedSessionEpoch, snapshotChecksum, true);
+    }
+
+    public PrepareJoinResult prepareJoin(UUID playerUuid, String transferId, long expectedSessionEpoch,
+                                         String snapshotChecksum, boolean transferredIntent) {
+        PlayerSessionTransitionRequest request = transitionRequest(
+                playerUuid, transferId, expectedSessionEpoch, snapshotChecksum).toBuilder()
+                .setJoinIntent(transferredIntent
+                        ? PlayerSessionJoinIntent.PLAYER_SESSION_JOIN_INTENT_TRANSFER
+                        : PlayerSessionJoinIntent.PLAYER_SESSION_JOIN_INTENT_LOGIN)
+                .build();
         PlayerSessionJoinResponse response = stub().prepareJoin(request);
         if (response == null || !response.hasSession()) {
             throw new IllegalStateException("PrepareJoin response omitted the player session");
@@ -169,6 +197,9 @@ public final class PlayerSessionClient implements AutoCloseable {
         boolean restorable = session.state() == PlayerSessionView.State.SEALED
                 || session.state() == PlayerSessionView.State.TARGET_READY
                 || session.state() == PlayerSessionView.State.COMMITTED;
+        require(transferredIntent || active || session.state() == PlayerSessionView.State.COMMITTED
+                        && session.transferSent(),
+                "PrepareJoin ordinary LOGIN requires an ACTIVE session or a sent COMMITTED transfer");
         require((active || restorable) && session.targetNodeId().equals(nodeId)
                         && !session.sourceNodeId().equals(nodeId)
                         && (!active || session.ownerNodeId().equals(nodeId))
@@ -251,12 +282,16 @@ public final class PlayerSessionClient implements AutoCloseable {
         PlayerSessionView view = new PlayerSessionView(session.getFormatVersion(), UUID.fromString(player),
                 session.getSessionEpoch(), session.getOwnerNodeId(), state, session.getSourceNodeId(),
                 session.getTargetNodeId(), session.getTransferId(), session.getTransferSourceEpoch(),
-                session.getSnapshotChecksum(), session.getSnapshotSize());
+                session.getSnapshotChecksum(), session.getSnapshotSize(), session.getTransferSent());
         validateState(view);
         return view;
     }
 
     private static void validateState(PlayerSessionView session) {
+        require(!session.transferSent() || !session.transferId().isEmpty()
+                        && (session.state() == PlayerSessionView.State.COMMITTED
+                        || session.state() == PlayerSessionView.State.ACTIVE),
+                "transferSent is only valid on a COMMITTED or transferred ACTIVE tombstone");
         if (session.state() == PlayerSessionView.State.ACTIVE) {
             require(!session.ownerNodeId().isEmpty(), "ACTIVE session must have a writer");
             if (session.transferId().isEmpty()) {
