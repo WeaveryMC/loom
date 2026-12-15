@@ -39,6 +39,7 @@ public final class LeaseCoordinator implements AutoCloseable {
 
     private final RegionControlClient client;
     private final LeaseTable leases;
+    private final Duration renewalMargin;
     private final ExecutorService ioExecutor;
     private final ScheduledExecutorService renewalExecutor;
     private final ConcurrentHashMap<RegionId, CompletableFuture<Lease>> pendingAcquisitions = new ConcurrentHashMap<>();
@@ -48,11 +49,21 @@ public final class LeaseCoordinator implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
 
     public LeaseCoordinator(RegionControlClient client, LeaseTable leases, Duration renewalInterval) {
+        this(client, leases, renewalInterval, RENEWAL_MARGIN);
+    }
+
+    /** Uses an explicit early-renewal window for slow links while retaining the legacy default. */
+    public LeaseCoordinator(RegionControlClient client, LeaseTable leases, Duration renewalInterval,
+                            Duration renewalMargin) {
         if (renewalInterval.isNegative() || renewalInterval.isZero()) {
             throw new IllegalArgumentException("renewal interval must be positive");
         }
+        if (Objects.requireNonNull(renewalMargin).isNegative()) {
+            throw new IllegalArgumentException("renewal margin must not be negative");
+        }
         this.client = Objects.requireNonNull(client);
         this.leases = Objects.requireNonNull(leases);
+        this.renewalMargin = renewalMargin;
         this.ioExecutor = Executors.newCachedThreadPool(runnable -> daemon(runnable, "loom-region-io"));
         this.renewalExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> daemon(runnable, "loom-region-renewal"));
         renewalExecutor.scheduleWithFixedDelay(this::renewDueLeases,
@@ -149,7 +160,7 @@ public final class LeaseCoordinator implements AutoCloseable {
         Instant now = Instant.now();
         for (var entry : leases.snapshot().entrySet()) {
             Lease lease = entry.getValue();
-            if (lease.expiresAt().isAfter(now.plus(RENEWAL_MARGIN))) {
+            if (lease.expiresAt().isAfter(now.plus(this.renewalMargin))) {
                 continue;
             }
             // Keep a still-valid lease while renewing in the background. Its
