@@ -19,5 +19,7 @@ ADRs record why Loom made significant decisions. Keep them short and link implem
 | [0011](0011-atomic-region-snapshots.md) | Commit complete Region snapshots atomically | Accepted |
 | [0012](0012-startup-region-recovery.md) | Gate server readiness on startup Region recovery | Accepted |
 | [0013](0013-real-player-region-admission.md) | Admit real players only into ready Regions | Accepted |
+| [0014](0014-player-session-handoff.md) | Order a player-only session handoff onto an already-owned target Region | Accepted |
+| [0015](0015-real-multimachine-player-recovery.md) | Prove real multi-machine migration and target-JVM recovery | Accepted |
 
 New ADRs should include context, decision, consequences, alternatives, and verification. Mark replaced decisions as superseded and link their replacements.

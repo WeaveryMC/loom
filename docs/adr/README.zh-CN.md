@@ -19,5 +19,7 @@ ADR 记录 Loom 做出重大决策的原因。内容保持简短，并链接实�
 | [0011](0011-atomic-region-snapshots.zh-CN.md) | 原子提交完整 Region 快照 | Accepted |
 | [0012](0012-startup-region-recovery.zh-CN.md) | 以启动恢复作为服务端就绪屏障 | Accepted |
 | [0013](0013-real-player-region-admission.zh-CN.md) | 只允许真实玩家进入已就绪的 Region | Accepted |
+| [0014](0014-player-session-handoff.zh-CN.md) | 将玩家会话有序交接到已拥有的目标 Region | Accepted |
+| [0015](0015-real-multimachine-player-recovery.zh-CN.md) | 验证真实多机迁移与目标 JVM 崩溃恢复 | Accepted |
 
 新 ADR 应包含背景、决策、影响、替代方案和验证方式。被替换的决策标记为 superseded，并链接替代它的 ADR。
