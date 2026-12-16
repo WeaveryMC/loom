@@ -6,16 +6,22 @@ import io.grpc.ManagedChannelBuilder;
 import io.grpc.MethodDescriptor;
 import io.grpc.Server;
 import io.grpc.ServerServiceDefinition;
+import io.grpc.ServiceDescriptor;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.stub.ClientCalls;
 import io.grpc.stub.ServerCalls;
 import io.grpc.stub.StreamObserver;
 import mc.weavery.loom.player.v1.PlayerSessionServiceGrpc;
+import mc.weavery.loom.region.v1.CheckpointServiceGrpc;
+import mc.weavery.loom.region.v1.RegionServiceGrpc;
+import mc.weavery.loom.transport.v1.TransportServiceGrpc;
+import mc.weavery.loom.worldstore.v1.WorldStoreServiceGrpc;
 
 import java.io.IOException;
 import java.io.PrintStream;
 import java.net.InetSocketAddress;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -71,15 +77,19 @@ public final class SessionFaultProxy implements AutoCloseable {
         this.mode = mode;
         this.events = events;
         this.channel = ManagedChannelBuilder.forTarget(config.target()).usePlaintext().build();
-        ServerServiceDefinition.Builder service = ServerServiceDefinition.builder(
-                PlayerSessionServiceGrpc.SERVICE_NAME);
-        for (MethodDescriptor<?, ?> method : PlayerSessionServiceGrpc.getServiceDescriptor().getMethods()) {
-            addMethod(service, method);
+        NettyServerBuilder serverBuilder = NettyServerBuilder
+                .forAddress(new InetSocketAddress("127.0.0.1", config.port()));
+        for (ServiceDescriptor descriptor : List.of(
+                PlayerSessionServiceGrpc.getServiceDescriptor(),
+                RegionServiceGrpc.getServiceDescriptor(),
+                CheckpointServiceGrpc.getServiceDescriptor(),
+                TransportServiceGrpc.getServiceDescriptor(),
+                WorldStoreServiceGrpc.getServiceDescriptor())) {
+            ServerServiceDefinition.Builder service = ServerServiceDefinition.builder(descriptor.getName());
+            for (MethodDescriptor<?, ?> method : descriptor.getMethods()) addMethod(service, method);
+            serverBuilder.addService(service.build());
         }
-        this.server = NettyServerBuilder
-                .forAddress(new InetSocketAddress("127.0.0.1", config.port()))
-                .addService(service.build())
-                .build();
+        this.server = serverBuilder.build();
     }
 
     static SessionFaultProxy start(String target, String rpcName, String modeName, int port,

@@ -12,6 +12,10 @@ import mc.weavery.loom.player.v1.PlayerSessionResponse;
 import mc.weavery.loom.player.v1.PlayerSessionServiceGrpc;
 import mc.weavery.loom.player.v1.PlayerSessionState;
 import mc.weavery.loom.player.v1.PlayerSessionTransitionRequest;
+import mc.weavery.loom.region.v1.AcquireRequest;
+import mc.weavery.loom.region.v1.LeaseResponse;
+import mc.weavery.loom.region.v1.Region;
+import mc.weavery.loom.region.v1.RegionServiceGrpc;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -34,7 +38,9 @@ final class SessionFaultProxyTest {
     private SessionFaultProxy proxy;
     private ManagedChannel channel;
     private PlayerSessionServiceGrpc.PlayerSessionServiceBlockingStub stub;
+    private RegionServiceGrpc.RegionServiceBlockingStub regionStub;
     private FakeBackend backendService;
+    private RegionBackend regionBackend;
     private ByteArrayOutputStream eventBytes;
 
     @AfterEach
@@ -92,6 +98,14 @@ final class SessionFaultProxyTest {
                 .setNodeId("node-a").setPlayerUuid("delegated").build());
         assertEquals("delegated", response.getSession().getPlayerUuid());
         assertEquals(1, backendService.queries.get());
+        LeaseResponse lease = regionStub.acquire(AcquireRequest.newBuilder()
+                .setNodeId("node-a")
+                .setRegion(Region.newBuilder().setWorld("minecraft:overworld").setX(100).setZ(100))
+                .setLeaseDurationMs(300_000)
+                .build());
+        assertEquals(1, lease.getEpoch());
+        assertEquals("node-a", lease.getOwner());
+        assertEquals(1, regionBackend.acquires.get());
         assertEquals(0, backendService.marks.get());
         assertEquals(0, occurrences("LOOM_FAULT_PROXY_INJECTED"));
         assertTrue(events().contains("LOOM_FAULT_PROXY_READY port=" + proxy.port()));
@@ -114,13 +128,15 @@ final class SessionFaultProxyTest {
 
     private void start(String rpc, String mode) throws Exception {
         backendService = new FakeBackend();
+        regionBackend = new RegionBackend();
         backend = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
-                .addService(backendService).build().start();
+                .addService(backendService).addService(regionBackend).build().start();
         eventBytes = new ByteArrayOutputStream();
         proxy = SessionFaultProxy.start("127.0.0.1:" + backend.getPort(), rpc, mode, 0,
                 new PrintStream(eventBytes, true, StandardCharsets.UTF_8));
         channel = ManagedChannelBuilder.forAddress("127.0.0.1", proxy.port()).usePlaintext().build();
         stub = PlayerSessionServiceGrpc.newBlockingStub(channel).withDeadlineAfter(5, TimeUnit.SECONDS);
+        regionStub = RegionServiceGrpc.newBlockingStub(channel).withDeadlineAfter(5, TimeUnit.SECONDS);
     }
 
     private PlayerSessionResponse call(String rpc, PlayerSessionTransitionRequest request) {
@@ -163,6 +179,17 @@ final class SessionFaultProxyTest {
                 .setSnapshotSize(1)
                 .setTransferSent(true)
                 ).build();
+    }
+
+    private static final class RegionBackend extends RegionServiceGrpc.RegionServiceImplBase {
+        private final AtomicInteger acquires = new AtomicInteger();
+
+        @Override
+        public void acquire(AcquireRequest request, StreamObserver<LeaseResponse> observer) {
+            acquires.incrementAndGet();
+            observer.onNext(LeaseResponse.newBuilder().setEpoch(1).setOwner("node-a").setState("ACTIVE").build());
+            observer.onCompleted();
+        }
     }
 
     private static final class FakeBackend extends PlayerSessionServiceGrpc.PlayerSessionServiceImplBase {
