@@ -13,6 +13,8 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
+const otherTestPlayer = "123e4567-e89b-42d3-a456-426614174001"
+
 // beforeCommitContext cancels Store.withTx's third Err check, after the
 // transaction callback has changed values but immediately before tx.Commit.
 type beforeCommitContext struct {
@@ -125,6 +127,12 @@ func TestMarkTransferSentFailureBeforeCommitAndLostResponse(t *testing.T) {
 		call func() (session.Record, error)
 		want error
 	}{
+		"wrong player": {
+			call: func() (session.Record, error) {
+				return store.MarkTransferSent(context.Background(), nodeA, otherTestPlayer, transferID, 2, checksum)
+			},
+			want: session.ErrNotFound,
+		},
 		"wrong actor": {
 			call: func() (session.Record, error) {
 				return store.MarkTransferSent(context.Background(), nodeB, testPlayer, transferID, 2, checksum)
@@ -157,6 +165,7 @@ func TestMarkTransferSentFailureBeforeCommitAndLostResponse(t *testing.T) {
 			if current := queryForFailureTest(t, store); current != sent {
 				t.Fatalf("non-exact retry changed record: current=%+v want=%+v", current, sent)
 			}
+			requireRestoreForFailureTest(t, store, transferID, checksum, payload, sent, false)
 		})
 	}
 }
@@ -186,6 +195,15 @@ func TestJoinCompleteFailureBeforeCommitAndLostResponse(t *testing.T) {
 		t.Fatalf("failed JoinComplete was not rolled back durably: current=%+v want=%+v", current, sent)
 	}
 	requireRestoreForFailureTest(t, store, transferID, checksum, payload, sent, false)
+	t.Run("wrong player", func(t *testing.T) {
+		if _, err := store.JoinComplete(context.Background(), nodeB, otherTestPlayer, transferID, 2, checksum); !errors.Is(err, session.ErrNotFound) {
+			t.Fatalf("JoinComplete with wrong player error = %v, want %v", err, session.ErrNotFound)
+		}
+		if current := queryForFailureTest(t, store); current != sent {
+			t.Fatalf("wrong-player JoinComplete changed record: current=%+v want=%+v", current, sent)
+		}
+		requireRestoreForFailureTest(t, store, transferID, checksum, payload, sent, false)
+	})
 
 	// Commit ACTIVE and snapshot deletion but deliberately discard the response.
 	if _, err := join(context.Background()); err != nil {
