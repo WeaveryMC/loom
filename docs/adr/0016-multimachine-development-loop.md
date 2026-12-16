@@ -53,4 +53,11 @@ For the post-send case, HOLD is followed by A source release and player departur
 
 The implementation includes mock/unit tests for preflight, runner and evidence rendering, including negative cases. These tests establish code behavior only; a real control preflight is still an independent environment check and must not be inferred from them.
 
+### Real control evidence
+
+- The runner's `control-sidecars` stage returned exit code 0 with all three reused, hash-pinned static binaries. No world setup, Minecraft JVM or real client ran, and cleanup completed.
+- The `control-lease-probe` stage returned exit code 0 on both A and B. Each node used its own JDK and a disposable Java classpath on its loopback sidecar for acquire/renew/release; no forwarded gRPC channel was used.
+- Reused artifact SHA-256 values were coordinator `cf21efcd567d7e9f212f432b4f9e168ddc2071d7483dafa24552b6bb8e081c76`, sidecar `64333a9a14f904a6f43915fdfef211dce68fc18503e53b36b60042740fb45d0d`, and transport `6c5f4d1d4c57cd75806defdea95b06873790bb94135258008e8fc39759ebb865`.
+- The final independently run focused suites contained 21 preflight tests, 92 runner tests, 14 evidence-renderer tests, 73 migration tests and 36 acceptance tests. The control result is still limited to `control-preflight`; `release_reject_check=not_run` remains explicit rather than claiming a negative RPC observation.
+
 This development loop does not add shared world storage, production authentication, public NAT traversal, host failover or automatic HA.

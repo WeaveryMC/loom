@@ -53,4 +53,11 @@
 
 实现包含 preflight、runner 和证据渲染的 mock/unit 测试及负例。这些测试只证明代码行为；真实控制面 preflight 仍是独立环境检查，不能由本地测试推断成功。
 
+### 真实控制面证据
+
+- runner 的 `control-sidecars` 阶段使用三件哈希固定的静态二进制并返回退出码 0。没有执行世界 setup、Minecraft JVM 或真实客户端，清理已完成。
+- `control-lease-probe` 阶段在 A、B 两节点均返回退出码 0。每个节点使用自己的 JDK 和一次性 Java classpath，在本机 loopback sidecar 上执行 acquire/renew/release，没有使用转发的 gRPC 通道。
+- 复用产物 SHA-256 分别为 coordinator `cf21efcd567d7e9f212f432b4f9e168ddc2071d7483dafa24552b6bb8e081c76`、sidecar `64333a9a14f904a6f43915fdfef211dce68fc18503e53b36b60042740fb45d0d`、transport `6c5f4d1d4c57cd75806defdea95b06873790bb94135258008e8fc39759ebb865`。
+- 最终独立运行的聚焦测试包括 21 项 preflight、92 项 runner、14 项证据渲染、73 项迁移和 36 项验收测试。控制面结果仍只覆盖 `control-preflight`；`release_reject_check=not_run` 明确表示没有观察到拒绝 RPC，不冒充负向证据。
+
 本开发回路不增加共享 world-store、生产认证、公网 NAT 穿透、宿主机故障转移或自动 HA。
