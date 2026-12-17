@@ -23,5 +23,6 @@ ADRs record why Loom made significant decisions. Keep them short and link implem
 | [0015](0015-real-multimachine-player-recovery.md) | Prove real multi-machine migration and target-JVM recovery | Accepted |
 | [0016](0016-multimachine-development-loop.md) | Shorten the multi-machine development loop without weakening evidence | Accepted |
 | [0017](0017-transfer-failure-window-verification.md) | Verify transfer failure windows without claiming process-crash coverage | Accepted |
+| [0018](0018-real-rpc-failure-window-verification.md) | Verify real RPC failure windows with a disposable gRPC proxy | Accepted |
 
 New ADRs should include context, decision, consequences, alternatives, and verification. Mark replaced decisions as superseded and link their replacements.
