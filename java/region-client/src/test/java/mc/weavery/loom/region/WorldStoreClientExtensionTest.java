@@ -23,6 +23,7 @@ import java.net.InetSocketAddress;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -149,6 +150,17 @@ class WorldStoreClientExtensionTest {
                             new UUID(7, 8), 0, entityPayload),
                     new WorldStoreClient.BatchWrite(8, -8, WorldStoreClient.ChunkType.ENTITY_DATA,
                             new UUID(9, 10), 0, entityPayload))));
+            assertThrows(IllegalArgumentException.class, () -> client.commitBatch(region, 2, List.of(
+                    new WorldStoreClient.BatchWrite(8, -8, WorldStoreClient.ChunkType.CHUNK_DATA,
+                            new UUID(7, 8), 0, chunkPayload),
+                    new WorldStoreClient.BatchWrite(9, -8, WorldStoreClient.ChunkType.POI_DATA,
+                            new UUID(7, 8), 0, poiPayload))));
+            List<WorldStoreClient.BatchWrite> tooMany = new ArrayList<>();
+            for (int i = 0; i < 65; i++) {
+                tooMany.add(new WorldStoreClient.BatchWrite(8, -8, WorldStoreClient.ChunkType.CHUNK_DATA,
+                        new UUID(100 + i, 200 + i), 0, chunkPayload));
+            }
+            assertThrows(IllegalArgumentException.class, () -> client.commitBatch(region, 2, tooMany));
         } finally {
             server.shutdownNow();
             server.awaitTermination(5, TimeUnit.SECONDS);

@@ -89,7 +89,12 @@ public final class WorldStoreClient implements AutoCloseable {
         return receipt.getSequence();
     }
 
-    /** Commits up to 64 same-Region writes atomically and returns their sequences in request order. */
+    /**
+     * Commits up to 64 same-Region writes atomically and returns their sequences in request order.
+     * On an ambiguous failure retry each entry with its original operation ID, previous sequence,
+     * and exact payload. A successful receipt confirms durable admission, not that the entry is
+     * still the current chunk head; read the head again before deriving a successor write.
+     */
     public List<Long> commitBatch(RegionId region, long epoch, List<BatchWrite> writes) {
         if (region == null || epoch <= 0 || writes == null || writes.isEmpty() || writes.size() > MAX_BATCH_ENTRIES) {
             throw new IllegalArgumentException("invalid WorldStore batch metadata or entry count");
@@ -99,6 +104,7 @@ public final class WorldStoreClient implements AutoCloseable {
         List<Chunk> chunks = new ArrayList<>(writes.size());
         List<ByteString> payloads = new ArrayList<>(writes.size());
         Set<BatchChunkKey> seen = new HashSet<>();
+        Set<UUID> seenOperations = new HashSet<>();
         int totalPayload = 0;
         for (BatchWrite write : writes) {
             if (write == null || write.type == null || write.operationId == null || ZERO_UUID.equals(write.operationId)
@@ -108,6 +114,9 @@ public final class WorldStoreClient implements AutoCloseable {
             requirePayload(write.payload);
             if (!seen.add(new BatchChunkKey(write.chunkX, write.chunkZ, write.type))) {
                 throw new IllegalArgumentException("WorldStore batch contains a duplicate chunk");
+            }
+            if (!seenOperations.add(write.operationId)) {
+                throw new IllegalArgumentException("WorldStore batch contains a duplicate operation ID");
             }
             totalPayload += write.payload.length;
             if (totalPayload > MAX_BATCH_PAYLOAD_BYTES) {
@@ -184,8 +193,9 @@ public final class WorldStoreClient implements AutoCloseable {
             throw new IllegalStateException("invalid WorldStore Region chunk-head response");
         }
         boolean empty = response.getRegionSequence() == 0;
-        if (empty != (response.getWrittenEpoch() == 0) || empty != response.getWriterNodeId().isEmpty()
-                || !empty && !NODE_ID.matcher(response.getWriterNodeId()).matches()) {
+        if (response.getWrittenEpoch() < 0 || (empty
+                ? response.getWrittenEpoch() != 0 || !response.getWriterNodeId().isEmpty()
+                : response.getWrittenEpoch() <= 0 || !NODE_ID.matcher(response.getWriterNodeId()).matches())) {
             throw new IllegalStateException("inconsistent WorldStore Region chunk-head metadata");
         }
         List<ChunkHeadInfo> chunks = new ArrayList<>(response.getChunksCount());
@@ -290,8 +300,9 @@ public final class WorldStoreClient implements AutoCloseable {
             throw new IllegalStateException("invalid WorldStore Region head response");
         }
         boolean empty = head.getRegionSequence() == 0;
-        if (empty != (head.getWrittenEpoch() == 0) || empty != head.getWriterNodeId().isEmpty()
-                || !empty && !NODE_ID.matcher(head.getWriterNodeId()).matches()) {
+        if (head.getWrittenEpoch() < 0 || (empty
+                ? head.getWrittenEpoch() != 0 || !head.getWriterNodeId().isEmpty()
+                : head.getWrittenEpoch() <= 0 || !NODE_ID.matcher(head.getWriterNodeId()).matches())) {
             throw new IllegalStateException("inconsistent WorldStore Region head metadata");
         }
     }
