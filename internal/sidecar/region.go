@@ -7,6 +7,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/WeaveryMC/loom/internal/authority"
 	"github.com/WeaveryMC/loom/internal/region"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -203,7 +204,8 @@ func regionError(err error) error {
 		// current write instead of discarding it like an old-epoch write.
 		return status.Error(codes.DeadlineExceeded, err.Error())
 	}
-	if errors.Is(err, region.ErrStaleEpoch) || errors.Is(err, region.ErrNotOwner) {
+	if errors.Is(err, region.ErrStaleEpoch) || errors.Is(err, region.ErrNotOwner) ||
+		errors.Is(err, authority.ErrRegionNotAssigned) {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	}
 	log.Printf("region authority operation failed: %v", err)

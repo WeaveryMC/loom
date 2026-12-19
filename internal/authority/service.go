@@ -17,8 +17,9 @@ var (
 )
 
 type Service struct {
-	store *Store
-	now   func() time.Time
+	store      *Store
+	now        func() time.Time
+	placements PlacementSource
 }
 
 func NewService(store *Store) (*Service, error) {
@@ -31,6 +32,9 @@ func NewService(store *Store) (*Service, error) {
 func (service *Service) Acquire(ctx context.Context, nodeID string, id region.ID, duration time.Duration) (Lease, error) {
 	if !ValidNodeID(nodeID) || !validDuration(duration) {
 		return Lease{}, ErrInvalidRequest
+	}
+	if err := service.requirePlacement(ctx, nodeID, id); err != nil {
+		return Lease{}, err
 	}
 	state, err := service.store.update(ctx, id, func(current record) (record, error) {
 		now := service.now().UTC()

@@ -40,6 +40,12 @@ func (store *FileStore) Save(_ context.Context, metadata Metadata) error {
 	return writeMetadata(store.path, metadata)
 }
 
+// LoadMetadata validates and reads a coordinator metadata file for external
+// consumers such as the Region authority placement source.
+func LoadMetadata(path string) (Metadata, error) {
+	return readMetadata(path)
+}
+
 func readMetadata(path string) (Metadata, error) {
 	file, err := os.Open(path)
 	if err != nil {

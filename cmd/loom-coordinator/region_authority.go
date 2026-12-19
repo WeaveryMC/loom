@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/WeaveryMC/loom/internal/authority"
+	"github.com/WeaveryMC/loom/internal/coordinator"
+	"github.com/WeaveryMC/loom/internal/region"
 	"github.com/WeaveryMC/loom/internal/session"
 	"github.com/WeaveryMC/loom/internal/sidecar"
 	"github.com/WeaveryMC/loom/internal/transport"
@@ -31,6 +33,24 @@ func (addresses *multiaddrs) Set(address string) error {
 	}
 	*addresses = append(*addresses, address)
 	return nil
+}
+
+type metadataPlacementSource struct {
+	path string
+}
+
+func (source metadataPlacementSource) Placements(_ context.Context) (map[region.ID]authority.Placement, error) {
+	metadata, err := coordinator.LoadMetadata(source.path)
+	if err != nil {
+		return nil, err
+	}
+	placements := make(map[region.ID]authority.Placement, len(metadata.Placements))
+	for _, placement := range metadata.Placements {
+		placements[region.ID{World: placement.World, X: placement.X, Z: placement.Z}] = authority.Placement{
+			Owner: placement.OwnerNodeID, Generation: placement.Generation, State: string(placement.State),
+		}
+	}
+	return placements, nil
 }
 
 type workerFlags map[string]string
@@ -53,6 +73,7 @@ func runRegionAuthority(arguments []string) error {
 	root := flags.String("store", "", "dedicated local directory for Region lease records")
 	playerSessionRoot := flags.String("player-session-store", "", "experimental independent player session bbolt directory")
 	journalRoot := flags.String("world-store", "", "separate local directory for the experimental chunk journal")
+	coordinatorMetadata := flags.String("coordinator-metadata", "", "optional coordinator metadata path used to enforce Region placements")
 	identity := flags.String("identity", ".loom/region-authority.key", "libp2p identity key path")
 	var listen, advertise multiaddrs
 	workers := make(workerFlags)
@@ -101,6 +122,13 @@ func runRegionAuthority(arguments []string) error {
 	service, err := authority.NewService(store)
 	if err != nil {
 		return err
+	}
+	if *coordinatorMetadata != "" {
+		source := metadataPlacementSource{path: *coordinatorMetadata}
+		if _, err := source.Placements(context.Background()); err != nil {
+			return fmt.Errorf("load coordinator placements: %w", err)
+		}
+		service.SetPlacementSource(source)
 	}
 	bridge, err := sidecar.NewAuthorityService(service, members)
 	if err != nil {
