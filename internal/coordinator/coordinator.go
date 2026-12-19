@@ -70,6 +70,66 @@ func (coordinator *Coordinator) Update(ctx context.Context, desired roles.Desire
 	return coordinator.store.Save(ctx, current)
 }
 
+// UpdatePlacement persists a desired Region owner with generation fencing and
+// leader-only writes. Repeating the current record is idempotent; any other
+// same-generation value is rejected. A new Region must start at generation 1.
+func (coordinator *Coordinator) UpdatePlacement(ctx context.Context, placement Placement) (Metadata, error) {
+	if err := placement.Validate(); err != nil {
+		return Metadata{}, err
+	}
+	current, err := coordinator.store.Load(ctx)
+	if err != nil {
+		return Metadata{}, err
+	}
+	if current.State != Leader {
+		return Metadata{}, fmt.Errorf("node %s is not leader in term %d", current.Leader, current.Term)
+	}
+	index := -1
+	for i := range current.Placements {
+		if current.Placements[i].Key() == placement.Key() {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		if placement.Generation != 1 {
+			return Metadata{}, errors.New("new placement generation must be 1")
+		}
+		current.Placements = append(current.Placements, placement)
+	} else {
+		existing := current.Placements[index]
+		if placement.Generation < existing.Generation {
+			return Metadata{}, fmt.Errorf("placement %s generation %d is older than %d",
+				placement.Key(), placement.Generation, existing.Generation)
+		}
+		if placement.Generation == existing.Generation {
+			if existing == placement {
+				return current, nil
+			}
+			return Metadata{}, fmt.Errorf("placement %s generation %d conflicts with the current owner/state",
+				placement.Key(), placement.Generation)
+		}
+		if placement.Generation != existing.Generation+1 {
+			return Metadata{}, fmt.Errorf("placement %s generation must advance by exactly one from %d",
+				placement.Key(), existing.Generation)
+		}
+		current.Placements[index] = placement
+	}
+	if err := validatePlacements(current.Placements); err != nil {
+		return Metadata{}, fmt.Errorf("validate placements: %w", err)
+	}
+	if err := current.seal(); err != nil {
+		return Metadata{}, err
+	}
+	if err := current.validate(); err != nil {
+		return Metadata{}, err
+	}
+	if err := coordinator.store.Save(ctx, current); err != nil {
+		return Metadata{}, err
+	}
+	return current, nil
+}
+
 func (coordinator *Coordinator) Backup(ctx context.Context, path string) error {
 	metadata, err := coordinator.store.Load(ctx)
 	if err != nil {

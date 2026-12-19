@@ -21,7 +21,7 @@ func main() {
 
 func run(arguments []string) error {
 	if len(arguments) == 0 {
-		return errors.New("usage: loom-coordinator <init|status|update|backup|restore|promote|prepare|join|activate|complete|abort|serve-region-authority> [options]")
+		return errors.New("usage: loom-coordinator <init|status|update|set-placement|backup|restore|promote|prepare|join|activate|complete|abort|serve-region-authority> [options]")
 	}
 	command := arguments[0]
 	if command == "serve-region-authority" {
@@ -35,6 +35,12 @@ func run(arguments []string) error {
 	restorePath := flags.String("in", "", "backup input path")
 	target := flags.String("target", "", "migration target node ID")
 	migrationPath := flags.String("migration", "", "migration file path")
+	placementWorld := flags.String("world", "", "placement world")
+	placementX := flags.Int("x", 0, "placement Region X")
+	placementZ := flags.Int("z", 0, "placement Region Z")
+	placementOwner := flags.String("owner", "", "placement owner node ID")
+	placementGeneration := flags.Uint64("generation", 0, "placement generation")
+	placementState := flags.String("state", string(coordinator.PlacementPlanned), "placement state")
 	if err := flags.Parse(arguments[1:]); err != nil {
 		return err
 	}
@@ -68,6 +74,17 @@ func run(arguments []string) error {
 			return err
 		}
 		if err := node.Update(ctx, desired); err != nil {
+			return err
+		}
+		return writeStatus(node)
+	case "set-placement":
+		if *placementWorld == "" || *placementOwner == "" {
+			return errors.New("--world and --owner are required")
+		}
+		if _, err := node.UpdatePlacement(ctx, coordinator.Placement{
+			World: *placementWorld, X: *placementX, Z: *placementZ, OwnerNodeID: *placementOwner,
+			Generation: *placementGeneration, State: coordinator.PlacementState(*placementState),
+		}); err != nil {
 			return err
 		}
 		return writeStatus(node)
