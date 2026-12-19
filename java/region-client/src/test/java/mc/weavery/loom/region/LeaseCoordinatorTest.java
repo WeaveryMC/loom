@@ -191,6 +191,21 @@ final class LeaseCoordinatorTest {
 
     @Test
     @Timeout(10)
+    void customRenewalMarginRenewsBeforeExpiry() throws Exception {
+        coordinator = new LeaseCoordinator(client, leases, Duration.ofMillis(20), Duration.ofMinutes(1));
+        RegionId region = CENTER;
+        leases.update(region, new Lease(1, NODE, Lease.State.LEADER,
+                Instant.now().plusSeconds(30), 1));
+
+        await(Duration.ofSeconds(2), () -> authority.renewCalls.get() > 0);
+
+        assertTrue(authority.renewCalls.get() > 0);
+        assertTrue(leases.regions().contains(region));
+        assertTrue(leases.get(region).expiresAt().isAfter(Instant.now().plusSeconds(10)));
+    }
+
+    @Test
+    @Timeout(10)
     void renewalFailureRevokesAffectedLeaseAndBlocksWrites() {
         coordinator = coordinator(Duration.ofMillis(50));
         authority.leaseSeconds = 1;
