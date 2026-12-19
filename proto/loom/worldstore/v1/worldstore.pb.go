@@ -980,12 +980,15 @@ func (x *ChunkHead) GetWrittenEpoch() uint64 {
 }
 
 type ListRegionChunkHeadsResponse struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	Region         *v1.Region             `protobuf:"bytes,1,opt,name=region,proto3" json:"region,omitempty"`
-	Chunks         []*ChunkHead           `protobuf:"bytes,2,rep,name=chunks,proto3" json:"chunks,omitempty"`
-	RegionSequence uint64                 `protobuf:"varint,3,opt,name=region_sequence,json=regionSequence,proto3" json:"region_sequence,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Region           *v1.Region             `protobuf:"bytes,1,opt,name=region,proto3" json:"region,omitempty"`
+	Chunks           []*ChunkHead           `protobuf:"bytes,2,rep,name=chunks,proto3" json:"chunks,omitempty"`
+	RegionSequence   uint64                 `protobuf:"varint,3,opt,name=region_sequence,json=regionSequence,proto3" json:"region_sequence,omitempty"`
+	SnapshotSequence uint64                 `protobuf:"varint,4,opt,name=snapshot_sequence,json=snapshotSequence,proto3" json:"snapshot_sequence,omitempty"`
+	WrittenEpoch     uint64                 `protobuf:"varint,5,opt,name=written_epoch,json=writtenEpoch,proto3" json:"written_epoch,omitempty"`
+	WriterNodeId     string                 `protobuf:"bytes,6,opt,name=writer_node_id,json=writerNodeId,proto3" json:"writer_node_id,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ListRegionChunkHeadsResponse) Reset() {
@@ -1037,6 +1040,27 @@ func (x *ListRegionChunkHeadsResponse) GetRegionSequence() uint64 {
 		return x.RegionSequence
 	}
 	return 0
+}
+
+func (x *ListRegionChunkHeadsResponse) GetSnapshotSequence() uint64 {
+	if x != nil {
+		return x.SnapshotSequence
+	}
+	return 0
+}
+
+func (x *ListRegionChunkHeadsResponse) GetWrittenEpoch() uint64 {
+	if x != nil {
+		return x.WrittenEpoch
+	}
+	return 0
+}
+
+func (x *ListRegionChunkHeadsResponse) GetWriterNodeId() string {
+	if x != nil {
+		return x.WriterNodeId
+	}
+	return ""
 }
 
 var File_loom_worldstore_v1_worldstore_proto protoreflect.FileDescriptor
@@ -1113,11 +1137,14 @@ const file_loom_worldstore_v1_worldstore_proto_rawDesc = "" +
 	"\tChunkHead\x12/\n" +
 	"\x05chunk\x18\x01 \x01(\v2\x19.loom.worldstore.v1.ChunkR\x05chunk\x12\x1a\n" +
 	"\bsequence\x18\x02 \x01(\x04R\bsequence\x12#\n" +
-	"\rwritten_epoch\x18\x03 \x01(\x04R\fwrittenEpoch\"\xae\x01\n" +
+	"\rwritten_epoch\x18\x03 \x01(\x04R\fwrittenEpoch\"\xa6\x02\n" +
 	"\x1cListRegionChunkHeadsResponse\x12.\n" +
 	"\x06region\x18\x01 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x125\n" +
 	"\x06chunks\x18\x02 \x03(\v2\x1d.loom.worldstore.v1.ChunkHeadR\x06chunks\x12'\n" +
-	"\x0fregion_sequence\x18\x03 \x01(\x04R\x0eregionSequence*:\n" +
+	"\x0fregion_sequence\x18\x03 \x01(\x04R\x0eregionSequence\x12+\n" +
+	"\x11snapshot_sequence\x18\x04 \x01(\x04R\x10snapshotSequence\x12#\n" +
+	"\rwritten_epoch\x18\x05 \x01(\x04R\fwrittenEpoch\x12$\n" +
+	"\x0ewriter_node_id\x18\x06 \x01(\tR\fwriterNodeId*:\n" +
 	"\tChunkType\x12\x0e\n" +
 	"\n" +
 	"CHUNK_DATA\x10\x00\x12\x0f\n" +

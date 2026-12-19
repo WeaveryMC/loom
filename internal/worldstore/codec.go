@@ -65,6 +65,9 @@ func decodeChunkKey(key []byte) (Chunk, error) {
 	chunk := Chunk{Region: id, X: int32(binary.BigEndian.Uint32(tail[0:4])), Z: int32(binary.BigEndian.Uint32(tail[4:8]))}
 	if len(tail) == 9 {
 		chunk.Type = ChunkType(tail[8])
+		if chunk.Type == ChunkData {
+			return Chunk{}, corruptf("non-canonical CHUNK_DATA key")
+		}
 	}
 	if err := chunk.Validate(); err != nil {
 		return Chunk{}, corruptf("invalid chunk index key: %v", err)

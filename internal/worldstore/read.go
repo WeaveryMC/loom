@@ -128,12 +128,15 @@ func (store *Store) ListRegionChunkHeads(ctx context.Context, id region.ID, auth
 		if err != nil {
 			return err
 		}
-		if !exists {
-			return nil
-		}
 		snapshotSequence, snapshotExists, err := loadSnapshotHead(tx.Bucket([]byte(bucketSnapshotHeads)), store.id, id)
 		if err != nil {
 			return err
+		}
+		if !exists {
+			if snapshotExists {
+				return corruptf("snapshot head exists without a Region index")
+			}
+			return nil
 		}
 		if snapshotExists && snapshotSequence > sequence {
 			return corruptf("snapshot sequence %d exceeds Region sequence %d", snapshotSequence, sequence)
@@ -148,6 +151,9 @@ func (store *Store) ListRegionChunkHeads(ctx context.Context, id region.ID, auth
 		prefix := encodeRegionKey(id)
 		cursor := chunks.Cursor()
 		for key, raw := cursor.Seek(prefix); key != nil && bytes.HasPrefix(key, prefix); key, raw = cursor.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if raw == nil {
 				return corruptf("chunk index contains a nested bucket")
 			}

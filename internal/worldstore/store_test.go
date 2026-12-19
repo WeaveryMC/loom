@@ -269,6 +269,10 @@ func TestChunkTypesHaveIndependentChunkHeads(t *testing.T) {
 	if _, err := store.Append(ctx, Write{Chunk: invalid, Writer: "node-a", Epoch: 1, OperationID: [16]byte{10}, Payload: []byte("bad")}, permit); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("unsupported chunk type was accepted: %v", err)
 	}
+	nonCanonical := append(encodeChunkKey(base), byte(ChunkData))
+	if _, err := decodeChunkKey(nonCanonical); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("non-canonical CHUNK_DATA key was accepted: %v", err)
+	}
 }
 
 func TestLegacyV1EntryDecodesAsChunkData(t *testing.T) {

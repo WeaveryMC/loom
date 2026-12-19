@@ -139,7 +139,8 @@ func (service *WorldStoreAuthority) ListRegionChunkHeads(ctx context.Context, re
 	if head.WrittenEpoch > request.GetEpoch() {
 		return nil, status.Error(codes.FailedPrecondition, "journal epoch is ahead of the Region lease")
 	}
-	response := &worldstorev1.ListRegionChunkHeadsResponse{Region: regionToProto(head.Region), RegionSequence: head.Sequence}
+	response := &worldstorev1.ListRegionChunkHeadsResponse{Region: regionToProto(head.Region), RegionSequence: head.Sequence,
+		SnapshotSequence: head.SnapshotSequence, WrittenEpoch: head.WrittenEpoch, WriterNodeId: head.Writer}
 	for _, chunk := range chunks {
 		response.Chunks = append(response.Chunks, &worldstorev1.ChunkHead{
 			Chunk: &worldstorev1.Chunk{Region: regionToProto(chunk.Chunk.Region), X: chunk.Chunk.X, Z: chunk.Chunk.Z,
