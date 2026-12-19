@@ -27,6 +27,10 @@ func (store *blockingReadWorldStore) AppendSnapshot(context.Context, worldstore.
 	return worldstore.SnapshotReceipt{}, worldstore.ErrInvalid
 }
 
+func (store *blockingReadWorldStore) AppendBatch(context.Context, region.ID, string, uint64, []worldstore.Write, func() error) ([]worldstore.Receipt, error) {
+	return nil, worldstore.ErrInvalid
+}
+
 func (store *blockingReadWorldStore) LatestSnapshot(context.Context, region.ID, func() error) (worldstore.Snapshot, error) {
 	return worldstore.Snapshot{}, worldstore.ErrInvalid
 }
@@ -162,5 +166,29 @@ func TestWorldStoreChunkTypeRoundTrip(t *testing.T) {
 	}
 	if _, err := parseChunk(&worldstorev1.Chunk{Region: regionToProto(id), X: 1, Z: 1, Type: worldstorev1.ChunkType(9)}); err == nil {
 		t.Fatal("unsupported proto chunk type was accepted")
+	}
+}
+
+func TestParseChunkBatchValidatesEntries(t *testing.T) {
+	id := region.ID{World: "minecraft:overworld"}
+	operation := make([]byte, 16)
+	operation[0] = 1
+	entry := &worldstorev1.CommitBatchEntry{
+		Chunk:            &worldstorev1.Chunk{Region: regionToProto(id), X: 1, Z: 1, Type: worldstorev1.ChunkType_ENTITY_DATA},
+		OperationId:      operation,
+		PreviousSequence: 0,
+		Payload:          []byte("entity payload"),
+	}
+	request := &worldstorev1.CommitBatchRequest{NodeId: "node-a", Region: regionToProto(id), Epoch: 1, Entries: []*worldstorev1.CommitBatchEntry{entry}}
+	writes, err := parseChunkBatch("node-a", id, 1, request)
+	if err != nil || len(writes) != 1 || writes[0].Chunk.Type != worldstore.EntityData || writes[0].Writer != "node-a" {
+		t.Fatalf("parse batch: %+v, %v", writes, err)
+	}
+	if _, err := parseChunkBatch("node-a", id, 1, &worldstorev1.CommitBatchRequest{Region: regionToProto(id)}); err == nil {
+		t.Fatal("empty batch was accepted")
+	}
+	other := region.ID{World: "minecraft:the_nether"}
+	if _, err := parseChunkBatch("node-a", other, 1, request); err == nil {
+		t.Fatal("chunk from another Region was accepted")
 	}
 }

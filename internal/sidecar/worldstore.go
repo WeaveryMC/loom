@@ -15,8 +15,12 @@ import (
 )
 
 const (
-	WorldStoreProtocol          = "/loom/worldstore/0.1.0"
+	// Version 0.2 adds chunk payload types, CommitBatch, and recovery head
+	// reads. Keep it distinct from 0.1 so mismatched authority/sidecar peers
+	// fail closed instead of silently treating non-CHUNK_DATA writes as chunks.
+	WorldStoreProtocol          = "/loom/worldstore/0.2.0"
 	WorldStoreChunkMessageLimit = worldstore.MaxPayloadBytes + (64 << 10)
+	WorldStoreBatchMessageLimit = worldstore.MaxBatchPayloadBytes + (256 << 10)
 	WorldStoreMessageLimit      = worldstore.MaxSnapshotBytes + (64 << 10)
 )
 
@@ -31,6 +35,7 @@ type WorldStoreAuthority struct {
 
 type worldStore interface {
 	Append(context.Context, worldstore.Write, func() error) (worldstore.Receipt, error)
+	AppendBatch(context.Context, region.ID, string, uint64, []worldstore.Write, func() error) ([]worldstore.Receipt, error)
 	Latest(context.Context, worldstore.Chunk, func() error) (worldstore.Entry, error)
 	AppendSnapshot(context.Context, worldstore.SnapshotWrite, func() error) (worldstore.SnapshotReceipt, error)
 	LatestSnapshot(context.Context, region.ID, func() error) (worldstore.Snapshot, error)
@@ -64,6 +69,36 @@ func (service *WorldStoreAuthority) CommitChunk(ctx context.Context, request *wo
 		return nil, worldStoreError(err)
 	}
 	return chunkReceipt(write, receipt), nil
+}
+
+func (service *WorldStoreAuthority) CommitBatch(ctx context.Context, request *worldstorev1.CommitBatchRequest) (*worldstorev1.CommitBatchResponse, error) {
+	nodeID, err := authenticatedWorker(ctx, service.members, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	regionID, err := parseRegion(request.GetRegion())
+	if err != nil {
+		return nil, worldStoreError(worldstore.ErrInvalid)
+	}
+	epoch := request.GetEpoch()
+	writes, err := parseChunkBatch(nodeID, regionID, epoch, request)
+	if err != nil {
+		return nil, worldStoreError(err)
+	}
+	var receipts []worldstore.Receipt
+	err = service.authority.WithWritableLease(ctx, nodeID, regionID, epoch, func(authorize func() error) error {
+		var err error
+		receipts, err = service.store.AppendBatch(ctx, regionID, nodeID, epoch, writes, authorize)
+		return err
+	})
+	if err != nil {
+		return nil, worldStoreError(err)
+	}
+	response := &worldstorev1.CommitBatchResponse{Receipts: make([]*worldstorev1.ChunkReceipt, len(writes))}
+	for i := range writes {
+		response.Receipts[i] = chunkReceipt(writes[i], receipts[i])
+	}
+	return response, nil
 }
 
 func (service *WorldStoreAuthority) ReadChunk(ctx context.Context, request *worldstorev1.ReadChunkRequest) (*worldstorev1.StoredChunk, error) {
@@ -222,6 +257,22 @@ func (proxy *WorldStoreProxy) CommitChunk(ctx context.Context, request *worldsto
 	return proxy.upstream.CommitChunk(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreChunkMessageLimit))
 }
 
+func (proxy *WorldStoreProxy) CommitBatch(ctx context.Context, request *worldstorev1.CommitBatchRequest) (*worldstorev1.CommitBatchResponse, error) {
+	if request.GetNodeId() != proxy.nodeID {
+		return nil, status.Error(codes.PermissionDenied, "node ID does not match this sidecar")
+	}
+	regionID, err := parseRegion(request.GetRegion())
+	if err != nil {
+		return nil, worldStoreError(worldstore.ErrInvalid)
+	}
+	if _, err := parseChunkBatch(proxy.nodeID, regionID, request.GetEpoch(), request); err != nil {
+		return nil, worldStoreError(err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
+	defer cancel()
+	return proxy.upstream.CommitBatch(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreBatchMessageLimit))
+}
+
 func (proxy *WorldStoreProxy) ReadChunk(ctx context.Context, request *worldstorev1.ReadChunkRequest) (*worldstorev1.StoredChunk, error) {
 	if request.GetNodeId() != proxy.nodeID {
 		return nil, status.Error(codes.PermissionDenied, "node ID does not match this sidecar")
@@ -312,6 +363,37 @@ func parseChunkWrite(nodeID string, request *worldstorev1.CommitChunkRequest) (w
 	write := worldstore.Write{Chunk: chunk, Writer: nodeID, Epoch: request.GetEpoch(), OperationID: id,
 		PreviousSequence: request.GetPreviousSequence(), Payload: request.GetPayload()}
 	return write, write.Validate()
+}
+
+func parseChunkBatch(nodeID string, regionID region.ID, epoch uint64, request *worldstorev1.CommitBatchRequest) ([]worldstore.Write, error) {
+	entries := request.GetEntries()
+	if len(entries) == 0 || len(entries) > worldstore.MaxBatchEntries {
+		return nil, worldstore.ErrInvalid
+	}
+	writes := make([]worldstore.Write, 0, len(entries))
+	totalPayload := 0
+	for _, entry := range entries {
+		chunk, err := parseChunk(entry.GetChunk())
+		if err != nil || chunk.Region != regionID {
+			return nil, worldstore.ErrInvalid
+		}
+		var id [16]byte
+		if len(entry.GetOperationId()) != len(id) {
+			return nil, worldstore.ErrInvalid
+		}
+		copy(id[:], entry.GetOperationId())
+		write := worldstore.Write{Chunk: chunk, Writer: nodeID, Epoch: epoch, OperationID: id,
+			PreviousSequence: entry.GetPreviousSequence(), Payload: entry.GetPayload()}
+		if err := write.Validate(); err != nil {
+			return nil, err
+		}
+		totalPayload += len(write.Payload)
+		if totalPayload > worldstore.MaxBatchPayloadBytes {
+			return nil, worldstore.ErrInvalid
+		}
+		writes = append(writes, write)
+	}
+	return writes, nil
 }
 
 func parseChunk(message *worldstorev1.Chunk) (worldstore.Chunk, error) {

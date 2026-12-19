@@ -20,6 +20,7 @@ const _ = grpc.SupportPackageIsVersion9
 
 const (
 	WorldStoreService_CommitChunk_FullMethodName              = "/loom.worldstore.v1.WorldStoreService/CommitChunk"
+	WorldStoreService_CommitBatch_FullMethodName              = "/loom.worldstore.v1.WorldStoreService/CommitBatch"
 	WorldStoreService_ReadChunk_FullMethodName                = "/loom.worldstore.v1.WorldStoreService/ReadChunk"
 	WorldStoreService_ReadRegionHead_FullMethodName           = "/loom.worldstore.v1.WorldStoreService/ReadRegionHead"
 	WorldStoreService_ListRegionChunkHeads_FullMethodName     = "/loom.worldstore.v1.WorldStoreService/ListRegionChunkHeads"
@@ -34,6 +35,7 @@ const (
 // Experimental primary for complete versions of CHUNK_DATA, not Region checkpoints.
 type WorldStoreServiceClient interface {
 	CommitChunk(ctx context.Context, in *CommitChunkRequest, opts ...grpc.CallOption) (*ChunkReceipt, error)
+	CommitBatch(ctx context.Context, in *CommitBatchRequest, opts ...grpc.CallOption) (*CommitBatchResponse, error)
 	ReadChunk(ctx context.Context, in *ReadChunkRequest, opts ...grpc.CallOption) (*StoredChunk, error)
 	ReadRegionHead(ctx context.Context, in *ReadRegionHeadRequest, opts ...grpc.CallOption) (*RegionHead, error)
 	ListRegionChunkHeads(ctx context.Context, in *ListRegionChunkHeadsRequest, opts ...grpc.CallOption) (*ListRegionChunkHeadsResponse, error)
@@ -54,6 +56,16 @@ func (c *worldStoreServiceClient) CommitChunk(ctx context.Context, in *CommitChu
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ChunkReceipt)
 	err := c.cc.Invoke(ctx, WorldStoreService_CommitChunk_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *worldStoreServiceClient) CommitBatch(ctx context.Context, in *CommitBatchRequest, opts ...grpc.CallOption) (*CommitBatchResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CommitBatchResponse)
+	err := c.cc.Invoke(ctx, WorldStoreService_CommitBatch_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -117,6 +129,7 @@ func (c *worldStoreServiceClient) ReadLatestRegionSnapshot(ctx context.Context, 
 // Experimental primary for complete versions of CHUNK_DATA, not Region checkpoints.
 type WorldStoreServiceServer interface {
 	CommitChunk(context.Context, *CommitChunkRequest) (*ChunkReceipt, error)
+	CommitBatch(context.Context, *CommitBatchRequest) (*CommitBatchResponse, error)
 	ReadChunk(context.Context, *ReadChunkRequest) (*StoredChunk, error)
 	ReadRegionHead(context.Context, *ReadRegionHeadRequest) (*RegionHead, error)
 	ListRegionChunkHeads(context.Context, *ListRegionChunkHeadsRequest) (*ListRegionChunkHeadsResponse, error)
@@ -135,6 +148,9 @@ type UnimplementedWorldStoreServiceServer struct{}
 
 func (UnimplementedWorldStoreServiceServer) CommitChunk(context.Context, *CommitChunkRequest) (*ChunkReceipt, error) {
 	return nil, status.Error(codes.Unimplemented, "method CommitChunk not implemented")
+}
+func (UnimplementedWorldStoreServiceServer) CommitBatch(context.Context, *CommitBatchRequest) (*CommitBatchResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CommitBatch not implemented")
 }
 func (UnimplementedWorldStoreServiceServer) ReadChunk(context.Context, *ReadChunkRequest) (*StoredChunk, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReadChunk not implemented")
@@ -186,6 +202,24 @@ func _WorldStoreService_CommitChunk_Handler(srv interface{}, ctx context.Context
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(WorldStoreServiceServer).CommitChunk(ctx, req.(*CommitChunkRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _WorldStoreService_CommitBatch_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CommitBatchRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorldStoreServiceServer).CommitBatch(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorldStoreService_CommitBatch_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorldStoreServiceServer).CommitBatch(ctx, req.(*CommitBatchRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -290,6 +324,10 @@ var WorldStoreService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CommitChunk",
 			Handler:    _WorldStoreService_CommitChunk_Handler,
+		},
+		{
+			MethodName: "CommitBatch",
+			Handler:    _WorldStoreService_CommitBatch_Handler,
 		},
 		{
 			MethodName: "ReadChunk",
