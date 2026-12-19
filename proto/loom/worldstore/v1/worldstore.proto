@@ -8,7 +8,7 @@ option go_package = "github.com/WeaveryMC/loom/proto/loom/worldstore/v1;worldsto
 option java_package = "mc.weavery.loom.worldstore.v1";
 option java_multiple_files = true;
 
-// Experimental primary for complete versions of CHUNK_DATA, not Region checkpoints.
+// Experimental primary for complete chunk payload versions (CHUNK_DATA, ENTITY_DATA, POI_DATA), not Region checkpoints.
 service WorldStoreService {
   rpc CommitChunk(CommitChunkRequest) returns (ChunkReceipt);
   rpc CommitBatch(CommitBatchRequest) returns (CommitBatchResponse);
@@ -63,6 +63,8 @@ message CommitBatchRequest {
 }
 
 // Receipts are returned in request order; every entry was durable before this response.
+// Correlate each receipt by (chunk, operation_id) and verify written_epoch; mixed
+// exact replays may return older sequences for already committed entries.
 message CommitBatchResponse {
   repeated ChunkReceipt receipts = 1;
 }

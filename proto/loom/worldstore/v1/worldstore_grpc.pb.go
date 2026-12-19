@@ -32,7 +32,7 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// Experimental primary for complete versions of CHUNK_DATA, not Region checkpoints.
+// Experimental primary for complete chunk payload versions (CHUNK_DATA, ENTITY_DATA, POI_DATA), not Region checkpoints.
 type WorldStoreServiceClient interface {
 	CommitChunk(ctx context.Context, in *CommitChunkRequest, opts ...grpc.CallOption) (*ChunkReceipt, error)
 	CommitBatch(ctx context.Context, in *CommitBatchRequest, opts ...grpc.CallOption) (*CommitBatchResponse, error)
@@ -126,7 +126,7 @@ func (c *worldStoreServiceClient) ReadLatestRegionSnapshot(ctx context.Context, 
 // All implementations must embed UnimplementedWorldStoreServiceServer
 // for forward compatibility.
 //
-// Experimental primary for complete versions of CHUNK_DATA, not Region checkpoints.
+// Experimental primary for complete chunk payload versions (CHUNK_DATA, ENTITY_DATA, POI_DATA), not Region checkpoints.
 type WorldStoreServiceServer interface {
 	CommitChunk(context.Context, *CommitChunkRequest) (*ChunkReceipt, error)
 	CommitBatch(context.Context, *CommitBatchRequest) (*CommitBatchResponse, error)

@@ -94,6 +94,9 @@ func (service *WorldStoreAuthority) CommitBatch(ctx context.Context, request *wo
 	if err != nil {
 		return nil, worldStoreError(err)
 	}
+	if len(receipts) != len(writes) {
+		return nil, status.Error(codes.Internal, "WorldStore batch returned the wrong receipt count")
+	}
 	response := &worldstorev1.CommitBatchResponse{Receipts: make([]*worldstorev1.ChunkReceipt, len(writes))}
 	for i := range writes {
 		response.Receipts[i] = chunkReceipt(writes[i], receipts[i])

@@ -2,6 +2,7 @@ package worldstore
 
 import (
 	"context"
+	"fmt"
 
 	bolt "go.etcd.io/bbolt"
 
@@ -33,11 +34,12 @@ func validateBatch(regionID region.ID, writer string, epoch uint64, writes []Wri
 		return invalidf("batch contains %d writes; maximum is %d", len(writes), MaxBatchEntries)
 	}
 	seen := make(map[Chunk]struct{}, len(writes))
+	operations := make(map[[16]byte]struct{}, len(writes))
 	totalPayload := 0
 	for i := range writes {
 		write := &writes[i]
 		if err := write.Validate(); err != nil {
-			return invalidf("batch entry %d: %v", i, err)
+			return fmt.Errorf("batch entry %d: %w", i, err)
 		}
 		if write.Chunk.Region != regionID {
 			return invalidf("batch entry %d belongs to a different Region", i)
@@ -48,7 +50,11 @@ func validateBatch(regionID region.ID, writer string, epoch uint64, writes []Wri
 		if _, duplicate := seen[write.Chunk]; duplicate {
 			return invalidf("batch contains duplicate chunk %d,%d type %s", write.Chunk.X, write.Chunk.Z, write.Chunk.Type)
 		}
+		if _, duplicate := operations[write.OperationID]; duplicate {
+			return invalidf("batch contains duplicate operation ID")
+		}
 		seen[write.Chunk] = struct{}{}
+		operations[write.OperationID] = struct{}{}
 		totalPayload += len(write.Payload)
 		if totalPayload > MaxBatchPayloadBytes {
 			return invalidf("batch payload exceeds %d bytes", MaxBatchPayloadBytes)

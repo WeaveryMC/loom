@@ -25,5 +25,6 @@ ADRs record why Loom made significant decisions. Keep them short and link implem
 | [0017](0017-transfer-failure-window-verification.md) | Verify transfer failure windows without claiming process-crash coverage | Accepted |
 | [0018](0018-real-rpc-failure-window-verification.md) | Verify real RPC failure windows with a disposable gRPC proxy | Accepted |
 | [0019](0019-control-process-restart-recovery.md) | Verify coordinator and sidecar process-restart recovery | Accepted |
+| [0020](0020-worldstore-online-extension.md) | Extend the WorldStore for typed online chunk writes | Accepted |
 
 New ADRs should include context, decision, consequences, alternatives, and verification. Mark replaced decisions as superseded and link their replacements.

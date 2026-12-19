@@ -332,6 +332,45 @@ func TestWorldStorePrimaryRestartProcesses(t *testing.T) {
 		t.Fatalf("repeated snapshot read changed the result: repeated=%v, err=%v", repeatedSnapshot, err)
 	}
 
+	// CommitBatch commits multiple chunk payload kinds in one Region transaction.
+	batchFirst := &worldstorev1.CommitBatchEntry{
+		Chunk:            &worldstorev1.Chunk{Region: id, X: 101, Z: -270, Type: worldstorev1.ChunkType_ENTITY_DATA},
+		OperationId:      bytes.Repeat([]byte{12}, 16),
+		PreviousSequence: 0,
+		Payload:          []byte("batch entity payload"),
+	}
+	batchSecond := &worldstorev1.CommitBatchEntry{
+		Chunk:            &worldstorev1.Chunk{Region: id, X: 102, Z: -270, Type: worldstorev1.ChunkType_POI_DATA},
+		OperationId:      bytes.Repeat([]byte{13}, 16),
+		PreviousSequence: 0,
+		Payload:          []byte("batch poi payload"),
+	}
+	batchWrite := &worldstorev1.CommitBatchRequest{NodeId: nodeB, Region: id, Epoch: second.GetEpoch(),
+		Entries: []*worldstorev1.CommitBatchEntry{batchFirst, batchSecond}}
+	batchReceipts, err := worldStoreB.CommitBatch(ctx, batchWrite)
+	if err != nil || len(batchReceipts.GetReceipts()) != 2 {
+		t.Fatalf("commit batch: %+v, %v", batchReceipts, err)
+	}
+	requireBatchReceipt(t, batchReceipts.GetReceipts()[0], batchFirst, second.GetEpoch(), 4)
+	requireBatchReceipt(t, batchReceipts.GetReceipts()[1], batchSecond, second.GetEpoch(), 5)
+	retriedBatch, err := worldStoreB.CommitBatch(ctx, batchWrite)
+	if err != nil || !proto.Equal(retriedBatch, batchReceipts) {
+		t.Fatalf("exact batch retry: %+v, %v", retriedBatch, err)
+	}
+	forgedBatch := proto.Clone(batchWrite).(*worldstorev1.CommitBatchRequest)
+	forgedBatch.NodeId = nodeA
+	if _, err := worldStoreB.CommitBatch(ctx, forgedBatch); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("target sidecar accepted a forged batch node ID: %v", err)
+	}
+	staleBatch := proto.Clone(batchWrite).(*worldstorev1.CommitBatchRequest)
+	staleBatch.NodeId = nodeA
+	staleBatch.Epoch = first.GetEpoch()
+	staleBatch.Entries[0].OperationId = bytes.Repeat([]byte{14}, 16)
+	staleBatch.Entries[1].OperationId = bytes.Repeat([]byte{15}, 16)
+	if _, err := worldStoreA.CommitBatch(ctx, staleBatch); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("stale batch epoch was accepted: %v", err)
+	}
+
 	primary.stop(t)
 	if primary.exitErr != nil {
 		t.Fatalf("coordinator did not stop cleanly: %v", primary.exitErr)
@@ -408,6 +447,19 @@ func requireWorldStoreReceipt(t *testing.T, receipt *worldstorev1.ChunkReceipt, 
 		!bytes.Equal(receipt.GetChecksum(), checksum[:]) {
 		t.Fatalf("unexpected WorldStore receipt: got %v, want sequence=%d, epoch=%d, operation=%x, checksum=%x",
 			receipt, sequence, request.GetEpoch(), request.GetOperationId(), checksum)
+	}
+}
+
+func requireBatchReceipt(t *testing.T, receipt *worldstorev1.ChunkReceipt, entry *worldstorev1.CommitBatchEntry,
+	epoch, sequence uint64) {
+	t.Helper()
+	checksum := sha256.Sum256(entry.GetPayload())
+	if receipt.GetSequence() != sequence || receipt.GetWrittenEpoch() != epoch ||
+		!proto.Equal(receipt.GetChunk(), entry.GetChunk()) ||
+		!bytes.Equal(receipt.GetOperationId(), entry.GetOperationId()) ||
+		!bytes.Equal(receipt.GetChecksum(), checksum[:]) {
+		t.Fatalf("unexpected WorldStore batch receipt: got %v, want sequence=%d, epoch=%d, operation=%x, checksum=%x",
+			receipt, sequence, epoch, entry.GetOperationId(), checksum)
 	}
 }
 

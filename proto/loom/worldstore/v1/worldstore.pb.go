@@ -366,6 +366,8 @@ func (x *CommitBatchRequest) GetEntries() []*CommitBatchEntry {
 }
 
 // Receipts are returned in request order; every entry was durable before this response.
+// Correlate each receipt by (chunk, operation_id) and verify written_epoch; mixed
+// exact replays may return older sequences for already committed entries.
 type CommitBatchResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Receipts      []*ChunkReceipt        `protobuf:"bytes,1,rep,name=receipts,proto3" json:"receipts,omitempty"`
