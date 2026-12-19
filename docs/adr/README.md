@@ -21,5 +21,6 @@ ADRs record why Loom made significant decisions. Keep them short and link implem
 | [0013](0013-real-player-region-admission.md) | Admit real players only into ready Regions | Accepted |
 | [0014](0014-player-session-handoff.md) | Order a player-only session handoff onto an already-owned target Region | Accepted |
 | [0015](0015-real-multimachine-player-recovery.md) | Prove real multi-machine migration and target-JVM recovery | Accepted |
+| [0016](0016-multimachine-development-loop.md) | Shorten the multi-machine development loop without weakening evidence | Accepted |
 
 New ADRs should include context, decision, consequences, alternatives, and verification. Mark replaced decisions as superseded and link their replacements.
