@@ -130,6 +130,65 @@ func (coordinator *Coordinator) UpdatePlacement(ctx context.Context, placement P
 	return current, nil
 }
 
+// MoveFootprint atomically assigns the complete 3x3 tick footprint around
+// (world, x, z) to one owner/state. Existing records advance generation once;
+// missing records start at generation 1. The final metadata is validated as a
+// single transaction, so overlapping footprints cannot be left half-moved.
+func (coordinator *Coordinator) MoveFootprint(ctx context.Context, world string, x, z int,
+	owner string, state PlacementState) (Metadata, error) {
+	target := Placement{World: world, X: x, Z: z, OwnerNodeID: owner, Generation: 1, State: state}
+	if err := target.Validate(); err != nil {
+		return Metadata{}, err
+	}
+	current, err := coordinator.store.Load(ctx)
+	if err != nil {
+		return Metadata{}, err
+	}
+	if current.State != Leader {
+		return Metadata{}, fmt.Errorf("node %s is not leader in term %d", current.Leader, current.Term)
+	}
+	byRegion := make(map[string]int, len(current.Placements))
+	for i := range current.Placements {
+		byRegion[current.Placements[i].Key()] = i
+	}
+	changed := 0
+	for _, center := range Footprint(world, x, z) {
+		if index, exists := byRegion[center.String()]; exists {
+			existing := current.Placements[index]
+			if existing.OwnerNodeID == owner && existing.State == state {
+				continue
+			}
+			updated := existing
+			updated.OwnerNodeID = owner
+			updated.State = state
+			updated.Generation = existing.Generation + 1
+			current.Placements[index] = updated
+			changed++
+			continue
+		}
+		current.Placements = append(current.Placements, Placement{
+			World: center.World, X: center.X, Z: center.Z, OwnerNodeID: owner, Generation: 1, State: state,
+		})
+		changed++
+	}
+	if changed == 0 {
+		return current, nil
+	}
+	if err := validatePlacements(current.Placements); err != nil {
+		return Metadata{}, fmt.Errorf("validate placements: %w", err)
+	}
+	if err := current.seal(); err != nil {
+		return Metadata{}, err
+	}
+	if err := current.validate(); err != nil {
+		return Metadata{}, err
+	}
+	if err := coordinator.store.Save(ctx, current); err != nil {
+		return Metadata{}, err
+	}
+	return current, nil
+}
+
 func (coordinator *Coordinator) Backup(ctx context.Context, path string) error {
 	metadata, err := coordinator.store.Load(ctx)
 	if err != nil {

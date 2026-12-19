@@ -21,7 +21,7 @@ func main() {
 
 func run(arguments []string) error {
 	if len(arguments) == 0 {
-		return errors.New("usage: loom-coordinator <init|status|update|set-placement|backup|restore|promote|prepare|join|activate|complete|abort|serve-region-authority> [options]")
+		return errors.New("usage: loom-coordinator <init|status|update|set-placement|move-footprint|backup|restore|promote|prepare|join|activate|complete|abort|serve-region-authority> [options]")
 	}
 	command := arguments[0]
 	if command == "serve-region-authority" {
@@ -85,6 +85,15 @@ func run(arguments []string) error {
 			World: *placementWorld, X: *placementX, Z: *placementZ, OwnerNodeID: *placementOwner,
 			Generation: *placementGeneration, State: coordinator.PlacementState(*placementState),
 		}); err != nil {
+			return err
+		}
+		return writeStatus(node)
+	case "move-footprint":
+		if *placementWorld == "" || *placementOwner == "" {
+			return errors.New("--world and --owner are required")
+		}
+		if _, err := node.MoveFootprint(ctx, *placementWorld, *placementX, *placementZ, *placementOwner,
+			coordinator.PlacementState(*placementState)); err != nil {
 			return err
 		}
 		return writeStatus(node)
