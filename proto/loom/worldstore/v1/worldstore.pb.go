@@ -722,6 +722,323 @@ func (x *StoredRegionSnapshot) GetPayload() []byte {
 	return nil
 }
 
+type ReadRegionHeadRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Region        *v1.Region             `protobuf:"bytes,2,opt,name=region,proto3" json:"region,omitempty"`
+	Epoch         uint64                 `protobuf:"varint,3,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadRegionHeadRequest) Reset() {
+	*x = ReadRegionHeadRequest{}
+	mi := &file_loom_worldstore_v1_worldstore_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadRegionHeadRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadRegionHeadRequest) ProtoMessage() {}
+
+func (x *ReadRegionHeadRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_loom_worldstore_v1_worldstore_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadRegionHeadRequest.ProtoReflect.Descriptor instead.
+func (*ReadRegionHeadRequest) Descriptor() ([]byte, []int) {
+	return file_loom_worldstore_v1_worldstore_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ReadRegionHeadRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *ReadRegionHeadRequest) GetRegion() *v1.Region {
+	if x != nil {
+		return x.Region
+	}
+	return nil
+}
+
+func (x *ReadRegionHeadRequest) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+// Current Region and snapshot heads. Zero sequences mean an empty Region.
+type RegionHead struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Region           *v1.Region             `protobuf:"bytes,1,opt,name=region,proto3" json:"region,omitempty"`
+	RegionSequence   uint64                 `protobuf:"varint,2,opt,name=region_sequence,json=regionSequence,proto3" json:"region_sequence,omitempty"`
+	SnapshotSequence uint64                 `protobuf:"varint,3,opt,name=snapshot_sequence,json=snapshotSequence,proto3" json:"snapshot_sequence,omitempty"`
+	WrittenEpoch     uint64                 `protobuf:"varint,4,opt,name=written_epoch,json=writtenEpoch,proto3" json:"written_epoch,omitempty"`
+	WriterNodeId     string                 `protobuf:"bytes,5,opt,name=writer_node_id,json=writerNodeId,proto3" json:"writer_node_id,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *RegionHead) Reset() {
+	*x = RegionHead{}
+	mi := &file_loom_worldstore_v1_worldstore_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RegionHead) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RegionHead) ProtoMessage() {}
+
+func (x *RegionHead) ProtoReflect() protoreflect.Message {
+	mi := &file_loom_worldstore_v1_worldstore_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RegionHead.ProtoReflect.Descriptor instead.
+func (*RegionHead) Descriptor() ([]byte, []int) {
+	return file_loom_worldstore_v1_worldstore_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *RegionHead) GetRegion() *v1.Region {
+	if x != nil {
+		return x.Region
+	}
+	return nil
+}
+
+func (x *RegionHead) GetRegionSequence() uint64 {
+	if x != nil {
+		return x.RegionSequence
+	}
+	return 0
+}
+
+func (x *RegionHead) GetSnapshotSequence() uint64 {
+	if x != nil {
+		return x.SnapshotSequence
+	}
+	return 0
+}
+
+func (x *RegionHead) GetWrittenEpoch() uint64 {
+	if x != nil {
+		return x.WrittenEpoch
+	}
+	return 0
+}
+
+func (x *RegionHead) GetWriterNodeId() string {
+	if x != nil {
+		return x.WriterNodeId
+	}
+	return ""
+}
+
+type ListRegionChunkHeadsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Region        *v1.Region             `protobuf:"bytes,2,opt,name=region,proto3" json:"region,omitempty"`
+	Epoch         uint64                 `protobuf:"varint,3,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListRegionChunkHeadsRequest) Reset() {
+	*x = ListRegionChunkHeadsRequest{}
+	mi := &file_loom_worldstore_v1_worldstore_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRegionChunkHeadsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRegionChunkHeadsRequest) ProtoMessage() {}
+
+func (x *ListRegionChunkHeadsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_loom_worldstore_v1_worldstore_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRegionChunkHeadsRequest.ProtoReflect.Descriptor instead.
+func (*ListRegionChunkHeadsRequest) Descriptor() ([]byte, []int) {
+	return file_loom_worldstore_v1_worldstore_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *ListRegionChunkHeadsRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *ListRegionChunkHeadsRequest) GetRegion() *v1.Region {
+	if x != nil {
+		return x.Region
+	}
+	return nil
+}
+
+func (x *ListRegionChunkHeadsRequest) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+type ChunkHead struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Chunk         *Chunk                 `protobuf:"bytes,1,opt,name=chunk,proto3" json:"chunk,omitempty"`
+	Sequence      uint64                 `protobuf:"varint,2,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	WrittenEpoch  uint64                 `protobuf:"varint,3,opt,name=written_epoch,json=writtenEpoch,proto3" json:"written_epoch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ChunkHead) Reset() {
+	*x = ChunkHead{}
+	mi := &file_loom_worldstore_v1_worldstore_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ChunkHead) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ChunkHead) ProtoMessage() {}
+
+func (x *ChunkHead) ProtoReflect() protoreflect.Message {
+	mi := &file_loom_worldstore_v1_worldstore_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ChunkHead.ProtoReflect.Descriptor instead.
+func (*ChunkHead) Descriptor() ([]byte, []int) {
+	return file_loom_worldstore_v1_worldstore_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ChunkHead) GetChunk() *Chunk {
+	if x != nil {
+		return x.Chunk
+	}
+	return nil
+}
+
+func (x *ChunkHead) GetSequence() uint64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
+}
+
+func (x *ChunkHead) GetWrittenEpoch() uint64 {
+	if x != nil {
+		return x.WrittenEpoch
+	}
+	return 0
+}
+
+type ListRegionChunkHeadsResponse struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Region         *v1.Region             `protobuf:"bytes,1,opt,name=region,proto3" json:"region,omitempty"`
+	Chunks         []*ChunkHead           `protobuf:"bytes,2,rep,name=chunks,proto3" json:"chunks,omitempty"`
+	RegionSequence uint64                 `protobuf:"varint,3,opt,name=region_sequence,json=regionSequence,proto3" json:"region_sequence,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ListRegionChunkHeadsResponse) Reset() {
+	*x = ListRegionChunkHeadsResponse{}
+	mi := &file_loom_worldstore_v1_worldstore_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRegionChunkHeadsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRegionChunkHeadsResponse) ProtoMessage() {}
+
+func (x *ListRegionChunkHeadsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_loom_worldstore_v1_worldstore_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRegionChunkHeadsResponse.ProtoReflect.Descriptor instead.
+func (*ListRegionChunkHeadsResponse) Descriptor() ([]byte, []int) {
+	return file_loom_worldstore_v1_worldstore_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *ListRegionChunkHeadsResponse) GetRegion() *v1.Region {
+	if x != nil {
+		return x.Region
+	}
+	return nil
+}
+
+func (x *ListRegionChunkHeadsResponse) GetChunks() []*ChunkHead {
+	if x != nil {
+		return x.Chunks
+	}
+	return nil
+}
+
+func (x *ListRegionChunkHeadsResponse) GetRegionSequence() uint64 {
+	if x != nil {
+		return x.RegionSequence
+	}
+	return 0
+}
+
 var File_loom_worldstore_v1_worldstore_proto protoreflect.FileDescriptor
 
 const file_loom_worldstore_v1_worldstore_proto_rawDesc = "" +
@@ -777,15 +1094,40 @@ const file_loom_worldstore_v1_worldstore_proto_rawDesc = "" +
 	"\x05epoch\x18\x03 \x01(\x04R\x05epoch\"u\n" +
 	"\x14StoredRegionSnapshot\x12C\n" +
 	"\areceipt\x18\x01 \x01(\v2).loom.worldstore.v1.RegionSnapshotReceiptR\areceipt\x12\x18\n" +
-	"\apayload\x18\x02 \x01(\fR\apayload*:\n" +
+	"\apayload\x18\x02 \x01(\fR\apayload\"v\n" +
+	"\x15ReadRegionHeadRequest\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12.\n" +
+	"\x06region\x18\x02 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12\x14\n" +
+	"\x05epoch\x18\x03 \x01(\x04R\x05epoch\"\xdd\x01\n" +
+	"\n" +
+	"RegionHead\x12.\n" +
+	"\x06region\x18\x01 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12'\n" +
+	"\x0fregion_sequence\x18\x02 \x01(\x04R\x0eregionSequence\x12+\n" +
+	"\x11snapshot_sequence\x18\x03 \x01(\x04R\x10snapshotSequence\x12#\n" +
+	"\rwritten_epoch\x18\x04 \x01(\x04R\fwrittenEpoch\x12$\n" +
+	"\x0ewriter_node_id\x18\x05 \x01(\tR\fwriterNodeId\"|\n" +
+	"\x1bListRegionChunkHeadsRequest\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12.\n" +
+	"\x06region\x18\x02 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x12\x14\n" +
+	"\x05epoch\x18\x03 \x01(\x04R\x05epoch\"}\n" +
+	"\tChunkHead\x12/\n" +
+	"\x05chunk\x18\x01 \x01(\v2\x19.loom.worldstore.v1.ChunkR\x05chunk\x12\x1a\n" +
+	"\bsequence\x18\x02 \x01(\x04R\bsequence\x12#\n" +
+	"\rwritten_epoch\x18\x03 \x01(\x04R\fwrittenEpoch\"\xae\x01\n" +
+	"\x1cListRegionChunkHeadsResponse\x12.\n" +
+	"\x06region\x18\x01 \x01(\v2\x16.loom.region.v1.RegionR\x06region\x125\n" +
+	"\x06chunks\x18\x02 \x03(\v2\x1d.loom.worldstore.v1.ChunkHeadR\x06chunks\x12'\n" +
+	"\x0fregion_sequence\x18\x03 \x01(\x04R\x0eregionSequence*:\n" +
 	"\tChunkType\x12\x0e\n" +
 	"\n" +
 	"CHUNK_DATA\x10\x00\x12\x0f\n" +
 	"\vENTITY_DATA\x10\x01\x12\f\n" +
-	"\bPOI_DATA\x10\x022\xaf\x03\n" +
+	"\bPOI_DATA\x10\x022\x87\x05\n" +
 	"\x11WorldStoreService\x12W\n" +
 	"\vCommitChunk\x12&.loom.worldstore.v1.CommitChunkRequest\x1a .loom.worldstore.v1.ChunkReceipt\x12R\n" +
-	"\tReadChunk\x12$.loom.worldstore.v1.ReadChunkRequest\x1a\x1f.loom.worldstore.v1.StoredChunk\x12r\n" +
+	"\tReadChunk\x12$.loom.worldstore.v1.ReadChunkRequest\x1a\x1f.loom.worldstore.v1.StoredChunk\x12[\n" +
+	"\x0eReadRegionHead\x12).loom.worldstore.v1.ReadRegionHeadRequest\x1a\x1e.loom.worldstore.v1.RegionHead\x12y\n" +
+	"\x14ListRegionChunkHeads\x12/.loom.worldstore.v1.ListRegionChunkHeadsRequest\x1a0.loom.worldstore.v1.ListRegionChunkHeadsResponse\x12r\n" +
 	"\x14CommitRegionSnapshot\x12/.loom.worldstore.v1.CommitRegionSnapshotRequest\x1a).loom.worldstore.v1.RegionSnapshotReceipt\x12y\n" +
 	"\x18ReadLatestRegionSnapshot\x123.loom.worldstore.v1.ReadLatestRegionSnapshotRequest\x1a(.loom.worldstore.v1.StoredRegionSnapshotBb\n" +
 	"\x1dmc.weavery.loom.worldstore.v1P\x01Z?github.com/WeaveryMC/loom/proto/loom/worldstore/v1;worldstorev1b\x06proto3"
@@ -803,7 +1145,7 @@ func file_loom_worldstore_v1_worldstore_proto_rawDescGZIP() []byte {
 }
 
 var file_loom_worldstore_v1_worldstore_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_loom_worldstore_v1_worldstore_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_loom_worldstore_v1_worldstore_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_loom_worldstore_v1_worldstore_proto_goTypes = []any{
 	(ChunkType)(0),                          // 0: loom.worldstore.v1.ChunkType
 	(*Chunk)(nil),                           // 1: loom.worldstore.v1.Chunk
@@ -815,32 +1157,47 @@ var file_loom_worldstore_v1_worldstore_proto_goTypes = []any{
 	(*RegionSnapshotReceipt)(nil),           // 7: loom.worldstore.v1.RegionSnapshotReceipt
 	(*ReadLatestRegionSnapshotRequest)(nil), // 8: loom.worldstore.v1.ReadLatestRegionSnapshotRequest
 	(*StoredRegionSnapshot)(nil),            // 9: loom.worldstore.v1.StoredRegionSnapshot
-	(*v1.Region)(nil),                       // 10: loom.region.v1.Region
+	(*ReadRegionHeadRequest)(nil),           // 10: loom.worldstore.v1.ReadRegionHeadRequest
+	(*RegionHead)(nil),                      // 11: loom.worldstore.v1.RegionHead
+	(*ListRegionChunkHeadsRequest)(nil),     // 12: loom.worldstore.v1.ListRegionChunkHeadsRequest
+	(*ChunkHead)(nil),                       // 13: loom.worldstore.v1.ChunkHead
+	(*ListRegionChunkHeadsResponse)(nil),    // 14: loom.worldstore.v1.ListRegionChunkHeadsResponse
+	(*v1.Region)(nil),                       // 15: loom.region.v1.Region
 }
 var file_loom_worldstore_v1_worldstore_proto_depIdxs = []int32{
-	10, // 0: loom.worldstore.v1.Chunk.region:type_name -> loom.region.v1.Region
+	15, // 0: loom.worldstore.v1.Chunk.region:type_name -> loom.region.v1.Region
 	0,  // 1: loom.worldstore.v1.Chunk.type:type_name -> loom.worldstore.v1.ChunkType
 	1,  // 2: loom.worldstore.v1.CommitChunkRequest.chunk:type_name -> loom.worldstore.v1.Chunk
 	1,  // 3: loom.worldstore.v1.ChunkReceipt.chunk:type_name -> loom.worldstore.v1.Chunk
 	1,  // 4: loom.worldstore.v1.ReadChunkRequest.chunk:type_name -> loom.worldstore.v1.Chunk
 	3,  // 5: loom.worldstore.v1.StoredChunk.receipt:type_name -> loom.worldstore.v1.ChunkReceipt
-	10, // 6: loom.worldstore.v1.CommitRegionSnapshotRequest.region:type_name -> loom.region.v1.Region
-	10, // 7: loom.worldstore.v1.RegionSnapshotReceipt.region:type_name -> loom.region.v1.Region
-	10, // 8: loom.worldstore.v1.ReadLatestRegionSnapshotRequest.region:type_name -> loom.region.v1.Region
+	15, // 6: loom.worldstore.v1.CommitRegionSnapshotRequest.region:type_name -> loom.region.v1.Region
+	15, // 7: loom.worldstore.v1.RegionSnapshotReceipt.region:type_name -> loom.region.v1.Region
+	15, // 8: loom.worldstore.v1.ReadLatestRegionSnapshotRequest.region:type_name -> loom.region.v1.Region
 	7,  // 9: loom.worldstore.v1.StoredRegionSnapshot.receipt:type_name -> loom.worldstore.v1.RegionSnapshotReceipt
-	2,  // 10: loom.worldstore.v1.WorldStoreService.CommitChunk:input_type -> loom.worldstore.v1.CommitChunkRequest
-	4,  // 11: loom.worldstore.v1.WorldStoreService.ReadChunk:input_type -> loom.worldstore.v1.ReadChunkRequest
-	6,  // 12: loom.worldstore.v1.WorldStoreService.CommitRegionSnapshot:input_type -> loom.worldstore.v1.CommitRegionSnapshotRequest
-	8,  // 13: loom.worldstore.v1.WorldStoreService.ReadLatestRegionSnapshot:input_type -> loom.worldstore.v1.ReadLatestRegionSnapshotRequest
-	3,  // 14: loom.worldstore.v1.WorldStoreService.CommitChunk:output_type -> loom.worldstore.v1.ChunkReceipt
-	5,  // 15: loom.worldstore.v1.WorldStoreService.ReadChunk:output_type -> loom.worldstore.v1.StoredChunk
-	7,  // 16: loom.worldstore.v1.WorldStoreService.CommitRegionSnapshot:output_type -> loom.worldstore.v1.RegionSnapshotReceipt
-	9,  // 17: loom.worldstore.v1.WorldStoreService.ReadLatestRegionSnapshot:output_type -> loom.worldstore.v1.StoredRegionSnapshot
-	14, // [14:18] is the sub-list for method output_type
-	10, // [10:14] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	15, // 10: loom.worldstore.v1.ReadRegionHeadRequest.region:type_name -> loom.region.v1.Region
+	15, // 11: loom.worldstore.v1.RegionHead.region:type_name -> loom.region.v1.Region
+	15, // 12: loom.worldstore.v1.ListRegionChunkHeadsRequest.region:type_name -> loom.region.v1.Region
+	1,  // 13: loom.worldstore.v1.ChunkHead.chunk:type_name -> loom.worldstore.v1.Chunk
+	15, // 14: loom.worldstore.v1.ListRegionChunkHeadsResponse.region:type_name -> loom.region.v1.Region
+	13, // 15: loom.worldstore.v1.ListRegionChunkHeadsResponse.chunks:type_name -> loom.worldstore.v1.ChunkHead
+	2,  // 16: loom.worldstore.v1.WorldStoreService.CommitChunk:input_type -> loom.worldstore.v1.CommitChunkRequest
+	4,  // 17: loom.worldstore.v1.WorldStoreService.ReadChunk:input_type -> loom.worldstore.v1.ReadChunkRequest
+	10, // 18: loom.worldstore.v1.WorldStoreService.ReadRegionHead:input_type -> loom.worldstore.v1.ReadRegionHeadRequest
+	12, // 19: loom.worldstore.v1.WorldStoreService.ListRegionChunkHeads:input_type -> loom.worldstore.v1.ListRegionChunkHeadsRequest
+	6,  // 20: loom.worldstore.v1.WorldStoreService.CommitRegionSnapshot:input_type -> loom.worldstore.v1.CommitRegionSnapshotRequest
+	8,  // 21: loom.worldstore.v1.WorldStoreService.ReadLatestRegionSnapshot:input_type -> loom.worldstore.v1.ReadLatestRegionSnapshotRequest
+	3,  // 22: loom.worldstore.v1.WorldStoreService.CommitChunk:output_type -> loom.worldstore.v1.ChunkReceipt
+	5,  // 23: loom.worldstore.v1.WorldStoreService.ReadChunk:output_type -> loom.worldstore.v1.StoredChunk
+	11, // 24: loom.worldstore.v1.WorldStoreService.ReadRegionHead:output_type -> loom.worldstore.v1.RegionHead
+	14, // 25: loom.worldstore.v1.WorldStoreService.ListRegionChunkHeads:output_type -> loom.worldstore.v1.ListRegionChunkHeadsResponse
+	7,  // 26: loom.worldstore.v1.WorldStoreService.CommitRegionSnapshot:output_type -> loom.worldstore.v1.RegionSnapshotReceipt
+	9,  // 27: loom.worldstore.v1.WorldStoreService.ReadLatestRegionSnapshot:output_type -> loom.worldstore.v1.StoredRegionSnapshot
+	22, // [22:28] is the sub-list for method output_type
+	16, // [16:22] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_loom_worldstore_v1_worldstore_proto_init() }
@@ -854,7 +1211,7 @@ func file_loom_worldstore_v1_worldstore_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_loom_worldstore_v1_worldstore_proto_rawDesc), len(file_loom_worldstore_v1_worldstore_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   9,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

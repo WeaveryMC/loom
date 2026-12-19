@@ -34,6 +34,8 @@ type worldStore interface {
 	Latest(context.Context, worldstore.Chunk, func() error) (worldstore.Entry, error)
 	AppendSnapshot(context.Context, worldstore.SnapshotWrite, func() error) (worldstore.SnapshotReceipt, error)
 	LatestSnapshot(context.Context, region.ID, func() error) (worldstore.Snapshot, error)
+	ReadRegionHead(context.Context, region.ID, func() error) (worldstore.RegionHead, error)
+	ListRegionChunkHeads(context.Context, region.ID, func() error) (worldstore.RegionHead, []worldstore.ChunkHead, error)
 }
 
 func NewWorldStoreAuthority(service *authority.Service, members *authority.Membership, store *worldstore.Store) (*WorldStoreAuthority, error) {
@@ -90,6 +92,62 @@ func (service *WorldStoreAuthority) readChunk(ctx context.Context, nodeID string
 		return nil, status.Error(codes.FailedPrecondition, "journal epoch is ahead of the Region lease")
 	}
 	return &worldstorev1.StoredChunk{Receipt: chunkReceipt(entry.Write, entry.Receipt), Payload: entry.Write.Payload}, nil
+}
+
+func (service *WorldStoreAuthority) ReadRegionHead(ctx context.Context, request *worldstorev1.ReadRegionHeadRequest) (*worldstorev1.RegionHead, error) {
+	nodeID, err := authenticatedWorker(ctx, service.members, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	return service.readRegionHead(ctx, nodeID, request)
+}
+
+func (service *WorldStoreAuthority) readRegionHead(ctx context.Context, nodeID string, request *worldstorev1.ReadRegionHeadRequest) (*worldstorev1.RegionHead, error) {
+	id, err := parseRegion(request.GetRegion())
+	if err != nil {
+		return nil, worldStoreError(worldstore.ErrInvalid)
+	}
+	if _, err := service.authority.AuthorizeWrite(ctx, nodeID, id, request.GetEpoch()); err != nil {
+		return nil, worldStoreError(err)
+	}
+	head, err := service.store.ReadRegionHead(ctx, id, func() error { return nil })
+	if err != nil {
+		return nil, worldStoreError(err)
+	}
+	if head.WrittenEpoch > request.GetEpoch() {
+		return nil, status.Error(codes.FailedPrecondition, "journal epoch is ahead of the Region lease")
+	}
+	return regionHeadProto(head), nil
+}
+
+func (service *WorldStoreAuthority) ListRegionChunkHeads(ctx context.Context, request *worldstorev1.ListRegionChunkHeadsRequest) (*worldstorev1.ListRegionChunkHeadsResponse, error) {
+	nodeID, err := authenticatedWorker(ctx, service.members, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	id, err := parseRegion(request.GetRegion())
+	if err != nil {
+		return nil, worldStoreError(worldstore.ErrInvalid)
+	}
+	if _, err := service.authority.AuthorizeWrite(ctx, nodeID, id, request.GetEpoch()); err != nil {
+		return nil, worldStoreError(err)
+	}
+	head, chunks, err := service.store.ListRegionChunkHeads(ctx, id, func() error { return nil })
+	if err != nil {
+		return nil, worldStoreError(err)
+	}
+	if head.WrittenEpoch > request.GetEpoch() {
+		return nil, status.Error(codes.FailedPrecondition, "journal epoch is ahead of the Region lease")
+	}
+	response := &worldstorev1.ListRegionChunkHeadsResponse{Region: regionToProto(head.Region), RegionSequence: head.Sequence}
+	for _, chunk := range chunks {
+		response.Chunks = append(response.Chunks, &worldstorev1.ChunkHead{
+			Chunk: &worldstorev1.Chunk{Region: regionToProto(chunk.Chunk.Region), X: chunk.Chunk.X, Z: chunk.Chunk.Z,
+				Type: chunkTypeToProto(chunk.Chunk.Type)},
+			Sequence: chunk.Sequence, WrittenEpoch: chunk.WrittenEpoch,
+		})
+	}
+	return response, nil
 }
 
 func (service *WorldStoreAuthority) CommitRegionSnapshot(ctx context.Context, request *worldstorev1.CommitRegionSnapshotRequest) (*worldstorev1.RegionSnapshotReceipt, error) {
@@ -173,6 +231,30 @@ func (proxy *WorldStoreProxy) ReadChunk(ctx context.Context, request *worldstore
 	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
 	defer cancel()
 	return proxy.upstream.ReadChunk(ctx, request, grpc.MaxCallRecvMsgSize(WorldStoreChunkMessageLimit))
+}
+
+func (proxy *WorldStoreProxy) ReadRegionHead(ctx context.Context, request *worldstorev1.ReadRegionHeadRequest) (*worldstorev1.RegionHead, error) {
+	if request.GetNodeId() != proxy.nodeID {
+		return nil, status.Error(codes.PermissionDenied, "node ID does not match this sidecar")
+	}
+	if _, err := parseRegion(request.GetRegion()); err != nil {
+		return nil, worldStoreError(worldstore.ErrInvalid)
+	}
+	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
+	defer cancel()
+	return proxy.upstream.ReadRegionHead(ctx, request)
+}
+
+func (proxy *WorldStoreProxy) ListRegionChunkHeads(ctx context.Context, request *worldstorev1.ListRegionChunkHeadsRequest) (*worldstorev1.ListRegionChunkHeadsResponse, error) {
+	if request.GetNodeId() != proxy.nodeID {
+		return nil, status.Error(codes.PermissionDenied, "node ID does not match this sidecar")
+	}
+	if _, err := parseRegion(request.GetRegion()); err != nil {
+		return nil, worldStoreError(worldstore.ErrInvalid)
+	}
+	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
+	defer cancel()
+	return proxy.upstream.ListRegionChunkHeads(ctx, request)
 }
 
 func (proxy *WorldStoreProxy) CommitRegionSnapshot(ctx context.Context, request *worldstorev1.CommitRegionSnapshotRequest) (*worldstorev1.RegionSnapshotReceipt, error) {
@@ -274,6 +356,11 @@ func chunkReceipt(write worldstore.Write, receipt worldstore.Receipt) *worldstor
 			Type: chunkTypeToProto(write.Chunk.Type)},
 		WrittenEpoch: write.Epoch, OperationId: write.OperationID[:], Sequence: receipt.Sequence, Checksum: receipt.Checksum[:],
 	}
+}
+
+func regionHeadProto(head worldstore.RegionHead) *worldstorev1.RegionHead {
+	return &worldstorev1.RegionHead{Region: regionToProto(head.Region), RegionSequence: head.Sequence,
+		SnapshotSequence: head.SnapshotSequence, WrittenEpoch: head.WrittenEpoch, WriterNodeId: head.Writer}
 }
 
 func snapshotReceipt(write worldstore.SnapshotWrite, receipt worldstore.SnapshotReceipt) *worldstorev1.RegionSnapshotReceipt {

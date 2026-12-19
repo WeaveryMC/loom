@@ -295,3 +295,52 @@ func TestLegacyV1EntryDecodesAsChunkData(t *testing.T) {
 		t.Fatalf("legacy entry was accepted as a different chunk type: %v", err)
 	}
 }
+
+func TestRegionHeadAndChunkHeadAPIs(t *testing.T) {
+	ctx := t.Context()
+	store := openJournal(t, t.TempDir())
+	id := snapshotTestRegion()
+	permit := func() error { return nil }
+	head, err := store.ReadRegionHead(ctx, id, permit)
+	if err != nil || head.Sequence != 0 || head.SnapshotSequence != 0 {
+		t.Fatalf("empty Region head: %+v, %v", head, err)
+	}
+	emptyHead, chunks, err := store.ListRegionChunkHeads(ctx, id, permit)
+	if err != nil || len(chunks) != 0 || emptyHead.Sequence != 0 {
+		t.Fatalf("empty chunk head list: %+v %+v, %v", emptyHead, chunks, err)
+	}
+	base := Chunk{Region: id, X: int32(id.X << RegionShift), Z: int32(id.Z << RegionShift)}
+	for i, kind := range []ChunkType{ChunkData, EntityData, POIData} {
+		chunk := base
+		chunk.Type = kind
+		write := Write{Chunk: chunk, Writer: "node-a", Epoch: 1, OperationID: [16]byte{byte(i + 1)}, Payload: []byte(kind.String())}
+		if _, err := store.Append(ctx, write, permit); err != nil {
+			t.Fatalf("append %s: %v", kind, err)
+		}
+	}
+	entity := base
+	entity.Type = EntityData
+	if _, err := store.Append(ctx, Write{Chunk: entity, Writer: "node-a", Epoch: 1, OperationID: [16]byte{9},
+		PreviousSequence: 2, Payload: []byte("entity second")}, permit); err != nil {
+		t.Fatalf("append second entity: %v", err)
+	}
+	snapshot := snapshotTestWrite(id, 1, 10, 0, "snapshot")
+	if _, err := store.AppendSnapshot(ctx, snapshot, permit); err != nil {
+		t.Fatalf("append snapshot: %v", err)
+	}
+	head, err = store.ReadRegionHead(ctx, id, permit)
+	if err != nil || head.Sequence != 5 || head.SnapshotSequence != 5 || head.WrittenEpoch != 1 || head.Writer != "node-a" {
+		t.Fatalf("Region head after snapshot: %+v, %v", head, err)
+	}
+	listedHead, listed, err := store.ListRegionChunkHeads(ctx, id, permit)
+	if err != nil || listedHead.Sequence != 5 || listedHead.SnapshotSequence != 5 || len(listed) != 3 {
+		t.Fatalf("chunk heads after snapshot: %+v %+v, %v", listedHead, listed, err)
+	}
+	byType := make(map[ChunkType]ChunkHead)
+	for _, chunk := range listed {
+		byType[chunk.Chunk.Type] = chunk
+	}
+	if byType[ChunkData].Sequence != 1 || byType[EntityData].Sequence != 4 || byType[POIData].Sequence != 3 {
+		t.Fatalf("chunk head sequences: %+v", byType)
+	}
+}

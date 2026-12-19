@@ -12,6 +12,8 @@ option java_multiple_files = true;
 service WorldStoreService {
   rpc CommitChunk(CommitChunkRequest) returns (ChunkReceipt);
   rpc ReadChunk(ReadChunkRequest) returns (StoredChunk);
+  rpc ReadRegionHead(ReadRegionHeadRequest) returns (RegionHead);
+  rpc ListRegionChunkHeads(ListRegionChunkHeadsRequest) returns (ListRegionChunkHeadsResponse);
   // One immutable full-Region checkpoint and its manifest in a single journal commit.
   rpc CommitRegionSnapshot(CommitRegionSnapshotRequest) returns (RegionSnapshotReceipt);
   rpc ReadLatestRegionSnapshot(ReadLatestRegionSnapshotRequest) returns (StoredRegionSnapshot);
@@ -95,4 +97,37 @@ message ReadLatestRegionSnapshotRequest {
 message StoredRegionSnapshot {
   RegionSnapshotReceipt receipt = 1;
   bytes payload = 2;
+}
+
+message ReadRegionHeadRequest {
+  string node_id = 1;
+  loom.region.v1.Region region = 2;
+  uint64 epoch = 3;
+}
+
+// Current Region and snapshot heads. Zero sequences mean an empty Region.
+message RegionHead {
+  loom.region.v1.Region region = 1;
+  uint64 region_sequence = 2;
+  uint64 snapshot_sequence = 3;
+  uint64 written_epoch = 4;
+  string writer_node_id = 5;
+}
+
+message ListRegionChunkHeadsRequest {
+  string node_id = 1;
+  loom.region.v1.Region region = 2;
+  uint64 epoch = 3;
+}
+
+message ChunkHead {
+  Chunk chunk = 1;
+  uint64 sequence = 2;
+  uint64 written_epoch = 3;
+}
+
+message ListRegionChunkHeadsResponse {
+  loom.region.v1.Region region = 1;
+  repeated ChunkHead chunks = 2;
+  uint64 region_sequence = 3;
 }

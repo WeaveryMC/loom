@@ -31,6 +31,14 @@ func (store *blockingReadWorldStore) LatestSnapshot(context.Context, region.ID, 
 	return worldstore.Snapshot{}, worldstore.ErrInvalid
 }
 
+func (store *blockingReadWorldStore) ReadRegionHead(context.Context, region.ID, func() error) (worldstore.RegionHead, error) {
+	return worldstore.RegionHead{}, worldstore.ErrInvalid
+}
+
+func (store *blockingReadWorldStore) ListRegionChunkHeads(context.Context, region.ID, func() error) (worldstore.RegionHead, []worldstore.ChunkHead, error) {
+	return worldstore.RegionHead{}, nil, worldstore.ErrInvalid
+}
+
 func (store *blockingReadWorldStore) Latest(ctx context.Context, _ worldstore.Chunk, authorize func() error) (worldstore.Entry, error) {
 	if err := authorize(); err != nil {
 		return worldstore.Entry{}, err

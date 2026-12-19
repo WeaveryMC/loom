@@ -49,6 +49,29 @@ func encodeChunkKey(chunk Chunk) []byte {
 	return key
 }
 
+func decodeChunkKey(key []byte) (Chunk, error) {
+	if len(key) < 10 {
+		return Chunk{}, corruptf("truncated chunk index key")
+	}
+	regionKeyLen := 1 + int(key[0]) + 8
+	if len(key) != regionKeyLen+8 && len(key) != regionKeyLen+9 {
+		return Chunk{}, corruptf("invalid chunk index key length")
+	}
+	id, err := decodeRegionKey(key[:regionKeyLen])
+	if err != nil {
+		return Chunk{}, err
+	}
+	tail := key[regionKeyLen:]
+	chunk := Chunk{Region: id, X: int32(binary.BigEndian.Uint32(tail[0:4])), Z: int32(binary.BigEndian.Uint32(tail[4:8]))}
+	if len(tail) == 9 {
+		chunk.Type = ChunkType(tail[8])
+	}
+	if err := chunk.Validate(); err != nil {
+		return Chunk{}, corruptf("invalid chunk index key: %v", err)
+	}
+	return chunk, nil
+}
+
 func encodeOperationKey(id region.ID, writer string, operation [16]byte) []byte {
 	key := append(encodeRegionKey(id), byte(len(writer)))
 	key = append(key, writer...)
