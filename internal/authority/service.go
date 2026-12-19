@@ -60,6 +60,36 @@ func (service *Service) Acquire(ctx context.Context, nodeID string, id region.ID
 	return state.Lease, err
 }
 
+// ForceHandoff lets a node designated by the current placement immediately fence
+// the previous owner (or finish an already-activated handoff). Placement
+// enforcement must be active; without it the call fails closed.
+func (service *Service) ForceHandoff(ctx context.Context, nodeID string, id region.ID, duration time.Duration) (Lease, error) {
+	if !ValidNodeID(nodeID) || !validDuration(duration) {
+		return Lease{}, ErrInvalidRequest
+	}
+	if service.placements == nil {
+		return Lease{}, ErrRegionNotAssigned
+	}
+	if err := service.requirePlacement(ctx, nodeID, id); err != nil {
+		return Lease{}, err
+	}
+	state, err := service.store.update(ctx, id, func(current record) (record, error) {
+		now := service.now().UTC()
+		if current.State == region.Leader && current.Owner == nodeID && now.Before(current.ExpiresAt) {
+			if current.Handoff != nil {
+				current.Handoff = nil
+			}
+			return current, nil
+		}
+		if current.Epoch == maxEpoch {
+			return record{}, ErrEpochExhausted
+		}
+		return record{FormatVersion: formatVersion, Region: id,
+			Lease: Lease{Epoch: current.Epoch + 1, Owner: nodeID, State: region.Leader, ExpiresAt: now.Add(duration)}}, nil
+	})
+	return state.Lease, err
+}
+
 func (service *Service) Renew(ctx context.Context, nodeID string, id region.ID, epoch uint64, duration time.Duration) (Lease, error) {
 	if !validActorEpoch(nodeID, epoch) || !validDuration(duration) {
 		return Lease{}, ErrInvalidRequest

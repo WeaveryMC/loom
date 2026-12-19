@@ -36,6 +36,10 @@ func (proxy *RegionProxy) Acquire(ctx context.Context, request *regionv1.Acquire
 	return forward(ctx, proxy.nodeID, request, proxy.upstream.Acquire)
 }
 
+func (proxy *RegionProxy) ForceHandoff(ctx context.Context, request *regionv1.ForceHandoffRequest) (*regionv1.LeaseResponse, error) {
+	return forward(ctx, proxy.nodeID, request, proxy.upstream.ForceHandoff)
+}
+
 func (proxy *RegionProxy) Renew(ctx context.Context, request *regionv1.RenewRequest) (*regionv1.LeaseResponse, error) {
 	return forward(ctx, proxy.nodeID, request, proxy.upstream.Renew)
 }
