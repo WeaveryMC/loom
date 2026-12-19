@@ -194,3 +194,74 @@ func TestRestorePreservesPlacementsAndRejectsStandbyWrites(t *testing.T) {
 		t.Fatalf("standby placement update should fail, got %v", err)
 	}
 }
+
+func TestMoveFootprintIsAtomicAndGenerationFenced(t *testing.T) {
+	directory := t.TempDir()
+	store, _ := NewFileStore(filepath.Join(directory, "metadata.json"))
+	node, err := Initialize("node-a", store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := node.MoveFootprint(ctx, "minecraft:overworld", 100, 100, "node-a", PlacementActive); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := node.MoveFootprint(ctx, "minecraft:overworld", 106, 100, "node-b", PlacementActive); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := node.MoveFootprint(ctx, "minecraft:overworld", 112, 100, "node-c", PlacementActive); err != nil {
+		t.Fatal(err)
+	}
+	status, err := node.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Placements) != 27 {
+		t.Fatalf("expected 27 placements, got %d", len(status.Placements))
+	}
+	for _, placement := range status.Placements {
+		if placement.Generation != 1 {
+			t.Fatalf("new footprint placement should start at generation 1: %+v", placement)
+		}
+	}
+	// Move the whole footprint to node-b at once; adjacent node-b's own footprint shares the owner.
+	moved, err := node.MoveFootprint(ctx, "minecraft:overworld", 100, 100, "node-b", PlacementActive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(moved.Placements) != 27 {
+		t.Fatalf("footprint move changed count: %d", len(moved.Placements))
+	}
+	for _, placement := range moved.Placements {
+		if placement.X >= 99 && placement.X <= 101 && placement.Z >= 99 && placement.Z <= 101 {
+			if placement.OwnerNodeID != "node-b" || placement.Generation != 2 {
+				t.Fatalf("footprint placement was not atomically moved: %+v", placement)
+			}
+		}
+	}
+	before, err := node.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := node.MoveFootprint(ctx, "minecraft:overworld", 100, 100, "node-b", PlacementActive); err != nil {
+		t.Fatalf("idempotent footprint move failed: %v", err)
+	}
+	after, err := node.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Checksum != before.Checksum {
+		t.Fatalf("idempotent footprint move changed metadata: %s != %s", after.Checksum, before.Checksum)
+	}
+	// A footprint overlapping either existing unit with a different owner must be rejected atomically.
+	if _, err := node.MoveFootprint(ctx, "minecraft:overworld", 104, 100, "node-a", PlacementActive); err == nil || !strings.Contains(err.Error(), "overlap") {
+		t.Fatalf("expected overlapping footprint rejection, got %v", err)
+	}
+	unchanged, err := node.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unchanged.Checksum != after.Checksum || len(unchanged.Placements) != 27 {
+		t.Fatalf("rejected footprint move mutated metadata: %+v", unchanged)
+	}
+}
