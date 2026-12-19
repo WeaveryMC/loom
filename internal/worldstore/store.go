@@ -42,7 +42,8 @@ const (
 	maxWriterBytes = 64
 	dbFileName     = "worldstore.db"
 	lockTimeout    = time.Second
-	entryFormat    = 1
+	entryFormatV1  = 1
+	entryFormat    = 2
 )
 
 const (
@@ -93,19 +94,54 @@ var (
 	errClosed = errors.New("worldstore: store is closed")
 )
 
-// Chunk identifies one chunk in a Region. X and Z are absolute chunk
-// coordinates; Region must be the 8x8 Region containing them.
+// ChunkType identifies the kind of payload stored for a chunk. ChunkData is
+// zero so existing probe requests and v1 entries decode as CHUNK_DATA.
+type ChunkType uint8
+
+const (
+	ChunkData ChunkType = iota
+	EntityData
+	POIData
+	chunkTypeEnd
+)
+
+func (kind ChunkType) Validate() error {
+	if kind >= chunkTypeEnd {
+		return invalidf("chunk type %d is not supported", uint8(kind))
+	}
+	return nil
+}
+
+func (kind ChunkType) String() string {
+	switch kind {
+	case ChunkData:
+		return "chunk"
+	case EntityData:
+		return "entity"
+	case POIData:
+		return "poi"
+	default:
+		return fmt.Sprintf("unknown(%d)", uint8(kind))
+	}
+}
+
+// Chunk identifies one chunk payload in a Region. X and Z are absolute chunk
+// coordinates; Region must be the Region containing them.
 type Chunk struct {
 	Region region.ID
+	Type   ChunkType
 	X      int32
 	Z      int32
 }
 
-// Validate checks the Region identity and that Region is the chunk's 8x8
-// Region, using an arithmetic right shift for negative coordinates.
+// Validate checks the Region identity, payload kind, and that Region is the
+// chunk's Region using an arithmetic right shift for negative coordinates.
 func (chunk Chunk) Validate() error {
 	if err := validateRegionID(chunk.Region); err != nil {
 		return invalidf("chunk Region: %v", err)
+	}
+	if err := chunk.Type.Validate(); err != nil {
+		return err
 	}
 	if chunk.Region.X != int(chunk.X>>RegionShift) || chunk.Region.Z != int(chunk.Z>>RegionShift) {
 		return invalidf("chunk %d,%d belongs to Region %d,%d", chunk.X, chunk.Z, chunk.X>>RegionShift, chunk.Z>>RegionShift)

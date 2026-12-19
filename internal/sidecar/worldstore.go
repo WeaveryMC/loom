@@ -236,13 +236,42 @@ func parseChunk(message *worldstorev1.Chunk) (worldstore.Chunk, error) {
 	if err != nil {
 		return worldstore.Chunk{}, worldstore.ErrInvalid
 	}
-	chunk := worldstore.Chunk{Region: id, X: message.GetX(), Z: message.GetZ()}
+	chunkType, err := parseChunkType(message.GetType())
+	if err != nil {
+		return worldstore.Chunk{}, err
+	}
+	chunk := worldstore.Chunk{Region: id, Type: chunkType, X: message.GetX(), Z: message.GetZ()}
 	return chunk, chunk.Validate()
+}
+
+func parseChunkType(kind worldstorev1.ChunkType) (worldstore.ChunkType, error) {
+	switch kind {
+	case worldstorev1.ChunkType_CHUNK_DATA:
+		return worldstore.ChunkData, nil
+	case worldstorev1.ChunkType_ENTITY_DATA:
+		return worldstore.EntityData, nil
+	case worldstorev1.ChunkType_POI_DATA:
+		return worldstore.POIData, nil
+	default:
+		return 0, worldstore.ErrInvalid
+	}
+}
+
+func chunkTypeToProto(kind worldstore.ChunkType) worldstorev1.ChunkType {
+	switch kind {
+	case worldstore.EntityData:
+		return worldstorev1.ChunkType_ENTITY_DATA
+	case worldstore.POIData:
+		return worldstorev1.ChunkType_POI_DATA
+	default:
+		return worldstorev1.ChunkType_CHUNK_DATA
+	}
 }
 
 func chunkReceipt(write worldstore.Write, receipt worldstore.Receipt) *worldstorev1.ChunkReceipt {
 	return &worldstorev1.ChunkReceipt{
-		Chunk:        &worldstorev1.Chunk{Region: regionToProto(write.Chunk.Region), X: write.Chunk.X, Z: write.Chunk.Z},
+		Chunk: &worldstorev1.Chunk{Region: regionToProto(write.Chunk.Region), X: write.Chunk.X, Z: write.Chunk.Z,
+			Type: chunkTypeToProto(write.Chunk.Type)},
 		WrittenEpoch: write.Epoch, OperationId: write.OperationID[:], Sequence: receipt.Sequence, Checksum: receipt.Checksum[:],
 	}
 }

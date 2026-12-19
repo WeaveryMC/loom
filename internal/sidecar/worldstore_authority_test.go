@@ -127,3 +127,32 @@ func TestReadChunkDoesNotHoldRegionOrderThroughPayloadRead(t *testing.T) {
 		t.Fatal("journal read did not finish")
 	}
 }
+
+func TestWorldStoreChunkTypeRoundTrip(t *testing.T) {
+	id := region.ID{World: "minecraft:overworld"}
+	cases := []struct {
+		proto    worldstorev1.ChunkType
+		internal worldstore.ChunkType
+	}{
+		{worldstorev1.ChunkType_CHUNK_DATA, worldstore.ChunkData},
+		{worldstorev1.ChunkType_ENTITY_DATA, worldstore.EntityData},
+		{worldstorev1.ChunkType_POI_DATA, worldstore.POIData},
+	}
+	for _, tc := range cases {
+		chunk, err := parseChunk(&worldstorev1.Chunk{Region: regionToProto(id), X: 1, Z: 1, Type: tc.proto})
+		if err != nil {
+			t.Fatalf("parse %s: %v", tc.proto, err)
+		}
+		if chunk.Type != tc.internal {
+			t.Fatalf("parsed %s as %s", tc.proto, chunk.Type)
+		}
+		write := worldstore.Write{Chunk: chunk, Writer: "node-a", Epoch: 1, OperationID: [16]byte{1}, Payload: []byte(tc.internal.String())}
+		receipt := chunkReceipt(write, worldstore.Receipt{Sequence: 1})
+		if receipt.GetChunk().GetType() != tc.proto || receipt.GetChunk().GetX() != 1 || receipt.GetChunk().GetZ() != 1 {
+			t.Fatalf("receipt round trip for %s: %+v", tc.proto, receipt.GetChunk())
+		}
+	}
+	if _, err := parseChunk(&worldstorev1.Chunk{Region: regionToProto(id), X: 1, Z: 1, Type: worldstorev1.ChunkType(9)}); err == nil {
+		t.Fatal("unsupported proto chunk type was accepted")
+	}
+}

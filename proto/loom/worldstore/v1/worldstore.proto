@@ -17,10 +17,18 @@ service WorldStoreService {
   rpc ReadLatestRegionSnapshot(ReadLatestRegionSnapshotRequest) returns (StoredRegionSnapshot);
 }
 
+enum ChunkType {
+  CHUNK_DATA = 0;
+  ENTITY_DATA = 1;
+  POI_DATA = 2;
+}
+
 message Chunk {
   loom.region.v1.Region region = 1;
   int32 x = 2;
   int32 z = 3;
+  // Chunk payload kind. Default 0 preserves the original CHUNK_DATA probe.
+  ChunkType type = 4;
 }
 
 message CommitChunkRequest {

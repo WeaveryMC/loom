@@ -2,6 +2,7 @@ package worldstore
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
@@ -217,4 +218,80 @@ func openJournal(t *testing.T, path string) *Store {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	return store
+}
+
+func TestChunkTypesHaveIndependentChunkHeads(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir()
+	store := openJournal(t, path)
+	id := region.ID{World: "minecraft:overworld", X: 2, Z: -1}
+	base := Chunk{Region: id, X: int32(id.X << RegionShift), Z: int32(id.Z << RegionShift)}
+	permit := func() error { return nil }
+	receipts := make(map[ChunkType]uint64)
+	for i, kind := range []ChunkType{ChunkData, EntityData, POIData} {
+		chunk := base
+		chunk.Type = kind
+		write := Write{Chunk: chunk, Writer: "node-a", Epoch: 1, OperationID: [16]byte{byte(i + 1)}, Payload: []byte(kind.String())}
+		receipt, err := store.Append(ctx, write, permit)
+		if err != nil || receipt.Sequence != uint64(i+1) {
+			t.Fatalf("first %s version: %+v, %v", kind, receipt, err)
+		}
+		receipts[kind] = receipt.Sequence
+	}
+	entity := base
+	entity.Type = EntityData
+	entityWrite := Write{Chunk: entity, Writer: "node-a", Epoch: 1, OperationID: [16]byte{9},
+		PreviousSequence: receipts[EntityData], Payload: []byte("entity second")}
+	entityReceipt, err := store.Append(ctx, entityWrite, permit)
+	if err != nil || entityReceipt.Sequence != 4 {
+		t.Fatalf("second entity version: %+v, %v", entityReceipt, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store = openJournal(t, path)
+	for _, kind := range []ChunkType{ChunkData, EntityData, POIData} {
+		chunk := base
+		chunk.Type = kind
+		entry, err := store.Latest(ctx, chunk, permit)
+		if err != nil {
+			t.Fatalf("latest %s after restart: %v", kind, err)
+		}
+		if entry.Write.Chunk.Type != kind || !bytes.Equal(entry.Write.Payload, []byte(kind.String())) && kind != EntityData {
+			t.Fatalf("latest %s = %+v", kind, entry)
+		}
+		if kind == EntityData && (entry.Receipt.Sequence != 4 || !bytes.Equal(entry.Write.Payload, []byte("entity second"))) {
+			t.Fatalf("latest entity after restart = %+v", entry)
+		}
+	}
+	invalid := base
+	invalid.Type = ChunkType(99)
+	if _, err := store.Append(ctx, Write{Chunk: invalid, Writer: "node-a", Epoch: 1, OperationID: [16]byte{10}, Payload: []byte("bad")}, permit); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unsupported chunk type was accepted: %v", err)
+	}
+}
+
+func TestLegacyV1EntryDecodesAsChunkData(t *testing.T) {
+	instance := [16]byte{1, 2, 3}
+	id := region.ID{World: "minecraft:overworld", X: -1, Z: -1}
+	chunk := Chunk{Region: id, X: -8, Z: -8}
+	write := Write{Chunk: chunk, Writer: "node-a", Epoch: 1, OperationID: [16]byte{7}, Payload: []byte("legacy")}
+	body := []byte{entryFormatV1, byte(len(write.Writer))}
+	body = binary.BigEndian.AppendUint32(body, uint32(chunk.X))
+	body = binary.BigEndian.AppendUint32(body, uint32(chunk.Z))
+	body = binary.BigEndian.AppendUint64(body, write.Epoch)
+	body = binary.BigEndian.AppendUint64(body, write.PreviousSequence)
+	body = append(body, write.OperationID[:]...)
+	body = append(body, write.Writer...)
+	body = append(body, write.Payload...)
+	raw := withDigest(instance, entryDomain, encodeEntryKey(encodeRegionKey(id), 1), body)
+	entry, err := decodeEntry(instance, id, 1, raw, &chunk)
+	if err != nil || !sameWrite(entry.Write, write) || entry.Receipt.Sequence != 1 {
+		t.Fatalf("legacy v1 entry did not decode as CHUNK_DATA: %+v, %v", entry, err)
+	}
+	other := chunk
+	other.Type = EntityData
+	if _, err := decodeEntry(instance, id, 1, raw, &other); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("legacy entry was accepted as a different chunk type: %v", err)
+	}
 }
