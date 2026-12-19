@@ -5,6 +5,7 @@ import io.grpc.ManagedChannelBuilder;
 import io.grpc.StatusRuntimeException;
 import mc.weavery.loom.region.v1.AcquireRequest;
 import mc.weavery.loom.region.v1.AuthorizeWriteRequest;
+import mc.weavery.loom.region.v1.ForceHandoffRequest;
 import mc.weavery.loom.region.v1.RegionServiceGrpc;
 import mc.weavery.loom.region.v1.ReleaseRequest;
 import mc.weavery.loom.region.v1.RenewRequest;
@@ -43,6 +44,12 @@ public final class RegionControlClient implements AutoCloseable {
 
     public Lease acquire(RegionId id) {
         return Lease.fromResponse(stub().acquire(AcquireRequest.newBuilder()
+                .setNodeId(nodeId).setRegion(id.toProto()).setLeaseDurationMs(leaseDuration.toMillis()).build()));
+    }
+
+    /** Placement-authorized immediate takeover; the old owner is fenced by the new epoch. */
+    public Lease forceHandoff(RegionId id) {
+        return Lease.fromResponse(stub().forceHandoff(ForceHandoffRequest.newBuilder()
                 .setNodeId(nodeId).setRegion(id.toProto()).setLeaseDurationMs(leaseDuration.toMillis()).build()));
     }
 
