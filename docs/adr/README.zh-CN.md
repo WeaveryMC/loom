@@ -25,5 +25,6 @@ ADR 记录 Loom 做出重大决策的原因。内容保持简短，并链接实�
 | [0017](0017-transfer-failure-window-verification.zh-CN.md) | 验证 transfer 故障窗口，不冒称进程崩溃覆盖 | Accepted |
 | [0018](0018-real-rpc-failure-window-verification.zh-CN.md) | 用一次性 gRPC 代理验证真实 RPC 故障窗口 | Accepted |
 | [0019](0019-control-process-restart-recovery.zh-CN.md) | 验证 coordinator 与 sidecar 进程重启恢复 | Accepted |
+| [0020](0020-worldstore-online-extension.zh-CN.md) | 扩展 WorldStore 以支持带类型的在线区块写入 | Accepted |
 
 新 ADR 应包含背景、决策、影响、替代方案和验证方式。被替换的决策标记为 superseded，并链接替代它的 ADR。

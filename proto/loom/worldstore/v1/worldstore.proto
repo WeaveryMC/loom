@@ -8,9 +8,10 @@ option go_package = "github.com/WeaveryMC/loom/proto/loom/worldstore/v1;worldsto
 option java_package = "mc.weavery.loom.worldstore.v1";
 option java_multiple_files = true;
 
-// Experimental primary for complete versions of CHUNK_DATA, not Region checkpoints.
+// Experimental primary for complete chunk payload versions (CHUNK_DATA, ENTITY_DATA, POI_DATA), not Region checkpoints.
 service WorldStoreService {
   rpc CommitChunk(CommitChunkRequest) returns (ChunkReceipt);
+  rpc CommitBatch(CommitBatchRequest) returns (CommitBatchResponse);
   rpc ReadChunk(ReadChunkRequest) returns (StoredChunk);
   rpc ReadRegionHead(ReadRegionHeadRequest) returns (RegionHead);
   rpc ListRegionChunkHeads(ListRegionChunkHeadsRequest) returns (ListRegionChunkHeadsResponse);
@@ -42,6 +43,30 @@ message CommitChunkRequest {
   // The last committed sequence for this chunk, or zero for its first write.
   uint64 previous_sequence = 5;
   bytes payload = 6;
+}
+
+message CommitBatchEntry {
+  Chunk chunk = 1;
+  // A nonzero, 16-byte ID unique to the writer and Region.
+  bytes operation_id = 2;
+  // The last committed sequence for this chunk and type, or zero for its first write.
+  uint64 previous_sequence = 3;
+  bytes payload = 4;
+}
+
+message CommitBatchRequest {
+  string node_id = 1;
+  loom.region.v1.Region region = 2;
+  uint64 epoch = 3;
+  // All entries share this Region, writer, and epoch; duplicate chunks are rejected.
+  repeated CommitBatchEntry entries = 4;
+}
+
+// Receipts are returned in request order; every entry was durable before this response.
+// Correlate each receipt by (chunk, operation_id) and verify written_epoch; mixed
+// exact replays may return older sequences for already committed entries.
+message CommitBatchResponse {
+  repeated ChunkReceipt receipts = 1;
 }
 
 // A successful receipt describes the already durable version. It is not a lease.
