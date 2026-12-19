@@ -85,3 +85,52 @@ type errorPlacementSource struct{}
 func (errorPlacementSource) Placements(context.Context) (map[region.ID]Placement, error) {
 	return nil, errPlacementSource
 }
+
+func TestForceHandoffRequiresPlacementAndPreemptsLease(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	_, service := openTestAuthority(t, t.TempDir(), &now)
+	id := testRegionID()
+	service.SetPlacementSource(staticPlacementSource{
+		id: {Owner: "node-a", Generation: 1, State: PlacementActive},
+	})
+	if _, err := service.Acquire(ctx, "node-a", id, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	service.SetPlacementSource(staticPlacementSource{
+		id: {Owner: "node-b", Generation: 2, State: PlacementActive},
+	})
+	if _, err := service.ForceHandoff(ctx, "node-a", id, time.Minute); !errors.Is(err, ErrRegionNotAssigned) {
+		t.Fatalf("expected old owner rejection, got %v", err)
+	}
+	lease, err := service.ForceHandoff(ctx, "node-b", id, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease.Owner != "node-b" || lease.Epoch != 2 || lease.State != region.Leader {
+		t.Fatalf("unexpected forced lease: %+v", lease)
+	}
+	if _, err := service.AuthorizeWrite(ctx, "node-a", id, 1); err == nil {
+		t.Fatal("old epoch remained writable after forced handoff")
+	}
+	if _, err := service.AuthorizeWrite(ctx, "node-b", id, 2); err != nil {
+		t.Fatalf("new owner was not writable: %v", err)
+	}
+	again, err := service.ForceHandoff(ctx, "node-b", id, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Epoch != lease.Epoch || again.Owner != "node-b" {
+		t.Fatalf("force handoff was not idempotent: %+v", again)
+	}
+	service.SetPlacementSource(staticPlacementSource{
+		id: {Owner: "node-b", Generation: 3, State: PlacementDraining},
+	})
+	if _, err := service.ForceHandoff(ctx, "node-b", id, time.Minute); !errors.Is(err, ErrRegionNotAssigned) {
+		t.Fatalf("expected draining placement rejection, got %v", err)
+	}
+	service.SetPlacementSource(nil)
+	if _, err := service.ForceHandoff(ctx, "node-b", id, time.Minute); !errors.Is(err, ErrRegionNotAssigned) {
+		t.Fatalf("expected fail-closed without placement policy, got %v", err)
+	}
+}

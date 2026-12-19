@@ -53,6 +53,18 @@ func (service *AuthorityService) Acquire(ctx context.Context, request *regionv1.
 	return authorityLeaseResponse(service.authority.Acquire(ctx, nodeID, id, duration))
 }
 
+func (service *AuthorityService) ForceHandoff(ctx context.Context, request *regionv1.ForceHandoffRequest) (*regionv1.LeaseResponse, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	id, duration, err := regionRequest(nodeID, request.GetRegion(), request.GetLeaseDurationMs())
+	if err != nil {
+		return nil, err
+	}
+	return authorityLeaseResponse(service.authority.ForceHandoff(ctx, nodeID, id, duration))
+}
+
 func (service *AuthorityService) Renew(ctx context.Context, request *regionv1.RenewRequest) (*regionv1.LeaseResponse, error) {
 	nodeID, err := service.caller(ctx, request.GetNodeId())
 	if err != nil {

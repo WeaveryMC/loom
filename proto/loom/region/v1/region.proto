@@ -12,6 +12,7 @@ option java_multiple_files = true;
 // the same RPCs only inside an authenticated libp2p stream. Neither is a world-data API.
 service RegionService {
   rpc Acquire(AcquireRequest) returns (LeaseResponse);
+  rpc ForceHandoff(ForceHandoffRequest) returns (LeaseResponse);
   rpc Renew(RenewRequest) returns (LeaseResponse);
   rpc Release(ReleaseRequest) returns (LeaseResponse);
   rpc PrepareTransfer(TransferRequest) returns (TransferResponse);
@@ -40,6 +41,15 @@ message Region {
 }
 
 message AcquireRequest {
+  string node_id = 1;
+  Region region = 2;
+  int64 lease_duration_ms = 3;
+}
+
+// ForceHandoff lets the node that the coordinator placement designates as the
+// new owner immediately fence the old owner and acquire a fresh leader lease.
+// It is authorized only by an enabled placement source with the caller as owner.
+message ForceHandoffRequest {
   string node_id = 1;
   Region region = 2;
   int64 lease_duration_ms = 3;

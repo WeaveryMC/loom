@@ -20,6 +20,7 @@ const _ = grpc.SupportPackageIsVersion9
 
 const (
 	RegionService_Acquire_FullMethodName          = "/loom.region.v1.RegionService/Acquire"
+	RegionService_ForceHandoff_FullMethodName     = "/loom.region.v1.RegionService/ForceHandoff"
 	RegionService_Renew_FullMethodName            = "/loom.region.v1.RegionService/Renew"
 	RegionService_Release_FullMethodName          = "/loom.region.v1.RegionService/Release"
 	RegionService_PrepareTransfer_FullMethodName  = "/loom.region.v1.RegionService/PrepareTransfer"
@@ -38,6 +39,7 @@ const (
 // the same RPCs only inside an authenticated libp2p stream. Neither is a world-data API.
 type RegionServiceClient interface {
 	Acquire(ctx context.Context, in *AcquireRequest, opts ...grpc.CallOption) (*LeaseResponse, error)
+	ForceHandoff(ctx context.Context, in *ForceHandoffRequest, opts ...grpc.CallOption) (*LeaseResponse, error)
 	Renew(ctx context.Context, in *RenewRequest, opts ...grpc.CallOption) (*LeaseResponse, error)
 	Release(ctx context.Context, in *ReleaseRequest, opts ...grpc.CallOption) (*LeaseResponse, error)
 	PrepareTransfer(ctx context.Context, in *TransferRequest, opts ...grpc.CallOption) (*TransferResponse, error)
@@ -61,6 +63,16 @@ func (c *regionServiceClient) Acquire(ctx context.Context, in *AcquireRequest, o
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(LeaseResponse)
 	err := c.cc.Invoke(ctx, RegionService_Acquire_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *regionServiceClient) ForceHandoff(ctx context.Context, in *ForceHandoffRequest, opts ...grpc.CallOption) (*LeaseResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LeaseResponse)
+	err := c.cc.Invoke(ctx, RegionService_ForceHandoff_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -155,6 +167,7 @@ func (c *regionServiceClient) AuthorizeWrite(ctx context.Context, in *AuthorizeW
 // the same RPCs only inside an authenticated libp2p stream. Neither is a world-data API.
 type RegionServiceServer interface {
 	Acquire(context.Context, *AcquireRequest) (*LeaseResponse, error)
+	ForceHandoff(context.Context, *ForceHandoffRequest) (*LeaseResponse, error)
 	Renew(context.Context, *RenewRequest) (*LeaseResponse, error)
 	Release(context.Context, *ReleaseRequest) (*LeaseResponse, error)
 	PrepareTransfer(context.Context, *TransferRequest) (*TransferResponse, error)
@@ -176,6 +189,9 @@ type UnimplementedRegionServiceServer struct{}
 
 func (UnimplementedRegionServiceServer) Acquire(context.Context, *AcquireRequest) (*LeaseResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Acquire not implemented")
+}
+func (UnimplementedRegionServiceServer) ForceHandoff(context.Context, *ForceHandoffRequest) (*LeaseResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ForceHandoff not implemented")
 }
 func (UnimplementedRegionServiceServer) Renew(context.Context, *RenewRequest) (*LeaseResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Renew not implemented")
@@ -236,6 +252,24 @@ func _RegionService_Acquire_Handler(srv interface{}, ctx context.Context, dec fu
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(RegionServiceServer).Acquire(ctx, req.(*AcquireRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RegionService_ForceHandoff_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ForceHandoffRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RegionServiceServer).ForceHandoff(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RegionService_ForceHandoff_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RegionServiceServer).ForceHandoff(ctx, req.(*ForceHandoffRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -394,6 +428,10 @@ var RegionService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Acquire",
 			Handler:    _RegionService_Acquire_Handler,
+		},
+		{
+			MethodName: "ForceHandoff",
+			Handler:    _RegionService_ForceHandoff_Handler,
 		},
 		{
 			MethodName: "Renew",
