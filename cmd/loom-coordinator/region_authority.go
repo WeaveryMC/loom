@@ -53,6 +53,19 @@ func (source metadataPlacementSource) Placements(_ context.Context) (map[region.
 	return placements, nil
 }
 
+// regionTakeoverAuthorizer authorizes a player-session takeover only when the
+// caller still holds the live leader lease (and, when configured, the active
+// placement) for the player's recorded Region. Without a placement source the
+// live lease remains the authority; a stale or fenced node holds neither.
+type regionTakeoverAuthorizer struct {
+	service *authority.Service
+}
+
+func (authorizer regionTakeoverAuthorizer) AuthorizeTakeover(ctx context.Context, nodeID, _ string, playerRegion region.ID) error {
+	_, err := authorizer.service.LeaderLease(ctx, nodeID, playerRegion)
+	return err
+}
+
 type workerFlags map[string]string
 
 func (workers workerFlags) String() string { return fmt.Sprint(map[string]string(workers)) }
@@ -168,7 +181,7 @@ func runRegionAuthority(arguments []string) error {
 	defer server.Stop()
 	regionv1.RegisterRegionServiceServer(server, bridge)
 	if playerSessions != nil {
-		playerService, err := sidecar.NewPlayerSessionAuthority(playerSessions, members)
+		playerService, err := sidecar.NewPlayerSessionAuthorityWithAuthorizer(playerSessions, members, regionTakeoverAuthorizer{service})
 		if err != nil {
 			return err
 		}

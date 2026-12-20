@@ -125,6 +125,33 @@ func (service *Service) AuthorizeWrite(ctx context.Context, nodeID string, id re
 	return state.Lease, nil
 }
 
+// LeaderLease returns the caller's live leader lease for id, including the
+// active placement when placement enforcement is configured. It is a read-only
+// authorization check for protocols (such as player-session takeover) that must
+// be fenced by the same Region ownership without moving the Region lease.
+func (service *Service) LeaderLease(ctx context.Context, nodeID string, id region.ID) (Lease, error) {
+	if !ValidNodeID(nodeID) {
+		return Lease{}, ErrInvalidRequest
+	}
+	if err := id.Validate(); err != nil {
+		return Lease{}, ErrInvalidRequest
+	}
+	if err := service.requirePlacement(ctx, nodeID, id); err != nil {
+		return Lease{}, err
+	}
+	state, err := service.store.snapshot(ctx, id)
+	if err != nil {
+		return Lease{}, err
+	}
+	if state.State != region.Leader || state.Owner != nodeID {
+		return Lease{}, region.ErrNotOwner
+	}
+	if !service.now().UTC().Before(state.ExpiresAt) {
+		return Lease{}, region.ErrLeaseExpired
+	}
+	return state.Lease, nil
+}
+
 // WithWritableLease holds the Region order boundary until local storage returns.
 // The storage operation must call authorize after acquiring its transaction,
 // before admitting the write; it must not retain authorize or reenter Service.

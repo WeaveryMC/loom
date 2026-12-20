@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"sync"
 
+	"github.com/WeaveryMC/loom/internal/region"
 	"github.com/google/uuid"
 	bolt "go.etcd.io/bbolt"
 )
@@ -22,15 +23,22 @@ import (
 const (
 	MaxSnapshotBytes = 16 * 1024 * 1024
 	formatVersion    = 1
-	maxEpoch         = math.MaxInt64
+	// playerDataFormatVersion 2 adds ACTIVE session owner/epoch fencing, previous
+	// version retention and the optional published Region. Records written before
+	// fencing (format 1) are rejected rather than trusted without an owner.
+	playerDataFormatVersion = 2
+	maxEpoch                = math.MaxInt64
 )
 
 var (
-	ErrInvalidRequest = errors.New("invalid player session request")
-	ErrNotFound       = errors.New("player session not found")
-	ErrConflict       = errors.New("player session conflict")
-	ErrPermission     = errors.New("player session permission denied")
-	ErrClosed         = errors.New("player session store is closed")
+	ErrInvalidRequest            = errors.New("invalid player session request")
+	ErrNotFound                  = errors.New("player session not found")
+	ErrConflict                  = errors.New("player session conflict")
+	ErrPermission                = errors.New("player session permission denied")
+	ErrClosed                    = errors.New("player session store is closed")
+	ErrPlayerDataFence           = errors.New("player data access is not authorized for the current player-session owner")
+	ErrPlayerDataVersionConflict = errors.New("player data version conflict")
+	ErrUnsupportedPlayerData     = errors.New("unsupported player data record format")
 )
 
 // State is the durable player handoff lifecycle.
@@ -67,24 +75,75 @@ type Record struct {
 }
 
 var (
-	nodeIDPattern            = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
-	recordsBucket            = []byte("records")
-	snapshotBucket           = []byte("snapshots")
-	playerDataBucket         = []byte("player_data")
-	playerDataSnapshotBucket = []byte("player_data_snapshots")
+	nodeIDPattern                    = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+	recordsBucket                    = []byte("records")
+	snapshotBucket                   = []byte("snapshots")
+	playerDataBucket                 = []byte("player_data")
+	playerDataSnapshotBucket         = []byte("player_data_snapshots")
+	playerDataPreviousBucket         = []byte("player_data_previous")
+	playerDataPreviousSnapshotBucket = []byte("player_data_previous_snapshots")
 )
 
 // PlayerDataRecord is the latest replicated player snapshot metadata. It is
 // independent of the player-session handoff state machine so an active node
-// can publish progress before a failure and a takeover node can read it.
+// can publish progress before a failure and a takeover node can read it. Every
+// successful Put is fenced by the ACTIVE session owner/epoch and the observed
+// version, records the previous version for rollback, and optionally records
+// the player's Region so a later takeover can be checked against placement or
+// lease ownership.
 type PlayerDataRecord struct {
 	FormatVersion    uint64 `json:"format_version"`
 	PlayerUUID       string `json:"player_uuid"`
 	Version          uint64 `json:"version"`
 	SourceNodeID     string `json:"source_node_id"`
+	OwnerNodeID      string `json:"owner_node_id"`
+	SessionEpoch     uint64 `json:"session_epoch"`
 	SnapshotChecksum string `json:"snapshot_checksum"`
 	SnapshotSize     int64  `json:"snapshot_size"`
+	PreviousVersion  uint64 `json:"previous_version"`
+	PreviousChecksum string `json:"previous_checksum"`
+	RegionWorld      string `json:"region_world,omitempty"`
+	RegionX          int    `json:"region_x,omitempty"`
+	RegionZ          int    `json:"region_z,omitempty"`
 }
+
+// PlayerDataFenceError reports that a player-data write or read is not
+// authorized by the player's ACTIVE session ownership or that the caller's
+// session epoch is stale. It carries the current state so a client can refresh
+// and so the authority can return structured conflict details.
+type PlayerDataFenceError struct {
+	Reason          string
+	Version         uint64
+	OwnerNodeID     string
+	SessionEpoch    uint64
+	State           State
+	ExpectedVersion uint64
+}
+
+func (e *PlayerDataFenceError) Error() string {
+	return fmt.Sprintf("player data access rejected: reason=%s owner=%s session_epoch=%d version=%d state=%s",
+		e.Reason, e.OwnerNodeID, e.SessionEpoch, e.Version, e.State)
+}
+
+func (e *PlayerDataFenceError) Unwrap() error { return ErrPlayerDataFence }
+
+// PlayerDataVersionConflictError reports an expected_version compare-and-set
+// conflict. It carries the current version and owner so the caller can decide
+// whether to retry with a refreshed version or stop publishing after a fence.
+type PlayerDataVersionConflictError struct {
+	ExpectedVersion uint64
+	CurrentVersion  uint64
+	OwnerNodeID     string
+	SessionEpoch    uint64
+	State           State
+}
+
+func (e *PlayerDataVersionConflictError) Error() string {
+	return fmt.Sprintf("player data version conflict: expected=%d current=%d owner=%s session_epoch=%d state=%s",
+		e.ExpectedVersion, e.CurrentVersion, e.OwnerNodeID, e.SessionEpoch, e.State)
+}
+
+func (e *PlayerDataVersionConflictError) Unwrap() error { return ErrPlayerDataVersionConflict }
 
 // Store owns one bbolt file. mu excludes Close from every transaction.
 type Store struct {
@@ -105,7 +164,8 @@ func Open(root string) (*Store, error) {
 		return nil, fmt.Errorf("open player session store: %w", err)
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{recordsBucket, snapshotBucket, playerDataBucket, playerDataSnapshotBucket} {
+		for _, name := range [][]byte{recordsBucket, snapshotBucket, playerDataBucket, playerDataSnapshotBucket,
+			playerDataPreviousBucket, playerDataPreviousSnapshotBucket} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -118,13 +178,18 @@ func Open(root string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
-// PutPlayerData stores a complete latest player snapshot and increments its
-// monotonic replication version.
-func (store *Store) PutPlayerData(ctx context.Context, nodeID, playerUUID string, snapshot []byte, checksum string) (PlayerDataRecord, error) {
+// PutPlayerData stores a complete latest player snapshot, fenced by the ACTIVE
+// session owner/epoch and an expected_version compare-and-set. A successful
+// write increments the per-player replication version and moves the previous
+// record and snapshot into the retained previous-version buckets.
+func (store *Store) PutPlayerData(ctx context.Context, nodeID, playerUUID string, sessionEpoch, expectedVersion uint64, snapshot []byte, checksum string, playerRegion region.ID) (PlayerDataRecord, error) {
 	if err := validatePlayer(nodeID, playerUUID); err != nil {
 		return PlayerDataRecord{}, err
 	}
-	if len(snapshot) == 0 || len(snapshot) > MaxSnapshotBytes || !validLowerHex(checksum, 64) {
+	if !validEpoch(sessionEpoch) || len(snapshot) == 0 || len(snapshot) > MaxSnapshotBytes || !validLowerHex(checksum, 64) {
+		return PlayerDataRecord{}, ErrInvalidRequest
+	}
+	if err := validateOptionalRegion(playerRegion); err != nil {
 		return PlayerDataRecord{}, ErrInvalidRequest
 	}
 	sum := sha256.Sum256(snapshot)
@@ -134,20 +199,71 @@ func (store *Store) PutPlayerData(ctx context.Context, nodeID, playerUUID string
 	var result PlayerDataRecord
 	err := store.withTx(ctx, true, func(tx *bolt.Tx) error {
 		key := []byte(playerUUID)
+		session, foundSession, err := loadRecord(tx.Bucket(recordsBucket), key)
+		if err != nil {
+			return err
+		}
+		if fence := playerDataSessionFence(session, foundSession, nodeID, sessionEpoch); fence != nil {
+			if current, foundData, readErr := loadPlayerDataRecord(tx.Bucket(playerDataBucket), key); readErr == nil && foundData {
+				fence.Version = current.Version
+			}
+			fence.ExpectedVersion = expectedVersion
+			return fence
+		}
 		current, found, err := loadPlayerDataRecord(tx.Bucket(playerDataBucket), key)
 		if err != nil {
 			return err
 		}
-		version := uint64(1)
+		currentVersion := uint64(0)
 		if found {
-			if current.Version == maxEpoch {
-				return ErrConflict
+			currentVersion = current.Version
+		}
+		if expectedVersion != currentVersion {
+			return &PlayerDataVersionConflictError{
+				ExpectedVersion: expectedVersion, CurrentVersion: currentVersion,
+				OwnerNodeID: session.OwnerNodeID, SessionEpoch: session.SessionEpoch, State: session.State,
 			}
-			version = current.Version + 1
+		}
+		if found && current.Version == maxEpoch {
+			return ErrConflict
+		}
+		if found {
+			previousSnapshot := tx.Bucket(playerDataSnapshotBucket).Get(key)
+			if previousSnapshot == nil || int64(len(previousSnapshot)) != current.SnapshotSize {
+				return errors.New("current player data snapshot is missing or has the wrong size")
+			}
+			previousDigest := sha256.Sum256(previousSnapshot)
+			if hex.EncodeToString(previousDigest[:]) != current.SnapshotChecksum {
+				return errors.New("current player data snapshot checksum mismatch")
+			}
+			encodedPrevious, err := json.Marshal(current)
+			if err != nil {
+				return err
+			}
+			if err := tx.Bucket(playerDataPreviousBucket).Put(key, encodedPrevious); err != nil {
+				return err
+			}
+			if err := tx.Bucket(playerDataPreviousSnapshotBucket).Put(key, bytes.Clone(previousSnapshot)); err != nil {
+				return err
+			}
 		}
 		next := PlayerDataRecord{
-			FormatVersion: formatVersion, PlayerUUID: playerUUID, Version: version,
-			SourceNodeID: nodeID, SnapshotChecksum: checksum, SnapshotSize: int64(len(snapshot)),
+			FormatVersion: playerDataFormatVersion, PlayerUUID: playerUUID, Version: currentVersion + 1,
+			SourceNodeID: nodeID, OwnerNodeID: session.OwnerNodeID, SessionEpoch: session.SessionEpoch,
+			SnapshotChecksum: checksum, SnapshotSize: int64(len(snapshot)),
+		}
+		if found {
+			next.PreviousVersion = current.Version
+			next.PreviousChecksum = current.SnapshotChecksum
+		}
+		if playerRegion.World != "" {
+			next.RegionWorld = playerRegion.World
+			next.RegionX = playerRegion.X
+			next.RegionZ = playerRegion.Z
+		} else if found {
+			next.RegionWorld = current.RegionWorld
+			next.RegionX = current.RegionX
+			next.RegionZ = current.RegionZ
 		}
 		if err := next.validate(); err != nil {
 			return err
@@ -171,16 +287,23 @@ func (store *Store) PutPlayerData(ctx context.Context, nodeID, playerUUID string
 	return result, nil
 }
 
-// GetPlayerData returns the latest replicated player snapshot after verifying
-// its stored size and SHA-256 checksum.
-func (store *Store) GetPlayerData(ctx context.Context, nodeID, playerUUID string) (PlayerDataRecord, []byte, error) {
+// GetPlayerData returns the latest replicated player snapshot after requiring
+// the caller to be the ACTIVE session owner at sessionEpoch and verifying the
+// stored size and SHA-256 checksum.
+func (store *Store) GetPlayerData(ctx context.Context, nodeID, playerUUID string, sessionEpoch uint64) (PlayerDataRecord, []byte, error) {
 	if err := validatePlayer(nodeID, playerUUID); err != nil {
 		return PlayerDataRecord{}, nil, err
+	}
+	if !validEpoch(sessionEpoch) {
+		return PlayerDataRecord{}, nil, ErrInvalidRequest
 	}
 	var result PlayerDataRecord
 	var snapshot []byte
 	err := store.withTx(ctx, false, func(tx *bolt.Tx) error {
 		key := []byte(playerUUID)
+		if err := requirePlayerDataSession(tx, key, nodeID, sessionEpoch); err != nil {
+			return err
+		}
 		current, found, err := loadPlayerDataRecord(tx.Bucket(playerDataBucket), key)
 		if err != nil {
 			return err
@@ -188,22 +311,220 @@ func (store *Store) GetPlayerData(ctx context.Context, nodeID, playerUUID string
 		if !found {
 			return ErrNotFound
 		}
-		stored := tx.Bucket(playerDataSnapshotBucket).Get(key)
-		if stored == nil || int64(len(stored)) != current.SnapshotSize {
-			return errors.New("player data snapshot is missing or has the wrong size")
-		}
-		sum := sha256.Sum256(stored)
-		if hex.EncodeToString(sum[:]) != current.SnapshotChecksum {
-			return errors.New("player data snapshot checksum mismatch")
+		stored, err := verifiedPlayerDataSnapshot(tx.Bucket(playerDataSnapshotBucket), key, current)
+		if err != nil {
+			return err
 		}
 		result = current
-		snapshot = bytes.Clone(stored)
+		snapshot = stored
 		return nil
 	})
 	if err != nil {
 		return PlayerDataRecord{}, nil, err
 	}
 	return result, snapshot, nil
+}
+
+// GetPreviousPlayerData returns the retained previous snapshot version for
+// rollback or inspection under the same ACTIVE owner/epoch requirement.
+func (store *Store) GetPreviousPlayerData(ctx context.Context, nodeID, playerUUID string, sessionEpoch uint64) (PlayerDataRecord, []byte, error) {
+	if err := validatePlayer(nodeID, playerUUID); err != nil {
+		return PlayerDataRecord{}, nil, err
+	}
+	if !validEpoch(sessionEpoch) {
+		return PlayerDataRecord{}, nil, ErrInvalidRequest
+	}
+	var result PlayerDataRecord
+	var snapshot []byte
+	err := store.withTx(ctx, false, func(tx *bolt.Tx) error {
+		key := []byte(playerUUID)
+		if err := requirePlayerDataSession(tx, key, nodeID, sessionEpoch); err != nil {
+			return err
+		}
+		previous, found, err := loadPlayerDataRecord(tx.Bucket(playerDataPreviousBucket), key)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrNotFound
+		}
+		stored, err := verifiedPlayerDataSnapshot(tx.Bucket(playerDataPreviousSnapshotBucket), key, previous)
+		if err != nil {
+			return err
+		}
+		result = previous
+		snapshot = stored
+		return nil
+	})
+	if err != nil {
+		return PlayerDataRecord{}, nil, err
+	}
+	return result, snapshot, nil
+}
+
+// QueryPlayerData returns the latest record metadata without snapshot bytes.
+// Any authenticated worker may call it to discover the recorded Region and
+// version before requesting an authority-verified takeover. Snapshot bytes are
+// only released to the ACTIVE session owner through GetPlayerData.
+func (store *Store) QueryPlayerData(ctx context.Context, nodeID, playerUUID string) (PlayerDataRecord, error) {
+	if err := validatePlayer(nodeID, playerUUID); err != nil {
+		return PlayerDataRecord{}, err
+	}
+	var result PlayerDataRecord
+	err := store.withTx(ctx, false, func(tx *bolt.Tx) error {
+		current, found, err := loadPlayerDataRecord(tx.Bucket(playerDataBucket), []byte(playerUUID))
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrNotFound
+		}
+		result = current
+		return nil
+	})
+	if err != nil {
+		return PlayerDataRecord{}, err
+	}
+	return result, nil
+}
+
+// Takeover moves a pristine ACTIVE session to nodeID after the authority has
+// verified its Region placement/lease. The stored player-data Region must match
+// playerRegion; a session without a published, Region-tagged snapshot fails
+// closed. The previous owner's session epoch becomes stale, so its player-data
+// writes are rejected by the owner/epoch fence.
+func (store *Store) Takeover(ctx context.Context, nodeID, playerUUID string, expectedEpoch uint64, playerRegion region.ID) (Record, error) {
+	if err := validatePlayer(nodeID, playerUUID); err != nil {
+		return Record{}, err
+	}
+	if !validEpoch(expectedEpoch) {
+		return Record{}, ErrInvalidRequest
+	}
+	if err := playerRegion.Validate(); err != nil {
+		return Record{}, ErrInvalidRequest
+	}
+	var result Record
+	err := store.withTx(ctx, true, func(tx *bolt.Tx) error {
+		key := []byte(playerUUID)
+		current, found, err := loadRecord(tx.Bucket(recordsBucket), key)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrNotFound
+		}
+		if current.State != Active || current.TransferID != "" || current.SourceNodeID != "" ||
+			current.TargetNodeID != "" || current.TransferSourceEpoch != 0 || current.TransferSent {
+			return ErrConflict
+		}
+		record, foundRecord, err := loadPlayerDataRecord(tx.Bucket(playerDataBucket), key)
+		if err != nil {
+			return err
+		}
+		if !foundRecord {
+			return &PlayerDataFenceError{Reason: "region_missing", OwnerNodeID: current.OwnerNodeID,
+				SessionEpoch: current.SessionEpoch, State: current.State}
+		}
+		if record.RegionWorld == "" {
+			return &PlayerDataFenceError{Reason: "region_missing", Version: record.Version,
+				OwnerNodeID: current.OwnerNodeID, SessionEpoch: current.SessionEpoch, State: current.State}
+		}
+		if record.RegionWorld != playerRegion.World || record.RegionX != playerRegion.X || record.RegionZ != playerRegion.Z {
+			return &PlayerDataFenceError{Reason: "region_mismatch", Version: record.Version,
+				OwnerNodeID: current.OwnerNodeID, SessionEpoch: current.SessionEpoch, State: current.State}
+		}
+		if current.OwnerNodeID == nodeID {
+			if current.SessionEpoch != expectedEpoch {
+				return ErrConflict
+			}
+			result = current
+			return nil
+		}
+		if current.SessionEpoch != expectedEpoch || current.SessionEpoch == maxEpoch {
+			return ErrConflict
+		}
+		next := current
+		next.SessionEpoch = current.SessionEpoch + 1
+		next.OwnerNodeID = nodeID
+		if err := next.validate(); err != nil {
+			return err
+		}
+		encoded, err := json.Marshal(next)
+		if err != nil {
+			return err
+		}
+		if err := tx.Bucket(recordsBucket).Put(key, encoded); err != nil {
+			return err
+		}
+		result = next
+		return nil
+	})
+	if err != nil {
+		return Record{}, err
+	}
+	return result, nil
+}
+
+func playerDataSessionFence(session Record, found bool, nodeID string, sessionEpoch uint64) *PlayerDataFenceError {
+	if !found {
+		return &PlayerDataFenceError{Reason: "session_missing", SessionEpoch: sessionEpoch}
+	}
+	if session.State != Active {
+		return &PlayerDataFenceError{Reason: "session_not_active", OwnerNodeID: session.OwnerNodeID,
+			SessionEpoch: session.SessionEpoch, State: session.State}
+	}
+	if session.OwnerNodeID != nodeID {
+		return &PlayerDataFenceError{Reason: "not_owner", OwnerNodeID: session.OwnerNodeID,
+			SessionEpoch: session.SessionEpoch, State: session.State}
+	}
+	if session.SessionEpoch != sessionEpoch {
+		return &PlayerDataFenceError{Reason: "session_epoch_mismatch", OwnerNodeID: session.OwnerNodeID,
+			SessionEpoch: session.SessionEpoch, State: session.State}
+	}
+	return nil
+}
+
+// requirePlayerDataSession enforces the ACTIVE owner/epoch fence and fills the
+// current player-data version into a rejection when one exists.
+func requirePlayerDataSession(tx *bolt.Tx, key []byte, nodeID string, sessionEpoch uint64) error {
+	session, found, err := loadRecord(tx.Bucket(recordsBucket), key)
+	if err != nil {
+		return err
+	}
+	fence := playerDataSessionFence(session, found, nodeID, sessionEpoch)
+	if fence == nil {
+		return nil
+	}
+	current, foundData, readErr := loadPlayerDataRecord(tx.Bucket(playerDataBucket), key)
+	if readErr != nil {
+		return readErr
+	}
+	if foundData {
+		fence.Version = current.Version
+	}
+	return fence
+}
+
+func verifiedPlayerDataSnapshot(bucket *bolt.Bucket, key []byte, record PlayerDataRecord) ([]byte, error) {
+	stored := bucket.Get(key)
+	if stored == nil || int64(len(stored)) != record.SnapshotSize {
+		return nil, errors.New("player data snapshot is missing or has the wrong size")
+	}
+	sum := sha256.Sum256(stored)
+	if hex.EncodeToString(sum[:]) != record.SnapshotChecksum {
+		return nil, errors.New("player data snapshot checksum mismatch")
+	}
+	return bytes.Clone(stored), nil
+}
+
+func validateOptionalRegion(playerRegion region.ID) error {
+	if playerRegion.World == "" {
+		if playerRegion.X != 0 || playerRegion.Z != 0 {
+			return errors.New("region coordinates require a world")
+		}
+		return nil
+	}
+	return playerRegion.Validate()
 }
 
 func loadPlayerDataRecord(bucket *bolt.Bucket, key []byte) (PlayerDataRecord, bool, error) {
@@ -225,14 +546,36 @@ func loadPlayerDataRecord(bucket *bolt.Bucket, key []byte) (PlayerDataRecord, bo
 }
 
 func (record PlayerDataRecord) validate() error {
-	if record.FormatVersion != formatVersion || !validNodeID(record.SourceNodeID) ||
-		!validEpoch(record.Version) || !validLowerHex(record.SnapshotChecksum, 64) ||
+	if record.FormatVersion != playerDataFormatVersion {
+		return fmt.Errorf("%w: format version %d", ErrUnsupportedPlayerData, record.FormatVersion)
+	}
+	if !validNodeID(record.SourceNodeID) || !validNodeID(record.OwnerNodeID) ||
+		!validEpoch(record.Version) || !validEpoch(record.SessionEpoch) ||
+		!validLowerHex(record.SnapshotChecksum, 64) ||
 		record.SnapshotSize < 1 || record.SnapshotSize > MaxSnapshotBytes {
 		return errors.New("invalid player data record")
 	}
 	parsed, err := uuid.Parse(record.PlayerUUID)
 	if err != nil || parsed.String() != record.PlayerUUID {
 		return errors.New("invalid player data record UUID")
+	}
+	if record.Version == 1 {
+		if record.PreviousVersion != 0 || record.PreviousChecksum != "" {
+			return errors.New("first player data record has a previous version")
+		}
+	} else if record.PreviousVersion != record.Version-1 || !validLowerHex(record.PreviousChecksum, 64) {
+		return errors.New("player data record has an invalid previous version")
+	}
+	if record.RegionWorld == "" {
+		if record.RegionX != 0 || record.RegionZ != 0 {
+			return errors.New("player data record has region coordinates without a world")
+		}
+	} else if err := (region.ID{World: record.RegionWorld, X: record.RegionX, Z: record.RegionZ}).Validate(); err != nil {
+		return errors.New("player data record has an invalid Region")
+	}
+	if int64(record.RegionX) < -1<<31 || int64(record.RegionX) > 1<<31-1 ||
+		int64(record.RegionZ) < -1<<31 || int64(record.RegionZ) > 1<<31-1 {
+		return errors.New("player data record Region coordinates overflow int32")
 	}
 	return nil
 }
