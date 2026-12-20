@@ -43,6 +43,18 @@ func (store *blockingReadWorldStore) ListRegionChunkHeads(context.Context, regio
 	return worldstore.RegionHead{}, nil, worldstore.ErrInvalid
 }
 
+func (store *blockingReadWorldStore) AppendWorldData(context.Context, worldstore.WorldDataWrite, func() error) (worldstore.WorldDataReceipt, error) {
+	return worldstore.WorldDataReceipt{}, worldstore.ErrInvalid
+}
+
+func (store *blockingReadWorldStore) ReadWorldData(context.Context, string, string, func() error) (worldstore.WorldData, error) {
+	return worldstore.WorldData{}, worldstore.ErrInvalid
+}
+
+func (store *blockingReadWorldStore) ReadWorldHead(context.Context, string, func() error) (worldstore.WorldHead, error) {
+	return worldstore.WorldHead{}, worldstore.ErrInvalid
+}
+
 func (store *blockingReadWorldStore) Latest(ctx context.Context, _ worldstore.Chunk, authorize func() error) (worldstore.Entry, error) {
 	if err := authorize(); err != nil {
 		return worldstore.Entry{}, err
