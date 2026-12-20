@@ -19,17 +19,20 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	PlayerSessionService_Acquire_FullMethodName          = "/loom.player.v1.PlayerSessionService/Acquire"
-	PlayerSessionService_Query_FullMethodName            = "/loom.player.v1.PlayerSessionService/Query"
-	PlayerSessionService_Begin_FullMethodName            = "/loom.player.v1.PlayerSessionService/Begin"
-	PlayerSessionService_Seal_FullMethodName             = "/loom.player.v1.PlayerSessionService/Seal"
-	PlayerSessionService_TargetReady_FullMethodName      = "/loom.player.v1.PlayerSessionService/TargetReady"
-	PlayerSessionService_Commit_FullMethodName           = "/loom.player.v1.PlayerSessionService/Commit"
-	PlayerSessionService_MarkTransferSent_FullMethodName = "/loom.player.v1.PlayerSessionService/MarkTransferSent"
-	PlayerSessionService_PrepareJoin_FullMethodName      = "/loom.player.v1.PlayerSessionService/PrepareJoin"
-	PlayerSessionService_JoinComplete_FullMethodName     = "/loom.player.v1.PlayerSessionService/JoinComplete"
-	PlayerSessionService_PutPlayerData_FullMethodName    = "/loom.player.v1.PlayerSessionService/PutPlayerData"
-	PlayerSessionService_GetPlayerData_FullMethodName    = "/loom.player.v1.PlayerSessionService/GetPlayerData"
+	PlayerSessionService_Acquire_FullMethodName               = "/loom.player.v1.PlayerSessionService/Acquire"
+	PlayerSessionService_Query_FullMethodName                 = "/loom.player.v1.PlayerSessionService/Query"
+	PlayerSessionService_Begin_FullMethodName                 = "/loom.player.v1.PlayerSessionService/Begin"
+	PlayerSessionService_Seal_FullMethodName                  = "/loom.player.v1.PlayerSessionService/Seal"
+	PlayerSessionService_TargetReady_FullMethodName           = "/loom.player.v1.PlayerSessionService/TargetReady"
+	PlayerSessionService_Commit_FullMethodName                = "/loom.player.v1.PlayerSessionService/Commit"
+	PlayerSessionService_MarkTransferSent_FullMethodName      = "/loom.player.v1.PlayerSessionService/MarkTransferSent"
+	PlayerSessionService_PrepareJoin_FullMethodName           = "/loom.player.v1.PlayerSessionService/PrepareJoin"
+	PlayerSessionService_JoinComplete_FullMethodName          = "/loom.player.v1.PlayerSessionService/JoinComplete"
+	PlayerSessionService_PutPlayerData_FullMethodName         = "/loom.player.v1.PlayerSessionService/PutPlayerData"
+	PlayerSessionService_GetPlayerData_FullMethodName         = "/loom.player.v1.PlayerSessionService/GetPlayerData"
+	PlayerSessionService_QueryPlayerData_FullMethodName       = "/loom.player.v1.PlayerSessionService/QueryPlayerData"
+	PlayerSessionService_GetPreviousPlayerData_FullMethodName = "/loom.player.v1.PlayerSessionService/GetPreviousPlayerData"
+	PlayerSessionService_Takeover_FullMethodName              = "/loom.player.v1.PlayerSessionService/Takeover"
 )
 
 // PlayerSessionServiceClient is the client API for PlayerSessionService service.
@@ -55,6 +58,16 @@ type PlayerSessionServiceClient interface {
 	// failure. These calls do not move session ownership or Region leases.
 	PutPlayerData(ctx context.Context, in *PlayerDataPutRequest, opts ...grpc.CallOption) (*PlayerDataPutResponse, error)
 	GetPlayerData(ctx context.Context, in *PlayerDataGetRequest, opts ...grpc.CallOption) (*PlayerDataGetResponse, error)
+	// Metadata-only read used to discover the recorded player Region and version
+	// before an authority-verified takeover. It never returns snapshot bytes.
+	QueryPlayerData(ctx context.Context, in *PlayerDataQueryRequest, opts ...grpc.CallOption) (*PlayerDataRecord, error)
+	// Returns the retained previous snapshot version for rollback or inspection.
+	GetPreviousPlayerData(ctx context.Context, in *PlayerDataGetRequest, opts ...grpc.CallOption) (*PlayerDataGetResponse, error)
+	// Moves ACTIVE player-session ownership to an authority-verified node after a
+	// failover. The caller must present the player's recorded Region; the Region
+	// placement or lease authorizer must accept it. The previous owner's session
+	// epoch then becomes stale and its player-data writes are fenced.
+	Takeover(ctx context.Context, in *PlayerSessionTakeoverRequest, opts ...grpc.CallOption) (*PlayerSessionResponse, error)
 }
 
 type playerSessionServiceClient struct {
@@ -175,6 +188,36 @@ func (c *playerSessionServiceClient) GetPlayerData(ctx context.Context, in *Play
 	return out, nil
 }
 
+func (c *playerSessionServiceClient) QueryPlayerData(ctx context.Context, in *PlayerDataQueryRequest, opts ...grpc.CallOption) (*PlayerDataRecord, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PlayerDataRecord)
+	err := c.cc.Invoke(ctx, PlayerSessionService_QueryPlayerData_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *playerSessionServiceClient) GetPreviousPlayerData(ctx context.Context, in *PlayerDataGetRequest, opts ...grpc.CallOption) (*PlayerDataGetResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PlayerDataGetResponse)
+	err := c.cc.Invoke(ctx, PlayerSessionService_GetPreviousPlayerData_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *playerSessionServiceClient) Takeover(ctx context.Context, in *PlayerSessionTakeoverRequest, opts ...grpc.CallOption) (*PlayerSessionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PlayerSessionResponse)
+	err := c.cc.Invoke(ctx, PlayerSessionService_Takeover_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // PlayerSessionServiceServer is the server API for PlayerSessionService service.
 // All implementations must embed UnimplementedPlayerSessionServiceServer
 // for forward compatibility.
@@ -198,6 +241,16 @@ type PlayerSessionServiceServer interface {
 	// failure. These calls do not move session ownership or Region leases.
 	PutPlayerData(context.Context, *PlayerDataPutRequest) (*PlayerDataPutResponse, error)
 	GetPlayerData(context.Context, *PlayerDataGetRequest) (*PlayerDataGetResponse, error)
+	// Metadata-only read used to discover the recorded player Region and version
+	// before an authority-verified takeover. It never returns snapshot bytes.
+	QueryPlayerData(context.Context, *PlayerDataQueryRequest) (*PlayerDataRecord, error)
+	// Returns the retained previous snapshot version for rollback or inspection.
+	GetPreviousPlayerData(context.Context, *PlayerDataGetRequest) (*PlayerDataGetResponse, error)
+	// Moves ACTIVE player-session ownership to an authority-verified node after a
+	// failover. The caller must present the player's recorded Region; the Region
+	// placement or lease authorizer must accept it. The previous owner's session
+	// epoch then becomes stale and its player-data writes are fenced.
+	Takeover(context.Context, *PlayerSessionTakeoverRequest) (*PlayerSessionResponse, error)
 	mustEmbedUnimplementedPlayerSessionServiceServer()
 }
 
@@ -240,6 +293,15 @@ func (UnimplementedPlayerSessionServiceServer) PutPlayerData(context.Context, *P
 }
 func (UnimplementedPlayerSessionServiceServer) GetPlayerData(context.Context, *PlayerDataGetRequest) (*PlayerDataGetResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetPlayerData not implemented")
+}
+func (UnimplementedPlayerSessionServiceServer) QueryPlayerData(context.Context, *PlayerDataQueryRequest) (*PlayerDataRecord, error) {
+	return nil, status.Error(codes.Unimplemented, "method QueryPlayerData not implemented")
+}
+func (UnimplementedPlayerSessionServiceServer) GetPreviousPlayerData(context.Context, *PlayerDataGetRequest) (*PlayerDataGetResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetPreviousPlayerData not implemented")
+}
+func (UnimplementedPlayerSessionServiceServer) Takeover(context.Context, *PlayerSessionTakeoverRequest) (*PlayerSessionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Takeover not implemented")
 }
 func (UnimplementedPlayerSessionServiceServer) mustEmbedUnimplementedPlayerSessionServiceServer() {}
 func (UnimplementedPlayerSessionServiceServer) testEmbeddedByValue()                              {}
@@ -460,6 +522,60 @@ func _PlayerSessionService_GetPlayerData_Handler(srv interface{}, ctx context.Co
 	return interceptor(ctx, in, info, handler)
 }
 
+func _PlayerSessionService_QueryPlayerData_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PlayerDataQueryRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PlayerSessionServiceServer).QueryPlayerData(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PlayerSessionService_QueryPlayerData_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PlayerSessionServiceServer).QueryPlayerData(ctx, req.(*PlayerDataQueryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _PlayerSessionService_GetPreviousPlayerData_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PlayerDataGetRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PlayerSessionServiceServer).GetPreviousPlayerData(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PlayerSessionService_GetPreviousPlayerData_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PlayerSessionServiceServer).GetPreviousPlayerData(ctx, req.(*PlayerDataGetRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _PlayerSessionService_Takeover_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PlayerSessionTakeoverRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PlayerSessionServiceServer).Takeover(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PlayerSessionService_Takeover_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PlayerSessionServiceServer).Takeover(ctx, req.(*PlayerSessionTakeoverRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // PlayerSessionService_ServiceDesc is the grpc.ServiceDesc for PlayerSessionService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -510,6 +626,18 @@ var PlayerSessionService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetPlayerData",
 			Handler:    _PlayerSessionService_GetPlayerData_Handler,
+		},
+		{
+			MethodName: "QueryPlayerData",
+			Handler:    _PlayerSessionService_QueryPlayerData_Handler,
+		},
+		{
+			MethodName: "GetPreviousPlayerData",
+			Handler:    _PlayerSessionService_GetPreviousPlayerData_Handler,
+		},
+		{
+			MethodName: "Takeover",
+			Handler:    _PlayerSessionService_Takeover_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

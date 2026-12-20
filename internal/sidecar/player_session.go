@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/WeaveryMC/loom/internal/authority"
+	"github.com/WeaveryMC/loom/internal/region"
 	"github.com/WeaveryMC/loom/internal/session"
 	playerv1 "github.com/WeaveryMC/loom/proto/loom/player/v1"
 	"google.golang.org/grpc"
@@ -15,18 +16,39 @@ import (
 
 const playerSessionTimeout = 30 * time.Second
 
+// TakeoverAuthorizer verifies that nodeID may take over a player session. The
+// coordinator implements it with the Region placement source and the live
+// leader lease for playerRegion; a nil authorizer fails closed.
+type TakeoverAuthorizer interface {
+	AuthorizeTakeover(ctx context.Context, nodeID, playerUUID string, playerRegion region.ID) error
+}
+
+// TakeoverAuthorizerFunc adapts a function to TakeoverAuthorizer.
+type TakeoverAuthorizerFunc func(ctx context.Context, nodeID, playerUUID string, playerRegion region.ID) error
+
+func (authorize TakeoverAuthorizerFunc) AuthorizeTakeover(ctx context.Context, nodeID, playerUUID string, playerRegion region.ID) error {
+	return authorize(ctx, nodeID, playerUUID, playerRegion)
+}
+
 // PlayerSessionAuthority serves the player-only state machine to authenticated workers.
 type PlayerSessionAuthority struct {
 	playerv1.UnimplementedPlayerSessionServiceServer
-	store   *session.Store
-	members *authority.Membership
+	store    *session.Store
+	members  *authority.Membership
+	takeover TakeoverAuthorizer
 }
 
 func NewPlayerSessionAuthority(store *session.Store, members *authority.Membership) (*PlayerSessionAuthority, error) {
+	return NewPlayerSessionAuthorityWithAuthorizer(store, members, nil)
+}
+
+// NewPlayerSessionAuthorityWithAuthorizer enables authority-verified session
+// takeover. A nil authorizer keeps takeover disabled and fail-closed.
+func NewPlayerSessionAuthorityWithAuthorizer(store *session.Store, members *authority.Membership, takeover TakeoverAuthorizer) (*PlayerSessionAuthority, error) {
 	if store == nil || members == nil {
 		return nil, errors.New("player session store and worker allowlist are required")
 	}
-	return &PlayerSessionAuthority{store: store, members: members}, nil
+	return &PlayerSessionAuthority{store: store, members: members, takeover: takeover}, nil
 }
 
 func (service *PlayerSessionAuthority) caller(ctx context.Context, claimed string) (string, error) {
@@ -126,9 +148,10 @@ func (service *PlayerSessionAuthority) PutPlayerData(ctx context.Context, reques
 	if err != nil {
 		return nil, err
 	}
-	record, err := service.store.PutPlayerData(ctx, nodeID, request.GetPlayerUuid(), request.GetSnapshot(), request.GetSnapshotChecksum())
+	playerRegion := region.ID{World: request.GetRegionWorld(), X: int(request.GetRegionX()), Z: int(request.GetRegionZ())}
+	record, err := service.store.PutPlayerData(ctx, nodeID, request.GetPlayerUuid(), request.GetSessionEpoch(), request.GetExpectedVersion(), request.GetSnapshot(), request.GetSnapshotChecksum(), playerRegion)
 	if err != nil {
-		return nil, playerSessionError(err)
+		return nil, playerDataError(err)
 	}
 	return &playerv1.PlayerDataPutResponse{Record: playerDataProto(record)}, nil
 }
@@ -138,18 +161,117 @@ func (service *PlayerSessionAuthority) GetPlayerData(ctx context.Context, reques
 	if err != nil {
 		return nil, err
 	}
-	record, snapshot, err := service.store.GetPlayerData(ctx, nodeID, request.GetPlayerUuid())
+	record, snapshot, err := service.store.GetPlayerData(ctx, nodeID, request.GetPlayerUuid(), request.GetSessionEpoch())
 	if err != nil {
-		return nil, playerSessionError(err)
+		return nil, playerDataError(err)
 	}
 	return &playerv1.PlayerDataGetResponse{Record: playerDataProto(record), Snapshot: snapshot}, nil
+}
+
+// QueryPlayerData returns only the latest record metadata. It never returns
+// snapshot bytes and lets a candidate node discover the recorded Region before
+// requesting an authority-verified takeover.
+func (service *PlayerSessionAuthority) QueryPlayerData(ctx context.Context, request *playerv1.PlayerDataQueryRequest) (*playerv1.PlayerDataRecord, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	record, err := service.store.QueryPlayerData(ctx, nodeID, request.GetPlayerUuid())
+	if err != nil {
+		return nil, playerDataError(err)
+	}
+	return playerDataProto(record), nil
+}
+
+func (service *PlayerSessionAuthority) GetPreviousPlayerData(ctx context.Context, request *playerv1.PlayerDataGetRequest) (*playerv1.PlayerDataGetResponse, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	record, snapshot, err := service.store.GetPreviousPlayerData(ctx, nodeID, request.GetPlayerUuid(), request.GetSessionEpoch())
+	if err != nil {
+		return nil, playerDataError(err)
+	}
+	return &playerv1.PlayerDataGetResponse{Record: playerDataProto(record), Snapshot: snapshot}, nil
+}
+
+// Takeover moves a pristine ACTIVE session to the caller. The authority must
+// verify that the caller owns the player's recorded Region; the authorizer is
+// required so an unconfigured authority fails closed.
+func (service *PlayerSessionAuthority) Takeover(ctx context.Context, request *playerv1.PlayerSessionTakeoverRequest) (*playerv1.PlayerSessionResponse, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	if service.takeover == nil {
+		return nil, status.Error(codes.FailedPrecondition, "player-session takeover requires an authority-verified Region placement or lease")
+	}
+	playerRegion := region.ID{World: request.GetRegionWorld(), X: int(request.GetRegionX()), Z: int(request.GetRegionZ())}
+	if err := playerRegion.Validate(); err != nil {
+		return nil, status.Error(codes.InvalidArgument, "player-session takeover requires a valid Region")
+	}
+	record, err := service.store.QueryPlayerData(ctx, nodeID, request.GetPlayerUuid())
+	if err != nil {
+		if errors.Is(err, session.ErrNotFound) {
+			return nil, status.Error(codes.FailedPrecondition, "player-session takeover requires a published player-data snapshot with a recorded Region")
+		}
+		return nil, playerDataError(err)
+	}
+	if record.RegionWorld == "" {
+		return nil, status.Error(codes.FailedPrecondition, "player-session takeover requires a Region recorded with the last player-data snapshot")
+	}
+	if record.RegionWorld != playerRegion.World || record.RegionX != playerRegion.X || record.RegionZ != playerRegion.Z {
+		return nil, playerDataStatus(&session.PlayerDataFenceError{Reason: "region_mismatch", Version: record.Version,
+			OwnerNodeID: record.OwnerNodeID, SessionEpoch: record.SessionEpoch})
+	}
+	if err := service.takeover.AuthorizeTakeover(ctx, nodeID, request.GetPlayerUuid(), playerRegion); err != nil {
+		return nil, status.Errorf(codes.PermissionDenied, "player-session takeover is not authorized: %v", err)
+	}
+	return playerSessionResponse(service.store.Takeover(ctx, nodeID, request.GetPlayerUuid(), request.GetExpectedSessionEpoch(), playerRegion))
 }
 
 func playerDataProto(record session.PlayerDataRecord) *playerv1.PlayerDataRecord {
 	return &playerv1.PlayerDataRecord{
 		FormatVersion: record.FormatVersion, PlayerUuid: record.PlayerUUID, Version: record.Version,
 		SourceNodeId: record.SourceNodeID, SnapshotChecksum: record.SnapshotChecksum, SnapshotSize: record.SnapshotSize,
+		OwnerNodeId: record.OwnerNodeID, SessionEpoch: record.SessionEpoch,
+		PreviousVersion: record.PreviousVersion, PreviousChecksum: record.PreviousChecksum,
+		RegionWorld: record.RegionWorld, RegionX: int32(record.RegionX), RegionZ: int32(record.RegionZ),
 	}
+}
+
+// playerDataError maps the cluster-specific fence and CAS errors to gRPC codes
+// with structured PlayerDataFence details. Other errors use the session mapping.
+func playerDataError(err error) error {
+	var fence *session.PlayerDataFenceError
+	if errors.As(err, &fence) {
+		return playerDataStatus(fence)
+	}
+	var conflict *session.PlayerDataVersionConflictError
+	if errors.As(err, &conflict) {
+		return playerDataStatus(&session.PlayerDataFenceError{
+			Reason: "version_conflict", Version: conflict.CurrentVersion, OwnerNodeID: conflict.OwnerNodeID,
+			SessionEpoch: conflict.SessionEpoch, State: conflict.State, ExpectedVersion: conflict.ExpectedVersion,
+		})
+	}
+	return playerSessionError(err)
+}
+
+func playerDataStatus(failure *session.PlayerDataFenceError) error {
+	code := codes.FailedPrecondition
+	if failure.Reason == "version_conflict" {
+		code = codes.Aborted
+	}
+	base := status.New(code, failure.Error())
+	detail := &playerv1.PlayerDataFence{
+		Reason: failure.Reason, CurrentVersion: failure.Version, OwnerNodeId: failure.OwnerNodeID,
+		SessionEpoch: failure.SessionEpoch, State: playerSessionStateProto(failure.State),
+		ExpectedVersion: failure.ExpectedVersion,
+	}
+	if detailed, detailErr := base.WithDetails(detail); detailErr == nil {
+		return detailed.Err()
+	}
+	return base.Err()
 }
 
 func playerSessionResponse(record session.Record, err error) (*playerv1.PlayerSessionResponse, error) {
@@ -159,20 +281,25 @@ func playerSessionResponse(record session.Record, err error) (*playerv1.PlayerSe
 	return &playerv1.PlayerSessionResponse{Session: playerSessionProto(record)}, nil
 }
 
-func playerSessionProto(record session.Record) *playerv1.PlayerSession {
-	state := playerv1.PlayerSessionState_PLAYER_SESSION_STATE_UNSPECIFIED
-	switch record.State {
+func playerSessionStateProto(state session.State) playerv1.PlayerSessionState {
+	switch state {
 	case session.Active:
-		state = playerv1.PlayerSessionState_PLAYER_SESSION_STATE_ACTIVE
+		return playerv1.PlayerSessionState_PLAYER_SESSION_STATE_ACTIVE
 	case session.Sealing:
-		state = playerv1.PlayerSessionState_PLAYER_SESSION_STATE_SEALING
+		return playerv1.PlayerSessionState_PLAYER_SESSION_STATE_SEALING
 	case session.Sealed:
-		state = playerv1.PlayerSessionState_PLAYER_SESSION_STATE_SEALED
+		return playerv1.PlayerSessionState_PLAYER_SESSION_STATE_SEALED
 	case session.TargetReady:
-		state = playerv1.PlayerSessionState_PLAYER_SESSION_STATE_TARGET_READY
+		return playerv1.PlayerSessionState_PLAYER_SESSION_STATE_TARGET_READY
 	case session.Committed:
-		state = playerv1.PlayerSessionState_PLAYER_SESSION_STATE_COMMITTED
+		return playerv1.PlayerSessionState_PLAYER_SESSION_STATE_COMMITTED
+	default:
+		return playerv1.PlayerSessionState_PLAYER_SESSION_STATE_UNSPECIFIED
 	}
+}
+
+func playerSessionProto(record session.Record) *playerv1.PlayerSession {
+	state := playerSessionStateProto(record.State)
 	return &playerv1.PlayerSession{
 		FormatVersion: record.FormatVersion, PlayerUuid: record.PlayerUUID, SessionEpoch: record.SessionEpoch,
 		OwnerNodeId: record.OwnerNodeID, State: state, SourceNodeId: record.SourceNodeID, TargetNodeId: record.TargetNodeID,
@@ -194,6 +321,12 @@ func playerSessionError(err error) error {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, session.ErrPermission):
 		return status.Error(codes.PermissionDenied, err.Error())
+	case errors.Is(err, session.ErrUnsupportedPlayerData):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, session.ErrPlayerDataFence):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, session.ErrPlayerDataVersionConflict):
+		return status.Error(codes.Aborted, err.Error())
 	case errors.Is(err, session.ErrClosed):
 		return status.Error(codes.Unavailable, err.Error())
 	default:
@@ -257,6 +390,18 @@ func (proxy *PlayerSessionProxy) PutPlayerData(ctx context.Context, request *pla
 
 func (proxy *PlayerSessionProxy) GetPlayerData(ctx context.Context, request *playerv1.PlayerDataGetRequest) (*playerv1.PlayerDataGetResponse, error) {
 	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.GetPlayerData)
+}
+
+func (proxy *PlayerSessionProxy) QueryPlayerData(ctx context.Context, request *playerv1.PlayerDataQueryRequest) (*playerv1.PlayerDataRecord, error) {
+	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.QueryPlayerData)
+}
+
+func (proxy *PlayerSessionProxy) GetPreviousPlayerData(ctx context.Context, request *playerv1.PlayerDataGetRequest) (*playerv1.PlayerDataGetResponse, error) {
+	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.GetPreviousPlayerData)
+}
+
+func (proxy *PlayerSessionProxy) Takeover(ctx context.Context, request *playerv1.PlayerSessionTakeoverRequest) (*playerv1.PlayerSessionResponse, error) {
+	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.Takeover)
 }
 
 func forwardPlayerSession[T interface{ GetNodeId() string }, R any](ctx context.Context, nodeID string, request T, call func(context.Context, T, ...grpc.CallOption) (R, error)) (R, error) {

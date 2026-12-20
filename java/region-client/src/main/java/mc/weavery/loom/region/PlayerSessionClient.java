@@ -8,6 +8,7 @@ import mc.weavery.loom.player.v1.PlayerDataGetRequest;
 import mc.weavery.loom.player.v1.PlayerDataGetResponse;
 import mc.weavery.loom.player.v1.PlayerDataPutRequest;
 import mc.weavery.loom.player.v1.PlayerDataPutResponse;
+import mc.weavery.loom.player.v1.PlayerDataQueryRequest;
 import mc.weavery.loom.player.v1.PlayerDataRecord;
 import mc.weavery.loom.player.v1.PlayerSessionAcquireRequest;
 import mc.weavery.loom.player.v1.PlayerSessionBeginRequest;
@@ -17,6 +18,7 @@ import mc.weavery.loom.player.v1.PlayerSessionQueryRequest;
 import mc.weavery.loom.player.v1.PlayerSessionResponse;
 import mc.weavery.loom.player.v1.PlayerSessionSealRequest;
 import mc.weavery.loom.player.v1.PlayerSessionServiceGrpc;
+import mc.weavery.loom.player.v1.PlayerSessionTakeoverRequest;
 import mc.weavery.loom.player.v1.PlayerSessionTransitionRequest;
 
 import java.security.MessageDigest;
@@ -37,6 +39,7 @@ public final class PlayerSessionClient implements AutoCloseable {
     private static final Pattern CHECKSUM = Pattern.compile("[0-9a-f]{64}");
     private static final Pattern CANONICAL_UUID = Pattern.compile(
             "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+    private static final Pattern REGION_WORLD = Pattern.compile("[A-Za-z0-9_.:-]+");
 
     private final String nodeId;
     private final long timeoutNanos;
@@ -78,47 +81,159 @@ public final class PlayerSessionClient implements AutoCloseable {
                 .setNodeId(nodeId).setPlayerUuid(player).build()), playerUuid));
     }
 
-    /** Publishes the latest complete player-data snapshot; each call increments its version. */
-    public PlayerDataView putPlayerData(UUID playerUuid, byte[] snapshot, String snapshotChecksum) {
+    /**
+     * Publishes a complete player-data snapshot fenced by the ACTIVE owner session
+     * epoch and an expected-version compare-and-set. The player Region is stored
+     * with the record so a later takeover can be fenced by Region placement or
+     * lease ownership. Pass empty regionWorld when no Region is known.
+     */
+    public PlayerDataView putPlayerData(UUID playerUuid, long sessionEpoch, long expectedVersion,
+                                        byte[] snapshot, String snapshotChecksum,
+                                        String regionWorld, int regionX, int regionZ) {
         String player = requirePlayer(playerUuid);
+        requireEpoch(sessionEpoch);
+        if (expectedVersion < 0) {
+            throw new IllegalArgumentException("expected version must not be negative");
+        }
         requireSnapshot(snapshot);
         requireChecksum(snapshotChecksum);
+        requirePlayerRegion(regionWorld, regionX, regionZ, false);
         if (!MessageDigest.isEqual(HexFormat.of().parseHex(snapshotChecksum), sha256(snapshot))) {
             throw new IllegalArgumentException("player data checksum does not match snapshot bytes");
         }
         PlayerDataPutResponse response = stub().putPlayerData(PlayerDataPutRequest.newBuilder()
                 .setNodeId(nodeId).setPlayerUuid(player).setSnapshot(ByteString.copyFrom(snapshot))
-                .setSnapshotChecksum(snapshotChecksum).build());
+                .setSnapshotChecksum(snapshotChecksum).setSessionEpoch(sessionEpoch)
+                .setExpectedVersion(expectedVersion).setRegionWorld(regionWorld)
+                .setRegionX(regionX).setRegionZ(regionZ).build());
         PlayerDataView view = playerData(response.getRecord(), playerUuid, snapshot);
         require(view.sourceNodeId().equals(nodeId), "PutPlayerData returned a different source node");
+        require(view.ownerNodeId().equals(nodeId) && view.sessionEpoch() == sessionEpoch,
+                "PutPlayerData returned a different owner or session epoch");
         return view;
     }
 
-    /** Fetches and verifies the latest replicated player-data snapshot, or throws NOT_FOUND. */
-    public PlayerDataView getPlayerData(UUID playerUuid) {
+    /**
+     * Fetches and verifies the latest replicated player-data snapshot. The caller must
+     * be the ACTIVE session owner at sessionEpoch; stale writers are rejected with
+     * FAILED_PRECONDITION (PlayerDataFence details) and version conflicts with ABORTED.
+     */
+    public PlayerDataView getPlayerData(UUID playerUuid, long sessionEpoch) {
         String player = requirePlayer(playerUuid);
+        requireEpoch(sessionEpoch);
         PlayerDataGetResponse response = stub().getPlayerData(PlayerDataGetRequest.newBuilder()
-                .setNodeId(nodeId).setPlayerUuid(player).build());
+                .setNodeId(nodeId).setPlayerUuid(player).setSessionEpoch(sessionEpoch).build());
         return playerData(response.getRecord(), playerUuid, response.getSnapshot().toByteArray());
     }
 
+    /** Fetches the retained previous version for rollback or inspection under the same owner fence. */
+    public PlayerDataView getPreviousPlayerData(UUID playerUuid, long sessionEpoch) {
+        String player = requirePlayer(playerUuid);
+        requireEpoch(sessionEpoch);
+        PlayerDataGetResponse response = stub().getPreviousPlayerData(PlayerDataGetRequest.newBuilder()
+                .setNodeId(nodeId).setPlayerUuid(player).setSessionEpoch(sessionEpoch).build());
+        return playerData(response.getRecord(), playerUuid, response.getSnapshot().toByteArray());
+    }
+
+    /**
+     * Reads record metadata only (no snapshot bytes). Any authenticated worker may
+     * call it to discover the recorded Region and version before a takeover.
+     */
+    public PlayerDataRecordView queryPlayerData(UUID playerUuid) {
+        String player = requirePlayer(playerUuid);
+        PlayerDataRecord record = stub().queryPlayerData(PlayerDataQueryRequest.newBuilder()
+                .setNodeId(nodeId).setPlayerUuid(player).build());
+        return playerDataRecord(record, playerUuid);
+    }
+
+    /**
+     * Takes over a pristine ACTIVE session after the authority verifies that this node
+     * owns the player's recorded Region (placement/lease). The previous owner's epoch
+     * becomes stale and its player-data writes are fenced.
+     */
+    public PlayerSessionView takeover(UUID playerUuid, long expectedSessionEpoch,
+                                      String regionWorld, int regionX, int regionZ) {
+        String player = requirePlayer(playerUuid);
+        requireEpoch(expectedSessionEpoch);
+        requirePlayerRegion(regionWorld, regionX, regionZ, true);
+        PlayerSessionView session = session(stub().takeover(PlayerSessionTakeoverRequest.newBuilder()
+                .setNodeId(nodeId).setPlayerUuid(player).setExpectedSessionEpoch(expectedSessionEpoch)
+                .setRegionWorld(regionWorld).setRegionX(regionX).setRegionZ(regionZ).build()), playerUuid);
+        require(session.state() == PlayerSessionView.State.ACTIVE && session.ownerNodeId().equals(nodeId)
+                        && (session.sessionEpoch() == expectedSessionEpoch + 1
+                        || session.sessionEpoch() == expectedSessionEpoch)
+                        && session.transferId().isEmpty(),
+                "Takeover did not return a pristine ACTIVE session owned by this node");
+        return observe(session);
+    }
+
     private static PlayerDataView playerData(PlayerDataRecord record, UUID playerUuid, byte[] snapshot) {
+        PlayerDataRecordView metadata = playerDataRecord(record, playerUuid);
+        require(metadata.snapshotSize() == snapshot.length && snapshot.length > 0
+                        && snapshot.length <= MAX_SNAPSHOT_BYTES,
+                "player data snapshot size does not match the record");
+        if (!MessageDigest.isEqual(HexFormat.of().parseHex(metadata.snapshotChecksum()), sha256(snapshot))) {
+            throw new IllegalStateException("player data snapshot checksum mismatch");
+        }
+        return new PlayerDataView(metadata.formatVersion(), metadata.playerUuid(), metadata.version(),
+                metadata.sourceNodeId(), metadata.ownerNodeId(), metadata.sessionEpoch(), metadata.snapshotChecksum(),
+                metadata.snapshotSize(), metadata.previousVersion(), metadata.previousChecksum(),
+                metadata.regionWorld(), metadata.regionX(), metadata.regionZ(), snapshot);
+    }
+
+    private static PlayerDataRecordView playerDataRecord(PlayerDataRecord record, UUID playerUuid) {
         require(record != null && record.getPlayerUuid().equals(playerUuid.toString()),
                 "player data record returned a different player");
-        require(record.getFormatVersion() == 1 && record.getVersion() > 0,
+        require(record.getFormatVersion() == 2 && record.getVersion() > 0,
                 "player data record has an unsupported format or version");
         require(validOptionalNode(record.getSourceNodeId()) && !record.getSourceNodeId().isEmpty(),
                 "player data record has an invalid source node");
+        require(validOptionalNode(record.getOwnerNodeId()) && !record.getOwnerNodeId().isEmpty(),
+                "player data record has an invalid owner node");
+        require(record.getSessionEpoch() > 0, "player data record has an invalid session epoch");
         require(CHECKSUM.matcher(record.getSnapshotChecksum()).matches(),
                 "player data record has an invalid checksum");
-        require(record.getSnapshotSize() == snapshot.length && snapshot.length > 0
-                        && snapshot.length <= MAX_SNAPSHOT_BYTES,
-                "player data snapshot size does not match the record");
-        if (!MessageDigest.isEqual(HexFormat.of().parseHex(record.getSnapshotChecksum()), sha256(snapshot))) {
-            throw new IllegalStateException("player data snapshot checksum mismatch");
+        require(record.getSnapshotSize() > 0 && record.getSnapshotSize() <= MAX_SNAPSHOT_BYTES,
+                "player data record has an invalid snapshot size");
+        boolean hasPrevious = record.getVersion() > 1;
+        require(hasPrevious == (record.getPreviousVersion() > 0),
+                "player data record has an inconsistent previous version");
+        if (hasPrevious) {
+            require(record.getPreviousVersion() == record.getVersion() - 1
+                            && CHECKSUM.matcher(record.getPreviousChecksum()).matches(),
+                    "player data record has an invalid previous checksum");
+        } else {
+            require(record.getPreviousChecksum().isEmpty(), "first player data record has a previous checksum");
         }
-        return new PlayerDataView(record.getFormatVersion(), playerUuid, record.getVersion(),
-                record.getSourceNodeId(), record.getSnapshotChecksum(), record.getSnapshotSize(), snapshot);
+        boolean hasRegion = !record.getRegionWorld().isEmpty();
+        require(hasRegion || (record.getRegionX() == 0 && record.getRegionZ() == 0),
+                "player data record has region coordinates without a world");
+        if (hasRegion) {
+            require(REGION_WORLD.matcher(record.getRegionWorld()).matches(),
+                    "player data record has an invalid Region");
+        }
+        return new PlayerDataRecordView(record.getFormatVersion(), playerUuid, record.getVersion(),
+                record.getSourceNodeId(), record.getOwnerNodeId(), record.getSessionEpoch(),
+                record.getSnapshotChecksum(), record.getSnapshotSize(), record.getPreviousVersion(),
+                record.getPreviousChecksum(), record.getRegionWorld(), record.getRegionX(), record.getRegionZ());
+    }
+
+    private static void requirePlayerRegion(String regionWorld, int regionX, int regionZ, boolean required) {
+        if (regionWorld == null) {
+            throw new IllegalArgumentException("regionWorld is required");
+        }
+        if (regionWorld.isEmpty()) {
+            if (required) {
+                throw new IllegalArgumentException("a player Region is required");
+            }
+            if (regionX != 0 || regionZ != 0) {
+                throw new IllegalArgumentException("region coordinates require a world");
+            }
+            return;
+        }
+        if (!REGION_WORLD.matcher(regionWorld).matches()) {
+            throw new IllegalArgumentException("player Region world is invalid");
+        }
     }
 
     public PlayerSessionView begin(UUID playerUuid, long expectedSessionEpoch,

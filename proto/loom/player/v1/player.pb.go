@@ -719,6 +719,92 @@ func (x *PlayerSessionJoinResponse) GetRestoreRequired() bool {
 	return false
 }
 
+type PlayerSessionTakeoverRequest struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	NodeId     string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	PlayerUuid string                 `protobuf:"bytes,2,opt,name=player_uuid,json=playerUuid,proto3" json:"player_uuid,omitempty"`
+	// The session epoch the caller observed. Takeover publishes this epoch + 1.
+	ExpectedSessionEpoch uint64 `protobuf:"varint,3,opt,name=expected_session_epoch,json=expectedSessionEpoch,proto3" json:"expected_session_epoch,omitempty"`
+	// The player's recorded Region; it must match the latest PlayerDataRecord.
+	RegionWorld   string `protobuf:"bytes,4,opt,name=region_world,json=regionWorld,proto3" json:"region_world,omitempty"`
+	RegionX       int32  `protobuf:"varint,5,opt,name=region_x,json=regionX,proto3" json:"region_x,omitempty"`
+	RegionZ       int32  `protobuf:"varint,6,opt,name=region_z,json=regionZ,proto3" json:"region_z,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PlayerSessionTakeoverRequest) Reset() {
+	*x = PlayerSessionTakeoverRequest{}
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PlayerSessionTakeoverRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PlayerSessionTakeoverRequest) ProtoMessage() {}
+
+func (x *PlayerSessionTakeoverRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PlayerSessionTakeoverRequest.ProtoReflect.Descriptor instead.
+func (*PlayerSessionTakeoverRequest) Descriptor() ([]byte, []int) {
+	return file_proto_loom_player_v1_player_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *PlayerSessionTakeoverRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *PlayerSessionTakeoverRequest) GetPlayerUuid() string {
+	if x != nil {
+		return x.PlayerUuid
+	}
+	return ""
+}
+
+func (x *PlayerSessionTakeoverRequest) GetExpectedSessionEpoch() uint64 {
+	if x != nil {
+		return x.ExpectedSessionEpoch
+	}
+	return 0
+}
+
+func (x *PlayerSessionTakeoverRequest) GetRegionWorld() string {
+	if x != nil {
+		return x.RegionWorld
+	}
+	return ""
+}
+
+func (x *PlayerSessionTakeoverRequest) GetRegionX() int32 {
+	if x != nil {
+		return x.RegionX
+	}
+	return 0
+}
+
+func (x *PlayerSessionTakeoverRequest) GetRegionZ() int32 {
+	if x != nil {
+		return x.RegionZ
+	}
+	return 0
+}
+
 type PlayerDataRecord struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	FormatVersion uint64                 `protobuf:"varint,1,opt,name=format_version,json=formatVersion,proto3" json:"format_version,omitempty"`
@@ -728,13 +814,24 @@ type PlayerDataRecord struct {
 	SourceNodeId     string `protobuf:"bytes,4,opt,name=source_node_id,json=sourceNodeId,proto3" json:"source_node_id,omitempty"`
 	SnapshotChecksum string `protobuf:"bytes,5,opt,name=snapshot_checksum,json=snapshotChecksum,proto3" json:"snapshot_checksum,omitempty"`
 	SnapshotSize     int64  `protobuf:"varint,6,opt,name=snapshot_size,json=snapshotSize,proto3" json:"snapshot_size,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// The session owner and epoch that published this version.
+	OwnerNodeId  string `protobuf:"bytes,7,opt,name=owner_node_id,json=ownerNodeId,proto3" json:"owner_node_id,omitempty"`
+	SessionEpoch uint64 `protobuf:"varint,8,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"`
+	// The retained previous version; zero/empty for version 1.
+	PreviousVersion  uint64 `protobuf:"varint,9,opt,name=previous_version,json=previousVersion,proto3" json:"previous_version,omitempty"`
+	PreviousChecksum string `protobuf:"bytes,10,opt,name=previous_checksum,json=previousChecksum,proto3" json:"previous_checksum,omitempty"`
+	// The player's Region when this version was published. Older writers may
+	// leave it empty; a takeover then fails closed.
+	RegionWorld   string `protobuf:"bytes,11,opt,name=region_world,json=regionWorld,proto3" json:"region_world,omitempty"`
+	RegionX       int32  `protobuf:"varint,12,opt,name=region_x,json=regionX,proto3" json:"region_x,omitempty"`
+	RegionZ       int32  `protobuf:"varint,13,opt,name=region_z,json=regionZ,proto3" json:"region_z,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PlayerDataRecord) Reset() {
 	*x = PlayerDataRecord{}
-	mi := &file_proto_loom_player_v1_player_proto_msgTypes[8]
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -746,7 +843,7 @@ func (x *PlayerDataRecord) String() string {
 func (*PlayerDataRecord) ProtoMessage() {}
 
 func (x *PlayerDataRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_loom_player_v1_player_proto_msgTypes[8]
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -759,7 +856,7 @@ func (x *PlayerDataRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlayerDataRecord.ProtoReflect.Descriptor instead.
 func (*PlayerDataRecord) Descriptor() ([]byte, []int) {
-	return file_proto_loom_player_v1_player_proto_rawDescGZIP(), []int{8}
+	return file_proto_loom_player_v1_player_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *PlayerDataRecord) GetFormatVersion() uint64 {
@@ -804,19 +901,78 @@ func (x *PlayerDataRecord) GetSnapshotSize() int64 {
 	return 0
 }
 
+func (x *PlayerDataRecord) GetOwnerNodeId() string {
+	if x != nil {
+		return x.OwnerNodeId
+	}
+	return ""
+}
+
+func (x *PlayerDataRecord) GetSessionEpoch() uint64 {
+	if x != nil {
+		return x.SessionEpoch
+	}
+	return 0
+}
+
+func (x *PlayerDataRecord) GetPreviousVersion() uint64 {
+	if x != nil {
+		return x.PreviousVersion
+	}
+	return 0
+}
+
+func (x *PlayerDataRecord) GetPreviousChecksum() string {
+	if x != nil {
+		return x.PreviousChecksum
+	}
+	return ""
+}
+
+func (x *PlayerDataRecord) GetRegionWorld() string {
+	if x != nil {
+		return x.RegionWorld
+	}
+	return ""
+}
+
+func (x *PlayerDataRecord) GetRegionX() int32 {
+	if x != nil {
+		return x.RegionX
+	}
+	return 0
+}
+
+func (x *PlayerDataRecord) GetRegionZ() int32 {
+	if x != nil {
+		return x.RegionZ
+	}
+	return 0
+}
+
 type PlayerDataPutRequest struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	NodeId           string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
 	PlayerUuid       string                 `protobuf:"bytes,2,opt,name=player_uuid,json=playerUuid,proto3" json:"player_uuid,omitempty"`
 	Snapshot         []byte                 `protobuf:"bytes,3,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
 	SnapshotChecksum string                 `protobuf:"bytes,4,opt,name=snapshot_checksum,json=snapshotChecksum,proto3" json:"snapshot_checksum,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// The caller's current ACTIVE owner session epoch. The write is rejected when
+	// the caller no longer owns the session or this epoch is stale.
+	SessionEpoch uint64 `protobuf:"varint,5,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"`
+	// The version the caller last observed, or 0 when no snapshot exists yet.
+	ExpectedVersion uint64 `protobuf:"varint,6,opt,name=expected_version,json=expectedVersion,proto3" json:"expected_version,omitempty"`
+	// The player's Region at save time. Stored with the version so a later
+	// takeover can be fenced by Region placement or lease ownership.
+	RegionWorld   string `protobuf:"bytes,7,opt,name=region_world,json=regionWorld,proto3" json:"region_world,omitempty"`
+	RegionX       int32  `protobuf:"varint,8,opt,name=region_x,json=regionX,proto3" json:"region_x,omitempty"`
+	RegionZ       int32  `protobuf:"varint,9,opt,name=region_z,json=regionZ,proto3" json:"region_z,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PlayerDataPutRequest) Reset() {
 	*x = PlayerDataPutRequest{}
-	mi := &file_proto_loom_player_v1_player_proto_msgTypes[9]
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -828,7 +984,7 @@ func (x *PlayerDataPutRequest) String() string {
 func (*PlayerDataPutRequest) ProtoMessage() {}
 
 func (x *PlayerDataPutRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_loom_player_v1_player_proto_msgTypes[9]
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -841,7 +997,7 @@ func (x *PlayerDataPutRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlayerDataPutRequest.ProtoReflect.Descriptor instead.
 func (*PlayerDataPutRequest) Descriptor() ([]byte, []int) {
-	return file_proto_loom_player_v1_player_proto_rawDescGZIP(), []int{9}
+	return file_proto_loom_player_v1_player_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *PlayerDataPutRequest) GetNodeId() string {
@@ -872,6 +1028,41 @@ func (x *PlayerDataPutRequest) GetSnapshotChecksum() string {
 	return ""
 }
 
+func (x *PlayerDataPutRequest) GetSessionEpoch() uint64 {
+	if x != nil {
+		return x.SessionEpoch
+	}
+	return 0
+}
+
+func (x *PlayerDataPutRequest) GetExpectedVersion() uint64 {
+	if x != nil {
+		return x.ExpectedVersion
+	}
+	return 0
+}
+
+func (x *PlayerDataPutRequest) GetRegionWorld() string {
+	if x != nil {
+		return x.RegionWorld
+	}
+	return ""
+}
+
+func (x *PlayerDataPutRequest) GetRegionX() int32 {
+	if x != nil {
+		return x.RegionX
+	}
+	return 0
+}
+
+func (x *PlayerDataPutRequest) GetRegionZ() int32 {
+	if x != nil {
+		return x.RegionZ
+	}
+	return 0
+}
+
 type PlayerDataPutResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Record        *PlayerDataRecord      `protobuf:"bytes,1,opt,name=record,proto3" json:"record,omitempty"`
@@ -881,7 +1072,7 @@ type PlayerDataPutResponse struct {
 
 func (x *PlayerDataPutResponse) Reset() {
 	*x = PlayerDataPutResponse{}
-	mi := &file_proto_loom_player_v1_player_proto_msgTypes[10]
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -893,7 +1084,7 @@ func (x *PlayerDataPutResponse) String() string {
 func (*PlayerDataPutResponse) ProtoMessage() {}
 
 func (x *PlayerDataPutResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_loom_player_v1_player_proto_msgTypes[10]
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -906,7 +1097,7 @@ func (x *PlayerDataPutResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlayerDataPutResponse.ProtoReflect.Descriptor instead.
 func (*PlayerDataPutResponse) Descriptor() ([]byte, []int) {
-	return file_proto_loom_player_v1_player_proto_rawDescGZIP(), []int{10}
+	return file_proto_loom_player_v1_player_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *PlayerDataPutResponse) GetRecord() *PlayerDataRecord {
@@ -916,7 +1107,7 @@ func (x *PlayerDataPutResponse) GetRecord() *PlayerDataRecord {
 	return nil
 }
 
-type PlayerDataGetRequest struct {
+type PlayerDataQueryRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
 	PlayerUuid    string                 `protobuf:"bytes,2,opt,name=player_uuid,json=playerUuid,proto3" json:"player_uuid,omitempty"`
@@ -924,9 +1115,63 @@ type PlayerDataGetRequest struct {
 	sizeCache     protoimpl.SizeCache
 }
 
+func (x *PlayerDataQueryRequest) Reset() {
+	*x = PlayerDataQueryRequest{}
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PlayerDataQueryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PlayerDataQueryRequest) ProtoMessage() {}
+
+func (x *PlayerDataQueryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PlayerDataQueryRequest.ProtoReflect.Descriptor instead.
+func (*PlayerDataQueryRequest) Descriptor() ([]byte, []int) {
+	return file_proto_loom_player_v1_player_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *PlayerDataQueryRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *PlayerDataQueryRequest) GetPlayerUuid() string {
+	if x != nil {
+		return x.PlayerUuid
+	}
+	return ""
+}
+
+type PlayerDataGetRequest struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	NodeId     string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	PlayerUuid string                 `protobuf:"bytes,2,opt,name=player_uuid,json=playerUuid,proto3" json:"player_uuid,omitempty"`
+	// The caller's current ACTIVE owner session epoch.
+	SessionEpoch  uint64 `protobuf:"varint,3,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
 func (x *PlayerDataGetRequest) Reset() {
 	*x = PlayerDataGetRequest{}
-	mi := &file_proto_loom_player_v1_player_proto_msgTypes[11]
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -938,7 +1183,7 @@ func (x *PlayerDataGetRequest) String() string {
 func (*PlayerDataGetRequest) ProtoMessage() {}
 
 func (x *PlayerDataGetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_loom_player_v1_player_proto_msgTypes[11]
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -951,7 +1196,7 @@ func (x *PlayerDataGetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlayerDataGetRequest.ProtoReflect.Descriptor instead.
 func (*PlayerDataGetRequest) Descriptor() ([]byte, []int) {
-	return file_proto_loom_player_v1_player_proto_rawDescGZIP(), []int{11}
+	return file_proto_loom_player_v1_player_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *PlayerDataGetRequest) GetNodeId() string {
@@ -968,6 +1213,13 @@ func (x *PlayerDataGetRequest) GetPlayerUuid() string {
 	return ""
 }
 
+func (x *PlayerDataGetRequest) GetSessionEpoch() uint64 {
+	if x != nil {
+		return x.SessionEpoch
+	}
+	return 0
+}
+
 type PlayerDataGetResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Record        *PlayerDataRecord      `protobuf:"bytes,1,opt,name=record,proto3" json:"record,omitempty"`
@@ -978,7 +1230,7 @@ type PlayerDataGetResponse struct {
 
 func (x *PlayerDataGetResponse) Reset() {
 	*x = PlayerDataGetResponse{}
-	mi := &file_proto_loom_player_v1_player_proto_msgTypes[12]
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -990,7 +1242,7 @@ func (x *PlayerDataGetResponse) String() string {
 func (*PlayerDataGetResponse) ProtoMessage() {}
 
 func (x *PlayerDataGetResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_loom_player_v1_player_proto_msgTypes[12]
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1003,7 +1255,7 @@ func (x *PlayerDataGetResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlayerDataGetResponse.ProtoReflect.Descriptor instead.
 func (*PlayerDataGetResponse) Descriptor() ([]byte, []int) {
-	return file_proto_loom_player_v1_player_proto_rawDescGZIP(), []int{12}
+	return file_proto_loom_player_v1_player_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *PlayerDataGetResponse) GetRecord() *PlayerDataRecord {
@@ -1018,6 +1270,94 @@ func (x *PlayerDataGetResponse) GetSnapshot() []byte {
 		return x.Snapshot
 	}
 	return nil
+}
+
+// Structured details attached to a FAILED_PRECONDITION or ABORTED player-data
+// error. Status.details contains one PlayerDataFence message.
+type PlayerDataFence struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// session_missing, session_not_active, not_owner, session_epoch_mismatch,
+	// version_conflict, or region_mismatch.
+	Reason          string             `protobuf:"bytes,1,opt,name=reason,proto3" json:"reason,omitempty"`
+	CurrentVersion  uint64             `protobuf:"varint,2,opt,name=current_version,json=currentVersion,proto3" json:"current_version,omitempty"`
+	OwnerNodeId     string             `protobuf:"bytes,3,opt,name=owner_node_id,json=ownerNodeId,proto3" json:"owner_node_id,omitempty"`
+	SessionEpoch    uint64             `protobuf:"varint,4,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"`
+	State           PlayerSessionState `protobuf:"varint,5,opt,name=state,proto3,enum=loom.player.v1.PlayerSessionState" json:"state,omitempty"`
+	ExpectedVersion uint64             `protobuf:"varint,6,opt,name=expected_version,json=expectedVersion,proto3" json:"expected_version,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *PlayerDataFence) Reset() {
+	*x = PlayerDataFence{}
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PlayerDataFence) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PlayerDataFence) ProtoMessage() {}
+
+func (x *PlayerDataFence) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_loom_player_v1_player_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PlayerDataFence.ProtoReflect.Descriptor instead.
+func (*PlayerDataFence) Descriptor() ([]byte, []int) {
+	return file_proto_loom_player_v1_player_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *PlayerDataFence) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *PlayerDataFence) GetCurrentVersion() uint64 {
+	if x != nil {
+		return x.CurrentVersion
+	}
+	return 0
+}
+
+func (x *PlayerDataFence) GetOwnerNodeId() string {
+	if x != nil {
+		return x.OwnerNodeId
+	}
+	return ""
+}
+
+func (x *PlayerDataFence) GetSessionEpoch() uint64 {
+	if x != nil {
+		return x.SessionEpoch
+	}
+	return 0
+}
+
+func (x *PlayerDataFence) GetState() PlayerSessionState {
+	if x != nil {
+		return x.State
+	}
+	return PlayerSessionState_PLAYER_SESSION_STATE_UNSPECIFIED
+}
+
+func (x *PlayerDataFence) GetExpectedVersion() uint64 {
+	if x != nil {
+		return x.ExpectedVersion
+	}
+	return 0
 }
 
 var File_proto_loom_player_v1_player_proto protoreflect.FileDescriptor
@@ -1081,7 +1421,15 @@ const file_proto_loom_player_v1_player_proto_rawDesc = "" +
 	"\x19PlayerSessionJoinResponse\x127\n" +
 	"\asession\x18\x01 \x01(\v2\x1d.loom.player.v1.PlayerSessionR\asession\x12\x1a\n" +
 	"\bsnapshot\x18\x02 \x01(\fR\bsnapshot\x12)\n" +
-	"\x10restore_required\x18\x03 \x01(\bR\x0frestoreRequired\"\xec\x01\n" +
+	"\x10restore_required\x18\x03 \x01(\bR\x0frestoreRequired\"\xe7\x01\n" +
+	"\x1cPlayerSessionTakeoverRequest\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n" +
+	"\vplayer_uuid\x18\x02 \x01(\tR\n" +
+	"playerUuid\x124\n" +
+	"\x16expected_session_epoch\x18\x03 \x01(\x04R\x14expectedSessionEpoch\x12!\n" +
+	"\fregion_world\x18\x04 \x01(\tR\vregionWorld\x12\x19\n" +
+	"\bregion_x\x18\x05 \x01(\x05R\aregionX\x12\x19\n" +
+	"\bregion_z\x18\x06 \x01(\x05R\aregionZ\"\xe6\x03\n" +
 	"\x10PlayerDataRecord\x12%\n" +
 	"\x0eformat_version\x18\x01 \x01(\x04R\rformatVersion\x12\x1f\n" +
 	"\vplayer_uuid\x18\x02 \x01(\tR\n" +
@@ -1089,22 +1437,47 @@ const file_proto_loom_player_v1_player_proto_rawDesc = "" +
 	"\aversion\x18\x03 \x01(\x04R\aversion\x12$\n" +
 	"\x0esource_node_id\x18\x04 \x01(\tR\fsourceNodeId\x12+\n" +
 	"\x11snapshot_checksum\x18\x05 \x01(\tR\x10snapshotChecksum\x12#\n" +
-	"\rsnapshot_size\x18\x06 \x01(\x03R\fsnapshotSize\"\x99\x01\n" +
+	"\rsnapshot_size\x18\x06 \x01(\x03R\fsnapshotSize\x12\"\n" +
+	"\rowner_node_id\x18\a \x01(\tR\vownerNodeId\x12#\n" +
+	"\rsession_epoch\x18\b \x01(\x04R\fsessionEpoch\x12)\n" +
+	"\x10previous_version\x18\t \x01(\x04R\x0fpreviousVersion\x12+\n" +
+	"\x11previous_checksum\x18\n" +
+	" \x01(\tR\x10previousChecksum\x12!\n" +
+	"\fregion_world\x18\v \x01(\tR\vregionWorld\x12\x19\n" +
+	"\bregion_x\x18\f \x01(\x05R\aregionX\x12\x19\n" +
+	"\bregion_z\x18\r \x01(\x05R\aregionZ\"\xc2\x02\n" +
 	"\x14PlayerDataPutRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n" +
 	"\vplayer_uuid\x18\x02 \x01(\tR\n" +
 	"playerUuid\x12\x1a\n" +
 	"\bsnapshot\x18\x03 \x01(\fR\bsnapshot\x12+\n" +
-	"\x11snapshot_checksum\x18\x04 \x01(\tR\x10snapshotChecksum\"Q\n" +
+	"\x11snapshot_checksum\x18\x04 \x01(\tR\x10snapshotChecksum\x12#\n" +
+	"\rsession_epoch\x18\x05 \x01(\x04R\fsessionEpoch\x12)\n" +
+	"\x10expected_version\x18\x06 \x01(\x04R\x0fexpectedVersion\x12!\n" +
+	"\fregion_world\x18\a \x01(\tR\vregionWorld\x12\x19\n" +
+	"\bregion_x\x18\b \x01(\x05R\aregionX\x12\x19\n" +
+	"\bregion_z\x18\t \x01(\x05R\aregionZ\"Q\n" +
 	"\x15PlayerDataPutResponse\x128\n" +
-	"\x06record\x18\x01 \x01(\v2 .loom.player.v1.PlayerDataRecordR\x06record\"P\n" +
+	"\x06record\x18\x01 \x01(\v2 .loom.player.v1.PlayerDataRecordR\x06record\"R\n" +
+	"\x16PlayerDataQueryRequest\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n" +
+	"\vplayer_uuid\x18\x02 \x01(\tR\n" +
+	"playerUuid\"u\n" +
 	"\x14PlayerDataGetRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n" +
 	"\vplayer_uuid\x18\x02 \x01(\tR\n" +
-	"playerUuid\"m\n" +
+	"playerUuid\x12#\n" +
+	"\rsession_epoch\x18\x03 \x01(\x04R\fsessionEpoch\"m\n" +
 	"\x15PlayerDataGetResponse\x128\n" +
 	"\x06record\x18\x01 \x01(\v2 .loom.player.v1.PlayerDataRecordR\x06record\x12\x1a\n" +
-	"\bsnapshot\x18\x02 \x01(\fR\bsnapshot*\xe9\x01\n" +
+	"\bsnapshot\x18\x02 \x01(\fR\bsnapshot\"\x80\x02\n" +
+	"\x0fPlayerDataFence\x12\x16\n" +
+	"\x06reason\x18\x01 \x01(\tR\x06reason\x12'\n" +
+	"\x0fcurrent_version\x18\x02 \x01(\x04R\x0ecurrentVersion\x12\"\n" +
+	"\rowner_node_id\x18\x03 \x01(\tR\vownerNodeId\x12#\n" +
+	"\rsession_epoch\x18\x04 \x01(\x04R\fsessionEpoch\x128\n" +
+	"\x05state\x18\x05 \x01(\x0e2\".loom.player.v1.PlayerSessionStateR\x05state\x12)\n" +
+	"\x10expected_version\x18\x06 \x01(\x04R\x0fexpectedVersion*\xe9\x01\n" +
 	"\x12PlayerSessionState\x12$\n" +
 	" PLAYER_SESSION_STATE_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bPLAYER_SESSION_STATE_ACTIVE\x10\x01\x12 \n" +
@@ -1115,7 +1488,8 @@ const file_proto_loom_player_v1_player_proto_rawDesc = "" +
 	"\x17PlayerSessionJoinIntent\x12*\n" +
 	"&PLAYER_SESSION_JOIN_INTENT_UNSPECIFIED\x10\x00\x12'\n" +
 	"#PLAYER_SESSION_JOIN_INTENT_TRANSFER\x10\x01\x12$\n" +
-	" PLAYER_SESSION_JOIN_INTENT_LOGIN\x10\x022\xc3\b\n" +
+	" PLAYER_SESSION_JOIN_INTENT_LOGIN\x10\x022\xe7\n" +
+	"\n" +
 	"\x14PlayerSessionService\x12]\n" +
 	"\aAcquire\x12+.loom.player.v1.PlayerSessionAcquireRequest\x1a%.loom.player.v1.PlayerSessionResponse\x12Y\n" +
 	"\x05Query\x12).loom.player.v1.PlayerSessionQueryRequest\x1a%.loom.player.v1.PlayerSessionResponse\x12Y\n" +
@@ -1127,7 +1501,10 @@ const file_proto_loom_player_v1_player_proto_rawDesc = "" +
 	"\vPrepareJoin\x12..loom.player.v1.PlayerSessionTransitionRequest\x1a).loom.player.v1.PlayerSessionJoinResponse\x12e\n" +
 	"\fJoinComplete\x12..loom.player.v1.PlayerSessionTransitionRequest\x1a%.loom.player.v1.PlayerSessionResponse\x12\\\n" +
 	"\rPutPlayerData\x12$.loom.player.v1.PlayerDataPutRequest\x1a%.loom.player.v1.PlayerDataPutResponse\x12\\\n" +
-	"\rGetPlayerData\x12$.loom.player.v1.PlayerDataGetRequest\x1a%.loom.player.v1.PlayerDataGetResponseBV\n" +
+	"\rGetPlayerData\x12$.loom.player.v1.PlayerDataGetRequest\x1a%.loom.player.v1.PlayerDataGetResponse\x12[\n" +
+	"\x0fQueryPlayerData\x12&.loom.player.v1.PlayerDataQueryRequest\x1a .loom.player.v1.PlayerDataRecord\x12d\n" +
+	"\x15GetPreviousPlayerData\x12$.loom.player.v1.PlayerDataGetRequest\x1a%.loom.player.v1.PlayerDataGetResponse\x12_\n" +
+	"\bTakeover\x12,.loom.player.v1.PlayerSessionTakeoverRequest\x1a%.loom.player.v1.PlayerSessionResponseBV\n" +
 	"\x19mc.weavery.loom.player.v1P\x01Z7github.com/WeaveryMC/loom/proto/loom/player/v1;playerv1b\x06proto3"
 
 var (
@@ -1143,7 +1520,7 @@ func file_proto_loom_player_v1_player_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_loom_player_v1_player_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_proto_loom_player_v1_player_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_proto_loom_player_v1_player_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_proto_loom_player_v1_player_proto_goTypes = []any{
 	(PlayerSessionState)(0),                // 0: loom.player.v1.PlayerSessionState
 	(PlayerSessionJoinIntent)(0),           // 1: loom.player.v1.PlayerSessionJoinIntent
@@ -1155,46 +1532,56 @@ var file_proto_loom_player_v1_player_proto_goTypes = []any{
 	(*PlayerSessionTransitionRequest)(nil), // 7: loom.player.v1.PlayerSessionTransitionRequest
 	(*PlayerSessionResponse)(nil),          // 8: loom.player.v1.PlayerSessionResponse
 	(*PlayerSessionJoinResponse)(nil),      // 9: loom.player.v1.PlayerSessionJoinResponse
-	(*PlayerDataRecord)(nil),               // 10: loom.player.v1.PlayerDataRecord
-	(*PlayerDataPutRequest)(nil),           // 11: loom.player.v1.PlayerDataPutRequest
-	(*PlayerDataPutResponse)(nil),          // 12: loom.player.v1.PlayerDataPutResponse
-	(*PlayerDataGetRequest)(nil),           // 13: loom.player.v1.PlayerDataGetRequest
-	(*PlayerDataGetResponse)(nil),          // 14: loom.player.v1.PlayerDataGetResponse
+	(*PlayerSessionTakeoverRequest)(nil),   // 10: loom.player.v1.PlayerSessionTakeoverRequest
+	(*PlayerDataRecord)(nil),               // 11: loom.player.v1.PlayerDataRecord
+	(*PlayerDataPutRequest)(nil),           // 12: loom.player.v1.PlayerDataPutRequest
+	(*PlayerDataPutResponse)(nil),          // 13: loom.player.v1.PlayerDataPutResponse
+	(*PlayerDataQueryRequest)(nil),         // 14: loom.player.v1.PlayerDataQueryRequest
+	(*PlayerDataGetRequest)(nil),           // 15: loom.player.v1.PlayerDataGetRequest
+	(*PlayerDataGetResponse)(nil),          // 16: loom.player.v1.PlayerDataGetResponse
+	(*PlayerDataFence)(nil),                // 17: loom.player.v1.PlayerDataFence
 }
 var file_proto_loom_player_v1_player_proto_depIdxs = []int32{
 	0,  // 0: loom.player.v1.PlayerSession.state:type_name -> loom.player.v1.PlayerSessionState
 	1,  // 1: loom.player.v1.PlayerSessionTransitionRequest.join_intent:type_name -> loom.player.v1.PlayerSessionJoinIntent
 	2,  // 2: loom.player.v1.PlayerSessionResponse.session:type_name -> loom.player.v1.PlayerSession
 	2,  // 3: loom.player.v1.PlayerSessionJoinResponse.session:type_name -> loom.player.v1.PlayerSession
-	10, // 4: loom.player.v1.PlayerDataPutResponse.record:type_name -> loom.player.v1.PlayerDataRecord
-	10, // 5: loom.player.v1.PlayerDataGetResponse.record:type_name -> loom.player.v1.PlayerDataRecord
-	3,  // 6: loom.player.v1.PlayerSessionService.Acquire:input_type -> loom.player.v1.PlayerSessionAcquireRequest
-	4,  // 7: loom.player.v1.PlayerSessionService.Query:input_type -> loom.player.v1.PlayerSessionQueryRequest
-	5,  // 8: loom.player.v1.PlayerSessionService.Begin:input_type -> loom.player.v1.PlayerSessionBeginRequest
-	6,  // 9: loom.player.v1.PlayerSessionService.Seal:input_type -> loom.player.v1.PlayerSessionSealRequest
-	7,  // 10: loom.player.v1.PlayerSessionService.TargetReady:input_type -> loom.player.v1.PlayerSessionTransitionRequest
-	7,  // 11: loom.player.v1.PlayerSessionService.Commit:input_type -> loom.player.v1.PlayerSessionTransitionRequest
-	7,  // 12: loom.player.v1.PlayerSessionService.MarkTransferSent:input_type -> loom.player.v1.PlayerSessionTransitionRequest
-	7,  // 13: loom.player.v1.PlayerSessionService.PrepareJoin:input_type -> loom.player.v1.PlayerSessionTransitionRequest
-	7,  // 14: loom.player.v1.PlayerSessionService.JoinComplete:input_type -> loom.player.v1.PlayerSessionTransitionRequest
-	11, // 15: loom.player.v1.PlayerSessionService.PutPlayerData:input_type -> loom.player.v1.PlayerDataPutRequest
-	13, // 16: loom.player.v1.PlayerSessionService.GetPlayerData:input_type -> loom.player.v1.PlayerDataGetRequest
-	8,  // 17: loom.player.v1.PlayerSessionService.Acquire:output_type -> loom.player.v1.PlayerSessionResponse
-	8,  // 18: loom.player.v1.PlayerSessionService.Query:output_type -> loom.player.v1.PlayerSessionResponse
-	8,  // 19: loom.player.v1.PlayerSessionService.Begin:output_type -> loom.player.v1.PlayerSessionResponse
-	8,  // 20: loom.player.v1.PlayerSessionService.Seal:output_type -> loom.player.v1.PlayerSessionResponse
-	8,  // 21: loom.player.v1.PlayerSessionService.TargetReady:output_type -> loom.player.v1.PlayerSessionResponse
-	8,  // 22: loom.player.v1.PlayerSessionService.Commit:output_type -> loom.player.v1.PlayerSessionResponse
-	8,  // 23: loom.player.v1.PlayerSessionService.MarkTransferSent:output_type -> loom.player.v1.PlayerSessionResponse
-	9,  // 24: loom.player.v1.PlayerSessionService.PrepareJoin:output_type -> loom.player.v1.PlayerSessionJoinResponse
-	8,  // 25: loom.player.v1.PlayerSessionService.JoinComplete:output_type -> loom.player.v1.PlayerSessionResponse
-	12, // 26: loom.player.v1.PlayerSessionService.PutPlayerData:output_type -> loom.player.v1.PlayerDataPutResponse
-	14, // 27: loom.player.v1.PlayerSessionService.GetPlayerData:output_type -> loom.player.v1.PlayerDataGetResponse
-	17, // [17:28] is the sub-list for method output_type
-	6,  // [6:17] is the sub-list for method input_type
-	6,  // [6:6] is the sub-list for extension type_name
-	6,  // [6:6] is the sub-list for extension extendee
-	0,  // [0:6] is the sub-list for field type_name
+	11, // 4: loom.player.v1.PlayerDataPutResponse.record:type_name -> loom.player.v1.PlayerDataRecord
+	11, // 5: loom.player.v1.PlayerDataGetResponse.record:type_name -> loom.player.v1.PlayerDataRecord
+	0,  // 6: loom.player.v1.PlayerDataFence.state:type_name -> loom.player.v1.PlayerSessionState
+	3,  // 7: loom.player.v1.PlayerSessionService.Acquire:input_type -> loom.player.v1.PlayerSessionAcquireRequest
+	4,  // 8: loom.player.v1.PlayerSessionService.Query:input_type -> loom.player.v1.PlayerSessionQueryRequest
+	5,  // 9: loom.player.v1.PlayerSessionService.Begin:input_type -> loom.player.v1.PlayerSessionBeginRequest
+	6,  // 10: loom.player.v1.PlayerSessionService.Seal:input_type -> loom.player.v1.PlayerSessionSealRequest
+	7,  // 11: loom.player.v1.PlayerSessionService.TargetReady:input_type -> loom.player.v1.PlayerSessionTransitionRequest
+	7,  // 12: loom.player.v1.PlayerSessionService.Commit:input_type -> loom.player.v1.PlayerSessionTransitionRequest
+	7,  // 13: loom.player.v1.PlayerSessionService.MarkTransferSent:input_type -> loom.player.v1.PlayerSessionTransitionRequest
+	7,  // 14: loom.player.v1.PlayerSessionService.PrepareJoin:input_type -> loom.player.v1.PlayerSessionTransitionRequest
+	7,  // 15: loom.player.v1.PlayerSessionService.JoinComplete:input_type -> loom.player.v1.PlayerSessionTransitionRequest
+	12, // 16: loom.player.v1.PlayerSessionService.PutPlayerData:input_type -> loom.player.v1.PlayerDataPutRequest
+	15, // 17: loom.player.v1.PlayerSessionService.GetPlayerData:input_type -> loom.player.v1.PlayerDataGetRequest
+	14, // 18: loom.player.v1.PlayerSessionService.QueryPlayerData:input_type -> loom.player.v1.PlayerDataQueryRequest
+	15, // 19: loom.player.v1.PlayerSessionService.GetPreviousPlayerData:input_type -> loom.player.v1.PlayerDataGetRequest
+	10, // 20: loom.player.v1.PlayerSessionService.Takeover:input_type -> loom.player.v1.PlayerSessionTakeoverRequest
+	8,  // 21: loom.player.v1.PlayerSessionService.Acquire:output_type -> loom.player.v1.PlayerSessionResponse
+	8,  // 22: loom.player.v1.PlayerSessionService.Query:output_type -> loom.player.v1.PlayerSessionResponse
+	8,  // 23: loom.player.v1.PlayerSessionService.Begin:output_type -> loom.player.v1.PlayerSessionResponse
+	8,  // 24: loom.player.v1.PlayerSessionService.Seal:output_type -> loom.player.v1.PlayerSessionResponse
+	8,  // 25: loom.player.v1.PlayerSessionService.TargetReady:output_type -> loom.player.v1.PlayerSessionResponse
+	8,  // 26: loom.player.v1.PlayerSessionService.Commit:output_type -> loom.player.v1.PlayerSessionResponse
+	8,  // 27: loom.player.v1.PlayerSessionService.MarkTransferSent:output_type -> loom.player.v1.PlayerSessionResponse
+	9,  // 28: loom.player.v1.PlayerSessionService.PrepareJoin:output_type -> loom.player.v1.PlayerSessionJoinResponse
+	8,  // 29: loom.player.v1.PlayerSessionService.JoinComplete:output_type -> loom.player.v1.PlayerSessionResponse
+	13, // 30: loom.player.v1.PlayerSessionService.PutPlayerData:output_type -> loom.player.v1.PlayerDataPutResponse
+	16, // 31: loom.player.v1.PlayerSessionService.GetPlayerData:output_type -> loom.player.v1.PlayerDataGetResponse
+	11, // 32: loom.player.v1.PlayerSessionService.QueryPlayerData:output_type -> loom.player.v1.PlayerDataRecord
+	16, // 33: loom.player.v1.PlayerSessionService.GetPreviousPlayerData:output_type -> loom.player.v1.PlayerDataGetResponse
+	8,  // 34: loom.player.v1.PlayerSessionService.Takeover:output_type -> loom.player.v1.PlayerSessionResponse
+	21, // [21:35] is the sub-list for method output_type
+	7,  // [7:21] is the sub-list for method input_type
+	7,  // [7:7] is the sub-list for extension type_name
+	7,  // [7:7] is the sub-list for extension extendee
+	0,  // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_proto_loom_player_v1_player_proto_init() }
@@ -1208,7 +1595,7 @@ func file_proto_loom_player_v1_player_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_loom_player_v1_player_proto_rawDesc), len(file_proto_loom_player_v1_player_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   13,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -25,6 +25,16 @@ service PlayerSessionService {
   // failure. These calls do not move session ownership or Region leases.
   rpc PutPlayerData(PlayerDataPutRequest) returns (PlayerDataPutResponse);
   rpc GetPlayerData(PlayerDataGetRequest) returns (PlayerDataGetResponse);
+  // Metadata-only read used to discover the recorded player Region and version
+  // before an authority-verified takeover. It never returns snapshot bytes.
+  rpc QueryPlayerData(PlayerDataQueryRequest) returns (PlayerDataRecord);
+  // Returns the retained previous snapshot version for rollback or inspection.
+  rpc GetPreviousPlayerData(PlayerDataGetRequest) returns (PlayerDataGetResponse);
+  // Moves ACTIVE player-session ownership to an authority-verified node after a
+  // failover. The caller must present the player's recorded Region; the Region
+  // placement or lease authorizer must accept it. The previous owner's session
+  // epoch then becomes stale and its player-data writes are fenced.
+  rpc Takeover(PlayerSessionTakeoverRequest) returns (PlayerSessionResponse);
 }
 
 enum PlayerSessionState {
@@ -110,6 +120,17 @@ message PlayerSessionJoinResponse {
   bool restore_required = 3;
 }
 
+message PlayerSessionTakeoverRequest {
+  string node_id = 1;
+  string player_uuid = 2;
+  // The session epoch the caller observed. Takeover publishes this epoch + 1.
+  uint64 expected_session_epoch = 3;
+  // The player's recorded Region; it must match the latest PlayerDataRecord.
+  string region_world = 4;
+  int32 region_x = 5;
+  int32 region_z = 6;
+}
+
 message PlayerDataRecord {
   uint64 format_version = 1;
   string player_uuid = 2;
@@ -118,6 +139,17 @@ message PlayerDataRecord {
   string source_node_id = 4;
   string snapshot_checksum = 5;
   int64 snapshot_size = 6;
+  // The session owner and epoch that published this version.
+  string owner_node_id = 7;
+  uint64 session_epoch = 8;
+  // The retained previous version; zero/empty for version 1.
+  uint64 previous_version = 9;
+  string previous_checksum = 10;
+  // The player's Region when this version was published. Older writers may
+  // leave it empty; a takeover then fails closed.
+  string region_world = 11;
+  int32 region_x = 12;
+  int32 region_z = 13;
 }
 
 message PlayerDataPutRequest {
@@ -125,18 +157,48 @@ message PlayerDataPutRequest {
   string player_uuid = 2;
   bytes snapshot = 3;
   string snapshot_checksum = 4;
+  // The caller's current ACTIVE owner session epoch. The write is rejected when
+  // the caller no longer owns the session or this epoch is stale.
+  uint64 session_epoch = 5;
+  // The version the caller last observed, or 0 when no snapshot exists yet.
+  uint64 expected_version = 6;
+  // The player's Region at save time. Stored with the version so a later
+  // takeover can be fenced by Region placement or lease ownership.
+  string region_world = 7;
+  int32 region_x = 8;
+  int32 region_z = 9;
 }
 
 message PlayerDataPutResponse {
   PlayerDataRecord record = 1;
 }
 
+message PlayerDataQueryRequest {
+  string node_id = 1;
+  string player_uuid = 2;
+}
+
 message PlayerDataGetRequest {
   string node_id = 1;
   string player_uuid = 2;
+  // The caller's current ACTIVE owner session epoch.
+  uint64 session_epoch = 3;
 }
 
 message PlayerDataGetResponse {
   PlayerDataRecord record = 1;
   bytes snapshot = 2;
+}
+
+// Structured details attached to a FAILED_PRECONDITION or ABORTED player-data
+// error. Status.details contains one PlayerDataFence message.
+message PlayerDataFence {
+  // session_missing, session_not_active, not_owner, session_epoch_mismatch,
+  // version_conflict, or region_mismatch.
+  string reason = 1;
+  uint64 current_version = 2;
+  string owner_node_id = 3;
+  uint64 session_epoch = 4;
+  PlayerSessionState state = 5;
+  uint64 expected_version = 6;
 }
