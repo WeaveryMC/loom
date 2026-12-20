@@ -605,3 +605,56 @@ func TestEveryLoadValidatesPersistedRecord(t *testing.T) {
 		t.Fatalf("independent sessions.db missing: %v", err)
 	}
 }
+
+func TestPlayerDataReplicationVersionsAndPersists(t *testing.T) {
+	directory := t.TempDir()
+	store := openTestStore(t, directory)
+	ctx := context.Background()
+	first := []byte("player-data-v1")
+	second := []byte("player-data-v2")
+	if _, _, err := store.GetPlayerData(ctx, nodeA, testPlayer); !errors.Is(err, session.ErrNotFound) {
+		t.Fatalf("missing player data error = %v, want ErrNotFound", err)
+	}
+	if _, err := store.PutPlayerData(ctx, nodeA, testPlayer, first, "not-a-checksum"); !errors.Is(err, session.ErrInvalidRequest) {
+		t.Fatalf("bad checksum error = %v, want ErrInvalidRequest", err)
+	}
+	if _, err := store.PutPlayerData(ctx, "bad node", testPlayer, first, checksumOf(first)); !errors.Is(err, session.ErrInvalidRequest) {
+		t.Fatalf("bad node error = %v, want ErrInvalidRequest", err)
+	}
+	record, err := store.PutPlayerData(ctx, nodeA, testPlayer, first, checksumOf(first))
+	if err != nil {
+		t.Fatalf("PutPlayerData first: %v", err)
+	}
+	if record.Version != 1 || record.SourceNodeID != nodeA || record.SnapshotSize != int64(len(first)) {
+		t.Fatalf("unexpected first record: %+v", record)
+	}
+	record, err = store.PutPlayerData(ctx, nodeB, testPlayer, second, checksumOf(second))
+	if err != nil {
+		t.Fatalf("PutPlayerData second: %v", err)
+	}
+	if record.Version != 2 || record.SourceNodeID != nodeB {
+		t.Fatalf("unexpected second record: %+v", record)
+	}
+	gotRecord, snapshot, err := store.GetPlayerData(ctx, nodeC, testPlayer)
+	if err != nil {
+		t.Fatalf("GetPlayerData: %v", err)
+	}
+	if gotRecord.Version != 2 || !bytes.Equal(snapshot, second) {
+		t.Fatalf("unexpected replicated data: record=%+v snapshot=%q", gotRecord, snapshot)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened, err := session.Open(directory)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	afterRestart, afterSnapshot, err := reopened.GetPlayerData(ctx, nodeA, testPlayer)
+	if err != nil {
+		t.Fatalf("GetPlayerData after restart: %v", err)
+	}
+	if afterRestart.Version != 2 || !bytes.Equal(afterSnapshot, second) {
+		t.Fatalf("unexpected data after restart: record=%+v snapshot=%q", afterRestart, afterSnapshot)
+	}
+}

@@ -21,6 +21,10 @@ service PlayerSessionService {
   rpc MarkTransferSent(PlayerSessionTransitionRequest) returns (PlayerSessionResponse);
   rpc PrepareJoin(PlayerSessionTransitionRequest) returns (PlayerSessionJoinResponse);
   rpc JoinComplete(PlayerSessionTransitionRequest) returns (PlayerSessionResponse);
+  // Replicated latest player-data snapshots used for reconnect after a node
+  // failure. These calls do not move session ownership or Region leases.
+  rpc PutPlayerData(PlayerDataPutRequest) returns (PlayerDataPutResponse);
+  rpc GetPlayerData(PlayerDataGetRequest) returns (PlayerDataGetResponse);
 }
 
 enum PlayerSessionState {
@@ -104,4 +108,35 @@ message PlayerSessionJoinResponse {
   bytes snapshot = 2;
   // Remains true across same-target retries until JoinComplete succeeds.
   bool restore_required = 3;
+}
+
+message PlayerDataRecord {
+  uint64 format_version = 1;
+  string player_uuid = 2;
+  // Monotonic per-player replication version; each successful Put increments it.
+  uint64 version = 3;
+  string source_node_id = 4;
+  string snapshot_checksum = 5;
+  int64 snapshot_size = 6;
+}
+
+message PlayerDataPutRequest {
+  string node_id = 1;
+  string player_uuid = 2;
+  bytes snapshot = 3;
+  string snapshot_checksum = 4;
+}
+
+message PlayerDataPutResponse {
+  PlayerDataRecord record = 1;
+}
+
+message PlayerDataGetRequest {
+  string node_id = 1;
+  string player_uuid = 2;
+}
+
+message PlayerDataGetResponse {
+  PlayerDataRecord record = 1;
+  bytes snapshot = 2;
 }

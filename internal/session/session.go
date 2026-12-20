@@ -67,10 +67,24 @@ type Record struct {
 }
 
 var (
-	nodeIDPattern  = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
-	recordsBucket  = []byte("records")
-	snapshotBucket = []byte("snapshots")
+	nodeIDPattern            = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+	recordsBucket            = []byte("records")
+	snapshotBucket           = []byte("snapshots")
+	playerDataBucket         = []byte("player_data")
+	playerDataSnapshotBucket = []byte("player_data_snapshots")
 )
+
+// PlayerDataRecord is the latest replicated player snapshot metadata. It is
+// independent of the player-session handoff state machine so an active node
+// can publish progress before a failure and a takeover node can read it.
+type PlayerDataRecord struct {
+	FormatVersion    uint64 `json:"format_version"`
+	PlayerUUID       string `json:"player_uuid"`
+	Version          uint64 `json:"version"`
+	SourceNodeID     string `json:"source_node_id"`
+	SnapshotChecksum string `json:"snapshot_checksum"`
+	SnapshotSize     int64  `json:"snapshot_size"`
+}
 
 // Store owns one bbolt file. mu excludes Close from every transaction.
 type Store struct {
@@ -91,16 +105,136 @@ func Open(root string) (*Store, error) {
 		return nil, fmt.Errorf("open player session store: %w", err)
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
-		if _, err := tx.CreateBucketIfNotExists(recordsBucket); err != nil {
-			return err
+		for _, name := range [][]byte{recordsBucket, snapshotBucket, playerDataBucket, playerDataSnapshotBucket} {
+			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
+				return err
+			}
 		}
-		_, err := tx.CreateBucketIfNotExists(snapshotBucket)
-		return err
+		return nil
 	}); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("initialize player session store: %w", err)
 	}
 	return &Store{db: db}, nil
+}
+
+// PutPlayerData stores a complete latest player snapshot and increments its
+// monotonic replication version.
+func (store *Store) PutPlayerData(ctx context.Context, nodeID, playerUUID string, snapshot []byte, checksum string) (PlayerDataRecord, error) {
+	if err := validatePlayer(nodeID, playerUUID); err != nil {
+		return PlayerDataRecord{}, err
+	}
+	if len(snapshot) == 0 || len(snapshot) > MaxSnapshotBytes || !validLowerHex(checksum, 64) {
+		return PlayerDataRecord{}, ErrInvalidRequest
+	}
+	sum := sha256.Sum256(snapshot)
+	if hex.EncodeToString(sum[:]) != checksum {
+		return PlayerDataRecord{}, ErrInvalidRequest
+	}
+	var result PlayerDataRecord
+	err := store.withTx(ctx, true, func(tx *bolt.Tx) error {
+		key := []byte(playerUUID)
+		current, found, err := loadPlayerDataRecord(tx.Bucket(playerDataBucket), key)
+		if err != nil {
+			return err
+		}
+		version := uint64(1)
+		if found {
+			if current.Version == maxEpoch {
+				return ErrConflict
+			}
+			version = current.Version + 1
+		}
+		next := PlayerDataRecord{
+			FormatVersion: formatVersion, PlayerUUID: playerUUID, Version: version,
+			SourceNodeID: nodeID, SnapshotChecksum: checksum, SnapshotSize: int64(len(snapshot)),
+		}
+		if err := next.validate(); err != nil {
+			return err
+		}
+		if err := tx.Bucket(playerDataSnapshotBucket).Put(key, snapshot); err != nil {
+			return err
+		}
+		encoded, err := json.Marshal(next)
+		if err != nil {
+			return err
+		}
+		if err := tx.Bucket(playerDataBucket).Put(key, encoded); err != nil {
+			return err
+		}
+		result = next
+		return nil
+	})
+	if err != nil {
+		return PlayerDataRecord{}, err
+	}
+	return result, nil
+}
+
+// GetPlayerData returns the latest replicated player snapshot after verifying
+// its stored size and SHA-256 checksum.
+func (store *Store) GetPlayerData(ctx context.Context, nodeID, playerUUID string) (PlayerDataRecord, []byte, error) {
+	if err := validatePlayer(nodeID, playerUUID); err != nil {
+		return PlayerDataRecord{}, nil, err
+	}
+	var result PlayerDataRecord
+	var snapshot []byte
+	err := store.withTx(ctx, false, func(tx *bolt.Tx) error {
+		key := []byte(playerUUID)
+		current, found, err := loadPlayerDataRecord(tx.Bucket(playerDataBucket), key)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrNotFound
+		}
+		stored := tx.Bucket(playerDataSnapshotBucket).Get(key)
+		if stored == nil || int64(len(stored)) != current.SnapshotSize {
+			return errors.New("player data snapshot is missing or has the wrong size")
+		}
+		sum := sha256.Sum256(stored)
+		if hex.EncodeToString(sum[:]) != current.SnapshotChecksum {
+			return errors.New("player data snapshot checksum mismatch")
+		}
+		result = current
+		snapshot = bytes.Clone(stored)
+		return nil
+	})
+	if err != nil {
+		return PlayerDataRecord{}, nil, err
+	}
+	return result, snapshot, nil
+}
+
+func loadPlayerDataRecord(bucket *bolt.Bucket, key []byte) (PlayerDataRecord, bool, error) {
+	encoded := bucket.Get(key)
+	if encoded == nil {
+		return PlayerDataRecord{}, false, nil
+	}
+	var current PlayerDataRecord
+	if err := json.Unmarshal(encoded, &current); err != nil {
+		return PlayerDataRecord{}, false, fmt.Errorf("decode player data record: %w", err)
+	}
+	if current.PlayerUUID != string(key) {
+		return PlayerDataRecord{}, false, errors.New("player data record key mismatch")
+	}
+	if err := current.validate(); err != nil {
+		return PlayerDataRecord{}, false, err
+	}
+	return current, true, nil
+}
+
+func (record PlayerDataRecord) validate() error {
+	if record.FormatVersion != formatVersion || !validNodeID(record.SourceNodeID) ||
+		!validEpoch(record.Version) || !validLowerHex(record.SnapshotChecksum, 64) ||
+		record.SnapshotSize < 1 || record.SnapshotSize > MaxSnapshotBytes {
+		return errors.New("invalid player data record")
+	}
+	parsed, err := uuid.Parse(record.PlayerUUID)
+	if err != nil || parsed.String() != record.PlayerUUID {
+		return errors.New("invalid player data record UUID")
+	}
+	return nil
 }
 
 // Close waits for active transactions and is idempotent.
