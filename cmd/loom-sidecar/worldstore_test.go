@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"net"
 	"path/filepath"
 	"strconv"
@@ -285,6 +286,11 @@ func TestWorldStorePrimaryRestartProcesses(t *testing.T) {
 	if _, err := worldStoreB.CommitWorldData(ctx, withoutWorldDataLease); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("target committed world data without holding the anchor lease: %v", err)
 	}
+	if _, err := worldStoreB.ReadWorldHead(ctx, &worldstorev1.ReadWorldHeadRequest{
+		NodeId: nodeB, World: "minecraft:overworld", Epoch: anchorFirst.GetEpoch(),
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("target read world data without holding the anchor lease: %v", err)
+	}
 
 	// Do not release or shorten A's original grant. B may acquire only after
 	// the expiry persisted by the original primary has actually passed.
@@ -327,6 +333,14 @@ func TestWorldStorePrimaryRestartProcesses(t *testing.T) {
 	if _, err := worldStoreA.CommitWorldData(ctx, staleWorldData); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("old owner committed world data after failover: %v", err)
 	}
+	if _, err := worldStoreA.ReadWorldData(ctx, worldDataReadRequest); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("old owner read world data after failover: %v", err)
+	}
+	if _, err := worldStoreA.ReadWorldHead(ctx, &worldstorev1.ReadWorldHeadRequest{
+		NodeId: nodeA, World: "minecraft:overworld", Epoch: anchorFirst.GetEpoch(),
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("old owner read world head after failover: %v", err)
+	}
 	worldDataSecond := &worldstorev1.CommitWorldDataRequest{
 		NodeId: nodeB, World: "minecraft:overworld", Name: "level.dat", Epoch: anchorSecond.GetEpoch(),
 		OperationId: bytes.Repeat([]byte{0x22}, 16), PreviousSequence: 1, Payload: []byte("world level data v2"),
@@ -353,6 +367,48 @@ func TestWorldStorePrimaryRestartProcesses(t *testing.T) {
 		worldHead.GetEntries()[0].GetVersion() != 2 {
 		t.Fatalf("target world-data head: %v, %v", worldHead, err)
 	}
+	largeWorldData := &worldstorev1.CommitWorldDataRequest{
+		NodeId: nodeB, World: "minecraft:overworld", Name: "data/large.dat", Epoch: anchorSecond.GetEpoch(),
+		OperationId: bytes.Repeat([]byte{0x25}, 16), PreviousSequence: 0,
+		Payload: bytes.Repeat([]byte{0x5a}, 16<<20),
+	}
+	largeWorldDataReceipt, err := worldStoreB.CommitWorldData(ctx, largeWorldData)
+	if err != nil {
+		t.Fatalf("target 16 MiB world-data commit through sidecar/authority: %v", err)
+	}
+	requireWorldDataReceipt(t, largeWorldDataReceipt, largeWorldData, 1, 3)
+	readLargeWorldData := &worldstorev1.ReadWorldDataRequest{
+		NodeId: nodeB, World: "minecraft:overworld", Name: "data/large.dat", Epoch: anchorSecond.GetEpoch(),
+	}
+	storedLargeWorldData, err := worldStoreB.ReadWorldData(ctx, readLargeWorldData)
+	if err != nil || len(storedLargeWorldData.GetPayload()) != 16<<20 || storedLargeWorldData.GetPayload()[0] != 0x5a ||
+		storedLargeWorldData.GetPayload()[len(storedLargeWorldData.GetPayload())-1] != 0x5a {
+		t.Fatalf("target 16 MiB world-data read through sidecar/authority: len=%d err=%v", len(storedLargeWorldData.GetPayload()), err)
+	}
+	requireWorldDataReceipt(t, storedLargeWorldData.GetReceipt(), largeWorldData, 1, 3)
+
+	const largeHeadNames = 64
+	for index := 0; index < largeHeadNames; index++ {
+		operation := make([]byte, 16)
+		binary.BigEndian.PutUint32(operation, uint32(0x400+index))
+		request := &worldstorev1.CommitWorldDataRequest{
+			NodeId: nodeB, World: "minecraft:overworld",
+			Name:  "data/head-" + string(rune('a'+index/26)) + string(rune('a'+index%26)) + ".dat",
+			Epoch: anchorSecond.GetEpoch(), OperationId: operation, PreviousSequence: 0, Payload: []byte("head"),
+		}
+		if _, err := worldStoreB.CommitWorldData(ctx, request); err != nil {
+			t.Fatalf("target large-head world-data commit %d: %v", index, err)
+		}
+	}
+	largeHead, err := worldStoreB.ReadWorldHead(ctx, &worldstorev1.ReadWorldHeadRequest{
+		NodeId: nodeB, World: "minecraft:overworld", Epoch: anchorSecond.GetEpoch(),
+	})
+	if err != nil || len(largeHead.GetEntries()) != 2+largeHeadNames ||
+		largeHead.GetVersion() != uint64(3+largeHeadNames) {
+		t.Fatalf("target large world-data head: entries=%d version=%d err=%v",
+			len(largeHead.GetEntries()), largeHead.GetVersion(), err)
+	}
+
 	forgedWorldData := proto.Clone(worldDataSecond).(*worldstorev1.CommitWorldDataRequest)
 	forgedWorldData.NodeId = nodeA
 	forgedWorldData.OperationId = bytes.Repeat([]byte{0x23}, 16)

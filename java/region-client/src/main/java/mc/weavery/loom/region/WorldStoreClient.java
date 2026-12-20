@@ -326,6 +326,10 @@ public final class WorldStoreClient implements AutoCloseable {
             throw new IllegalStateException("invalid world-data world head response");
         }
         List<WorldDataNameHead> entries = new ArrayList<>(head.getEntriesCount());
+        Set<Long> entryVersions = new HashSet<>();
+        long maxEntryVersion = 0;
+        long maxEntryEpoch = 0;
+        String maxEntryWriter = "";
         String previousName = null;
         for (WorldDataHeadEntry entry : head.getEntriesList()) {
             if (entry == null) {
@@ -338,8 +342,15 @@ public final class WorldStoreClient implements AutoCloseable {
             previousName = entry.getName();
             if (entry.getSequence() <= 0 || entry.getVersion() <= 0 || entry.getVersion() > head.getVersion()
                     || entry.getWrittenEpoch() <= 0 || entry.getWrittenEpoch() > epoch
+                    || entry.getWrittenEpoch() > head.getWrittenEpoch()
+                    || !entryVersions.add(entry.getVersion())
                     || entry.getChecksum().size() != 32 || !NODE_ID.matcher(entry.getWriterNodeId()).matches()) {
                 throw new IllegalStateException("invalid world-data head entry");
+            }
+            if (entry.getVersion() > maxEntryVersion) {
+                maxEntryVersion = entry.getVersion();
+                maxEntryEpoch = entry.getWrittenEpoch();
+                maxEntryWriter = entry.getWriterNodeId();
             }
             entries.add(new WorldDataNameHead(entry.getName(), entry.getSequence(), entry.getVersion(),
                     entry.getWrittenEpoch(), entry.getWriterNodeId(), entry.getChecksum().toByteArray()));
@@ -351,6 +362,10 @@ public final class WorldStoreClient implements AutoCloseable {
         } else if (head.getVersion() <= 0 || head.getWrittenEpoch() <= 0
                 || !NODE_ID.matcher(head.getWriterNodeId()).matches()) {
             throw new IllegalStateException("non-empty world-data head is missing its revision or fence");
+        } else if (head.getVersion() != maxEntryVersion
+                || head.getWrittenEpoch() != maxEntryEpoch
+                || !head.getWriterNodeId().equals(maxEntryWriter)) {
+            throw new IllegalStateException("world-data head revision or fence disagrees with its newest entry");
         }
         return new WorldDataHead(head.getVersion(), head.getWrittenEpoch(), head.getWriterNodeId(), entries);
     }

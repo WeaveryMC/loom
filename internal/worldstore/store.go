@@ -63,7 +63,9 @@ const (
 	metaSchemaKey   = "schema"
 	metaInstanceKey = "instance"
 
-	schemaMagic = "loom.worldstore.schema.v1"
+	schemaMagicV1 = "loom.worldstore.schema.v1"
+	schemaMagicV2 = "loom.worldstore.schema.v2"
+	schemaMagic   = schemaMagicV2
 
 	entryDomain             = "loom/worldstore/entry/v1\x00"
 	regionDomain            = "loom/worldstore/region-index/v1\x00"
@@ -248,10 +250,11 @@ type Entry struct {
 // full-Region snapshots. All methods are safe for concurrent use; bbolt
 // serializes write transactions and reads observe committed snapshots.
 type Store struct {
-	mu     sync.RWMutex
-	db     *bolt.DB
-	id     [16]byte
-	closed bool
+	mu                 sync.RWMutex
+	db                 *bolt.DB
+	id                 [16]byte
+	worldDataRetention int
+	closed             bool
 }
 
 // Open opens or creates the store in dir. The database always lives at the fixed
@@ -264,15 +267,30 @@ type Store struct {
 // empty snapshot buckets after its history is verified. The bbolt exclusive lock
 // rejects a second opener.
 func Open(dir string) (*Store, error) {
-	return openStore(dir, true)
+	return openStore(dir, true, DefaultWorldDataRetentionEntries)
 }
 
 // OpenExisting never initializes a journal. A paired authority must use it on restart.
 func OpenExisting(dir string) (*Store, error) {
-	return openStore(dir, false)
+	return openStore(dir, false, DefaultWorldDataRetentionEntries)
 }
 
-func openStore(dir string, create bool) (*Store, error) {
+// OpenWithWorldDataRetention opens or creates the store with a bounded
+// per-(world,name) retention window for metadata entries and operation indexes.
+func OpenWithWorldDataRetention(dir string, retention int) (*Store, error) {
+	return openStore(dir, true, retention)
+}
+
+// OpenExistingWithWorldDataRetention reopens a store with the requested metadata
+// retention window. Already pruned entries are never recreated.
+func OpenExistingWithWorldDataRetention(dir string, retention int) (*Store, error) {
+	return openStore(dir, false, retention)
+}
+
+func openStore(dir string, create bool, retention int) (*Store, error) {
+	if err := validateWorldDataRetention(retention); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(dir) == "" {
 		return nil, invalidf("store directory is required")
 	}
@@ -342,7 +360,15 @@ func openStore(dir string, create bool) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{db: db, id: id}, nil
+	if err := ensureWorldDataMetadata(db, id); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := ensureSchemaVersion(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Store{db: db, id: id, worldDataRetention: retention}, nil
 }
 
 // Close releases the database and its exclusive lock. It is idempotent.
@@ -693,6 +719,10 @@ func initializeIfEmpty(db *bolt.DB) (bool, error) {
 		if err := meta.Put([]byte(metaInstanceKey), encodeInstance(id)); err != nil {
 			return fmt.Errorf("write instance ID: %w", err)
 		}
+		if err := meta.Put([]byte(metaWorldDataFeatureKey), encodeWorldDataFeature(id, worldDataFeature{
+			Format: worldDataFeatureFormat})); err != nil {
+			return fmt.Errorf("write world-data feature marker: %w", err)
+		}
 		return nil
 	})
 	if err != nil {
@@ -704,7 +734,11 @@ func initializeIfEmpty(db *bolt.DB) (bool, error) {
 func readIdentity(db *bolt.DB) ([16]byte, error) {
 	var id [16]byte
 	err := db.View(func(tx *bolt.Tx) error {
-		if err := validateBaseSchema(tx); err != nil {
+		schema, err := schemaMagicOf(tx)
+		if err != nil {
+			return err
+		}
+		if err := validateBaseBuckets(tx); err != nil {
 			return err
 		}
 		loaded, err := decodeInstance(tx.Bucket([]byte(bucketMeta)).Get([]byte(metaInstanceKey)))
@@ -712,7 +746,7 @@ func readIdentity(db *bolt.DB) ([16]byte, error) {
 			return err
 		}
 		id = loaded
-		return verifyJournal(tx, loaded)
+		return verifyJournal(tx, loaded, schema)
 	})
 	return id, err
 }
@@ -789,20 +823,63 @@ func ensureWorldDataBuckets(db *bolt.DB) error {
 	return nil
 }
 
-func validateBaseSchema(tx *bolt.Tx) error {
+func schemaMagicOf(tx *bolt.Tx) (string, error) {
 	meta := tx.Bucket([]byte(bucketMeta))
 	if meta == nil {
-		return corruptf("meta bucket is missing")
+		return "", corruptf("meta bucket is missing")
 	}
-	if !bytes.Equal(meta.Get([]byte(metaSchemaKey)), []byte(schemaMagic)) {
-		return corruptf("schema marker is missing or invalid")
+	raw := meta.Get([]byte(metaSchemaKey))
+	switch string(raw) {
+	case schemaMagicV1, schemaMagicV2:
+		return string(raw), nil
+	default:
+		return "", corruptf("schema marker is missing or invalid")
 	}
+}
+
+func validateBaseBuckets(tx *bolt.Tx) error {
 	for _, name := range []string{bucketRegions, bucketChunks, bucketEntries, bucketOperations} {
 		if tx.Bucket([]byte(name)) == nil {
 			return corruptf("bucket %q is missing", name)
 		}
 	}
 	return nil
+}
+
+// validateBaseSchema requires the current schema version for all operations
+// after Open has completed the v1 -> v2 upgrade.
+func validateBaseSchema(tx *bolt.Tx) error {
+	schema, err := schemaMagicOf(tx)
+	if err != nil {
+		return err
+	}
+	if schema != schemaMagicV2 {
+		return corruptf("schema marker is not at the supported current version")
+	}
+	return validateBaseBuckets(tx)
+}
+
+// ensureSchemaVersion upgrades a verified v1 journal to the current schema.
+// Older binaries require the v1 marker and therefore fail closed on a v2 store.
+func ensureSchemaVersion(db *bolt.DB) error {
+	return db.Update(func(tx *bolt.Tx) error {
+		meta := tx.Bucket([]byte(bucketMeta))
+		if meta == nil {
+			return corruptf("meta bucket is missing")
+		}
+		raw := meta.Get([]byte(metaSchemaKey))
+		switch string(raw) {
+		case schemaMagicV2:
+			return nil
+		case schemaMagicV1:
+			if err := meta.Put([]byte(metaSchemaKey), []byte(schemaMagicV2)); err != nil {
+				return fmt.Errorf("upgrade schema marker: %w", err)
+			}
+			return nil
+		default:
+			return corruptf("schema marker is missing or invalid")
+		}
+	})
 }
 
 func validateSchema(tx *bolt.Tx) error {

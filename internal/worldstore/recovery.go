@@ -137,7 +137,7 @@ func nextRegionEntry(chunks, snapshots *journalEntryCursor, id region.ID) (*jour
 // verifyJournal reconstructs the committed heads on restart before serving. It
 // merges chunk and snapshot entries into each Region's shared sequence and
 // retains at most one Region's chunk heads in memory, not the NBT payloads.
-func verifyJournal(tx *bolt.Tx, instance [16]byte) error {
+func verifyJournal(tx *bolt.Tx, instance [16]byte, schema string) error {
 	regions := tx.Bucket([]byte(bucketRegions))
 	chunks := tx.Bucket([]byte(bucketChunks))
 	entries := tx.Bucket([]byte(bucketEntries))
@@ -292,7 +292,7 @@ func verifyJournal(tx *bolt.Tx, instance [16]byte) error {
 			return corruptf("journal has orphaned %s records", index.name)
 		}
 	}
-	return verifyWorldData(tx, instance)
+	return verifyWorldData(tx, instance, schema)
 }
 
 func countBucketRecords(bucket *bolt.Bucket) (int, error) {
