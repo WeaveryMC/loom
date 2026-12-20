@@ -210,7 +210,7 @@ func (transport *libp2pTransport) maintainPrivateRelay(ctx context.Context, rela
 			transport.setPrivateRelay(relay, false)
 			attempts++
 			if attempts == 1 || attempts%10 == 0 {
-				log.Printf("loom relay reservation failed relay=%s attempt=%d err=%v", relay.ID, attempts, connected)
+				log.Printf("loom relay reservation failed relay=%s attempt=%d category=%s", relay.ID, attempts, relayFailureCategory(connected))
 			}
 			if !sleepContext(ctx, time.Second) {
 				return
@@ -218,9 +218,12 @@ func (transport *libp2pTransport) maintainPrivateRelay(ctx context.Context, rela
 			continue
 		}
 		attempts = 0
-		circuit := ma.StringCast(fmt.Sprintf("/p2p/%s/p2p-circuit", relay.ID))
-		log.Printf("loom relay reservation established relay=%s circuit=%s expires=%s",
-			relay.ID, relay.Addrs[0].Encapsulate(circuit), expiration.UTC().Format(time.RFC3339))
+		// Never log relay.Addrs or the full circuit multiaddr here: this path is
+		// only used for non-public static relays (loopback/private LAN), so the
+		// log must not disclose private addresses. The relay peer ID and
+		// failure category are sufficient to correlate reservations.
+		log.Printf("loom relay reservation established relay=%s classification=private-static expires=%s",
+			relay.ID, expiration.UTC().Format(time.RFC3339))
 		wait := 5 * time.Minute
 		if !expiration.IsZero() {
 			wait = time.Until(expiration) - 30*time.Second
@@ -232,6 +235,30 @@ func (transport *libp2pTransport) maintainPrivateRelay(ctx context.Context, rela
 			return
 		}
 	}
+}
+
+// relayFailureCategory reduces a connection/reservation error to a
+// non-address-bearing category for logs. Raw network errors can contain the
+// relay's private multiaddr, so they must never be formatted into logs.
+func relayFailureCategory(err error) string {
+	if err == nil {
+		return "none"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	var reservation circuitv2.ReservationError
+	if errors.As(err, &reservation) {
+		return "reservation_" + reservation.Status.String()
+	}
+	var netErr interface{ Timeout() bool }
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	return "connect_failed"
 }
 
 func sleepContext(ctx context.Context, duration time.Duration) bool {

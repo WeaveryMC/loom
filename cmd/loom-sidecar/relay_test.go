@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -148,6 +149,38 @@ func TestRelayedCoordinatorSidecarProcesses(t *testing.T) {
 		LeaseDurationMs: 30000,
 	}); err == nil {
 		t.Fatalf("relay ACL admitted node-b: %+v", leaseB)
+	}
+	coordinator.stop(t)
+	sidecarA.stop(t)
+	sidecarB.stop(t)
+	requireNoPrivateLog(t, "coordinator stderr", coordinator.stderr.String())
+	requireNoPrivateLog(t, "sidecar-a stderr", sidecarA.stderr.String())
+	requireNoPrivateLog(t, "sidecar-b stderr", sidecarB.stderr.String())
+	if !strings.Contains(sidecarA.stderr.String(), "authority timeout: 30s") {
+		t.Fatalf("sidecar-a stderr missing configured authority timeout: %q", sidecarA.stderr.String())
+	}
+	if strings.Contains(sidecarA.stderr.String(), "WARNING") {
+		t.Fatalf("sidecar-a unexpectedly warned about the 30s timeout: %q", sidecarA.stderr.String())
+	}
+}
+
+func requireNoPrivateLog(t *testing.T, label, text string) {
+	t.Helper()
+	for _, value := range []string{"/ip4/", "/ip6/", "/udp/", "/tcp/", "/dns4/", "/dns6/", "p2p-circuit"} {
+		if strings.Contains(text, value) {
+			t.Fatalf("%s leaked multiaddr component %q: %q", label, value, text)
+		}
+	}
+	patterns := []*regexp.Regexp{
+		regexp.MustCompile(`\b10\.\d+\.\d+\.\d+\b`),
+		regexp.MustCompile(`\b192\.168\.\d+\.\d+\b`),
+		regexp.MustCompile(`\b172\.(1[6-9]|2[0-9]|3[01])\.\d+\.\d+\b`),
+		regexp.MustCompile(`\b127\.\d+\.\d+\.\d+\b`),
+	}
+	for _, pattern := range patterns {
+		if pattern.MatchString(text) {
+			t.Fatalf("%s leaked private/loopback IPv4 (%s): %q", label, pattern.String(), text)
+		}
 	}
 }
 

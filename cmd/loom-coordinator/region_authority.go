@@ -187,7 +187,6 @@ func runRegionAuthority(arguments []string) error {
 		if err != nil {
 			return fmt.Errorf("wait for relay address: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "relay address: %s\n", relayAddress)
 	}
 	listener, err := authority.NewListener(node, members)
 	if err != nil {

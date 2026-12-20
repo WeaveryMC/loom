@@ -109,7 +109,6 @@ func run(arguments []string) error {
 			}
 			output["relay_address"] = relayAddress
 			output["listen_addresses"] = node.ListenAddresses()
-			fmt.Fprintf(os.Stderr, "relay address: %s\n", relayAddress)
 		}
 		if err := writeJSON(output); err != nil {
 			return err

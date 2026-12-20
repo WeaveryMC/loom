@@ -39,6 +39,18 @@ func (addresses *addressFlags) Set(value string) error {
 
 type workerFlags map[string]string
 
+const minRecommendedAuthorityTimeout = 15 * time.Second
+
+// authorityTimeoutWarning warns when the sidecar proxy timeout is shorter than
+// the typical JVM rpc-timeout-millis (15s in the M3 acceptance), which would
+// reintroduce the t30 5s-vs-15s DEADLINE mismatch.
+func authorityTimeoutWarning(timeout time.Duration) string {
+	if timeout >= minRecommendedAuthorityTimeout {
+		return ""
+	}
+	return fmt.Sprintf("WARNING: --authority-timeout %s is shorter than the typical JVM rpc-timeout-millis (15s in M3 acceptance); the sidecar may return DEADLINE_EXCEEDED before the JVM deadline", timeout)
+}
+
 func (workers workerFlags) String() string { return fmt.Sprint(map[string]string(workers)) }
 func (workers workerFlags) Set(value string) error {
 	id, peerID, ok := strings.Cut(value, "=")
@@ -106,6 +118,11 @@ func run(arguments []string) error {
 	} else if host != "127.0.0.1" && host != "::1" && host != "localhost" {
 		return errors.New("gRPC must bind to a loopback address in this version")
 	}
+	if *sharedAuthority != "" {
+		if warning := authorityTimeoutWarning(*authorityTimeout); warning != "" {
+			fmt.Fprintln(os.Stderr, warning)
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -128,7 +145,6 @@ func run(arguments []string) error {
 		if err != nil {
 			return fmt.Errorf("wait for relay address: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "relay address: %s\n", relayAddress)
 	}
 	service, err := sidecar.NewService(node)
 	if err != nil {

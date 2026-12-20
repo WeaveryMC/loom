@@ -1,10 +1,14 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -198,6 +202,11 @@ func TestStaticPrivateRelayAutoReservationAndRelayPath(t *testing.T) {
 	if !containsString(paths, "relay") {
 		t.Fatalf("expected a relay connection path, got %v", paths)
 	}
+	for _, path := range paths {
+		if path != "direct" && path != "relay" {
+			t.Fatalf("ConnectionPaths exposed a non-classified path %q", path)
+		}
+	}
 	stream, err := client.OpenStream(ctx, serverRelayAddress, "/loom/relay-poc/1.0.0")
 	if err != nil {
 		t.Fatalf("OpenStream over a limited relay connection: %v", err)
@@ -251,5 +260,122 @@ func TestStaticPrivateRelayReservationRequiresACL(t *testing.T) {
 		t.Fatalf("unauthorized peer obtained relay address %q", address)
 	} else if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("unauthorized relay wait error = %v, want DeadlineExceeded", err)
+	}
+}
+
+func captureStandardLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buffer bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&buffer)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	return &buffer
+}
+
+func requireNoPrivateAddressInLog(t *testing.T, label, text string) {
+	t.Helper()
+	for _, value := range []string{"/ip4/", "/ip6/", "/udp/", "/tcp/", "/dns4/", "/dns6/", "p2p-circuit"} {
+		if strings.Contains(text, value) {
+			t.Fatalf("%s log leaked multiaddr component %q: %q", label, value, text)
+		}
+	}
+	patterns := []*regexp.Regexp{
+		regexp.MustCompile(`\b10\.\d+\.\d+\.\d+\b`),
+		regexp.MustCompile(`\b192\.168\.\d+\.\d+\b`),
+		regexp.MustCompile(`\b172\.(1[6-9]|2[0-9]|3[01])\.\d+\.\d+\b`),
+		regexp.MustCompile(`\b127\.\d+\.\d+\.\d+\b`),
+	}
+	for _, pattern := range patterns {
+		if pattern.MatchString(text) {
+			t.Fatalf("%s log leaked private/loopback IPv4 (%s): %q", label, pattern.String(), text)
+		}
+	}
+}
+
+func TestPrivateRelayLogsRedactAddresses(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping local relay integration test in short mode")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	logs := captureStandardLog(t)
+	directory := t.TempDir()
+	relayKey := filepath.Join(directory, "relay.key")
+	serverKey := filepath.Join(directory, "server.key")
+	serverID := identityID(t, serverKey)
+	relayNode, err := NewLibp2p(ctx, Config{
+		IdentityPath:    relayKey,
+		ListenAddresses: []string{"/ip4/127.0.0.1/udp/0/quic-v1"},
+		ForcePublic:     true,
+		RelayService:    true,
+		AllowedPeers:    []string{serverID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relayNode.Close()
+	relayAddress := relayNode.ListenAddresses()[0]
+	server, err := NewLibp2p(ctx, Config{
+		IdentityPath:    serverKey,
+		ListenAddresses: []string{"/ip4/127.0.0.1/udp/0/quic-v1"},
+		StaticRelays:    []string{relayAddress},
+		ForcePrivate:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	waitCtx, waitCancel := context.WithTimeout(ctx, 3*time.Second)
+	if _, err := server.WaitForRelayAddress(waitCtx); err != nil {
+		waitCancel()
+		t.Fatalf("WaitForRelayAddress: %v", err)
+	}
+	waitCancel()
+	successLog := logs.String()
+	if !strings.Contains(successLog, "loom relay reservation established relay="+relayNode.NodeID()) {
+		t.Fatalf("missing redacted success log: %q", successLog)
+	}
+	if strings.Contains(successLog, relayAddress) || strings.Contains(successLog, "circuit=") {
+		t.Fatalf("success log leaked relay multiaddr/circuit: %q", successLog)
+	}
+	requireNoPrivateAddressInLog(t, "success", successLog)
+
+	// Failure path: a node not in the relay ACL can never reserve.
+	logs.Reset()
+	deniedKey := filepath.Join(directory, "denied.key")
+	denied, err := NewLibp2p(ctx, Config{
+		IdentityPath:    deniedKey,
+		ListenAddresses: []string{"/ip4/127.0.0.1/udp/0/quic-v1"},
+		StaticRelays:    []string{relayAddress},
+		ForcePrivate:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer denied.Close()
+	failCtx, failCancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	if address, err := denied.WaitForRelayAddress(failCtx); err == nil {
+		failCancel()
+		t.Fatalf("denied peer obtained relay address %q", address)
+	}
+	failCancel()
+	failLog := logs.String()
+	if !strings.Contains(failLog, "loom relay reservation failed relay="+relayNode.NodeID()) {
+		t.Fatalf("missing redacted failure log: %q", failLog)
+	}
+	if !strings.Contains(failLog, "category=") || strings.Contains(failLog, "err=") {
+		t.Fatalf("failure log is not category-redacted: %q", failLog)
+	}
+	requireNoPrivateAddressInLog(t, "failure", failLog)
+	if err := denied.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := errors.New("dial /ip4/10.11.12.13/udp/44001/quic-v1 failed")
+	if category := relayFailureCategory(raw); category != "connect_failed" || strings.Contains(category, "10.") {
+		t.Fatalf("relayFailureCategory leaked or misclassified: %q", category)
+	}
+	if category := relayFailureCategory(context.DeadlineExceeded); category != "timeout" {
+		t.Fatalf("deadline category = %q, want timeout", category)
 	}
 }

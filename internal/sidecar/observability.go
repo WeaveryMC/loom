@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,6 +19,10 @@ import (
 // the sidecar does not abort a still-relevant authority call before the JVM
 // client boundary; 30s matches the other sidecar peer timeouts.
 const DefaultAuthorityTimeout = 30 * time.Second
+
+// observationLogInterval rate-limits repeated failure/slow logs per
+// event+operation while counters keep counting every call.
+const observationLogInterval = time.Second
 
 // ProxyOption configures a sidecar -> coordinator proxy. Existing callers that
 // pass no options keep the default 30s timeout and no observer.
@@ -66,6 +71,9 @@ type UpstreamObserver struct {
 	connectionPaths func() []string
 	logf            func(string, ...any)
 	slowThreshold   time.Duration
+	logMu           sync.Mutex
+	lastLog         map[string]time.Time
+	suppressed      uint64
 
 	calls            atomic.Uint64
 	failures         atomic.Uint64
@@ -96,6 +104,7 @@ func NewUpstreamObserver(nodeID string, timeout time.Duration, paths func() []st
 	}
 	return &UpstreamObserver{
 		nodeID: nodeID, timeout: timeout, connectionPaths: paths, logf: logf, slowThreshold: threshold,
+		lastLog: make(map[string]time.Time),
 	}
 }
 
@@ -112,9 +121,13 @@ func (observer *UpstreamObserver) Timeout() time.Duration {
 // counters and the current connection path(s). Routine protocol rejections
 // (for example FAILED_PRECONDITION/ABORTED fencing errors) are counted as
 // failures but not logged to avoid noisy sidecar logs.
-func (observer *UpstreamObserver) Observe(operation string, started time.Time, err error) {
+func (observer *UpstreamObserver) Observe(operation string, started time.Time, err error, deadlineSource ...string) {
 	if observer == nil {
 		return
+	}
+	source := "configured"
+	if len(deadlineSource) > 0 && deadlineSource[0] != "" {
+		source = deadlineSource[0]
 	}
 	duration := time.Since(started)
 	observer.recordDuration(duration)
@@ -139,13 +152,13 @@ func (observer *UpstreamObserver) Observe(operation string, started time.Time, e
 			event = "timeout"
 		}
 		if abnormalAuthorityCode(code) {
-			observer.emit(event, operation, code, duration)
+			observer.emit(event, operation, code, duration, source)
 		}
 		return
 	}
 	if duration >= observer.slowThreshold {
 		observer.slow.Add(1)
-		observer.emit("slow", operation, codes.OK, duration)
+		observer.emit("slow", operation, codes.OK, duration, source)
 	}
 }
 
@@ -169,28 +182,47 @@ func abnormalAuthorityCode(code codes.Code) bool {
 	}
 }
 
-func (observer *UpstreamObserver) emit(event, operation string, code codes.Code, duration time.Duration) {
+func (observer *UpstreamObserver) emit(event, operation string, code codes.Code, duration time.Duration, deadlineSource string) {
+	now := time.Now()
+	key := event + "|" + operation
+	observer.logMu.Lock()
+	if last, ok := observer.lastLog[key]; ok && now.Sub(last) < observationLogInterval {
+		observer.suppressed++
+		observer.logMu.Unlock()
+		return
+	}
+	observer.lastLog[key] = now
+	suppressed := observer.suppressed
+	observer.logMu.Unlock()
 	paths := observer.connectionPaths()
 	pathText := strings.Join(paths, ",")
 	if pathText == "" {
 		pathText = "none"
 	}
-	observer.logf("LOOM_SIDECAR_AUTHORITY event=%s operation=%s node=%s code=%s duration_ms=%d timeout_ms=%d paths=%s calls=%d failures=%d timeouts=%d unavailable=%d slow=%d max_ms=%d",
+	observer.logf("LOOM_SIDECAR_AUTHORITY event=%s operation=%s node=%s code=%s duration_ms=%d timeout_ms=%d deadline_source=%s paths=%s calls=%d failures=%d timeouts=%d unavailable=%d slow=%d max_ms=%d suppressed=%d",
 		event, operation, observer.nodeID, code.String(), duration.Milliseconds(), observer.timeout.Milliseconds(),
-		pathText, observer.calls.Load(), observer.failures.Load(), observer.timeouts.Load(),
-		observer.unavailable.Load(), observer.slow.Load(), time.Duration(observer.maxDurationNanos.Load()).Milliseconds())
+		deadlineSource, pathText, observer.calls.Load(), observer.failures.Load(), observer.timeouts.Load(),
+		observer.unavailable.Load(), observer.slow.Load(), time.Duration(observer.maxDurationNanos.Load()).Milliseconds(), suppressed)
 }
 
 // callUpstream applies the configured timeout and records observability around
 // one proxy RPC.
 func callUpstream[R any](ctx context.Context, timeout time.Duration, observer *UpstreamObserver, operation string, call func(context.Context) (R, error)) (R, error) {
 	started := time.Now()
+	deadlineSource := "configured"
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining <= timeout {
+			// The JVM/gRPC request deadline is earlier than the configured
+			// sidecar timeout; context.WithTimeout keeps the parent deadline.
+			deadlineSource = "parent_deadline"
+		}
+	}
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 	result, err := call(ctx)
-	observer.Observe(operation, started, err)
+	observer.Observe(operation, started, err, deadlineSource)
 	return result, err
 }
