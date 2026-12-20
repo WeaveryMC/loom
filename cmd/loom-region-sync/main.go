@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/WeaveryMC/loom/internal/region"
 	"github.com/WeaveryMC/loom/internal/subscription"
@@ -52,6 +53,7 @@ func run(arguments []string) error {
 	sequence := flags.Uint64("sequence", 0, "sequence to start after")
 	key := flags.String("key", "", "chunk key")
 	holePunch := flags.Bool("hole-punch", false, "enable DCUtR hole punching")
+	waitForRelay := flags.Duration("wait-for-relay", 30*time.Second, "maximum time to wait for the first relay address in serve when --relay is set; 0 skips waiting")
 	var listen addressFlags
 	var relays addressFlags
 	flags.Var(&listen, "listen", "multiaddress to listen on; repeat for multiple addresses")
@@ -61,6 +63,9 @@ func run(arguments []string) error {
 	}
 	if *nodeID == "" || *regionText == "" {
 		return errors.New("--node-id and --region are required")
+	}
+	if *waitForRelay < 0 {
+		return errors.New("--wait-for-relay cannot be negative")
 	}
 	id, err := parseRegion(*regionText)
 	if err != nil {
@@ -94,7 +99,19 @@ func run(arguments []string) error {
 		node.SetStreamHandler(regionsync.Protocol, server.Handle)
 		subscriptionServer := &subscription.Server{Worker: worker}
 		node.SetStreamHandler(subscription.Protocol, subscriptionServer.Handle)
-		if err := writeJSON(map[string]any{"node_id": node.NodeID(), "listen_addresses": node.ListenAddresses()}); err != nil {
+		output := map[string]any{"node_id": node.NodeID(), "listen_addresses": node.ListenAddresses()}
+		if len(relays) > 0 && *waitForRelay > 0 {
+			waitCtx, cancel := context.WithTimeout(ctx, *waitForRelay)
+			relayAddress, err := node.WaitForRelayAddress(waitCtx)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("wait for relay address: %w", err)
+			}
+			output["relay_address"] = relayAddress
+			output["listen_addresses"] = node.ListenAddresses()
+			fmt.Fprintf(os.Stderr, "relay address: %s\n", relayAddress)
+		}
+		if err := writeJSON(output); err != nil {
 			return err
 		}
 		<-ctx.Done()

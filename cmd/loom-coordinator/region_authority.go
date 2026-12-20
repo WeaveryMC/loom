@@ -90,10 +90,13 @@ func runRegionAuthority(arguments []string) error {
 	journalRoot := flags.String("world-store", "", "separate local directory for the experimental chunk journal")
 	coordinatorMetadata := flags.String("coordinator-metadata", "", "coordinator metadata path used to enforce Region placements (required with --player-session-store)")
 	identity := flags.String("identity", ".loom/region-authority.key", "libp2p identity key path")
-	var listen, advertise multiaddrs
+	holePunch := flags.Bool("hole-punch", false, "enable DCUtR hole punching")
+	waitForRelay := flags.Duration("wait-for-relay", 30*time.Second, "maximum time to wait for the first relay address when --relay is set; 0 skips waiting")
+	var listen, advertise, relays multiaddrs
 	workers := make(workerFlags)
 	flags.Var(&listen, "listen", "libp2p listen multiaddress; default is loopback QUIC on an ephemeral port")
 	flags.Var(&advertise, "advertise", "libp2p advertised multiaddress; repeat for multiple addresses")
+	flags.Var(&relays, "relay", "static relay multiaddress; repeat for multiple relays")
 	flags.Var(workers, "allow-worker", "authorized node-id=peer-id mapping; repeat per worker")
 	if err := flags.Parse(arguments); err != nil {
 		return err
@@ -103,6 +106,9 @@ func runRegionAuthority(arguments []string) error {
 	}
 	if err := validatePlayerSessionMetadata(*playerSessionRoot, *coordinatorMetadata); err != nil {
 		return err
+	}
+	if *waitForRelay < 0 {
+		return errors.New("--wait-for-relay cannot be negative")
 	}
 	members, err := authority.NewMembership(workers)
 	if err != nil {
@@ -167,11 +173,22 @@ func runRegionAuthority(arguments []string) error {
 	defer stop()
 	node, err := transport.NewLibp2p(ctx, transport.Config{
 		IdentityPath: *identity, ListenAddresses: listen, AdvertiseAddresses: advertise,
+		StaticRelays: relays, ForcePrivate: len(relays) > 0, EnableHolePunching: *holePunch,
 	})
 	if err != nil {
 		return err
 	}
 	defer node.Close()
+	relayAddress := ""
+	if len(relays) > 0 && *waitForRelay > 0 {
+		waitCtx, cancel := context.WithTimeout(ctx, *waitForRelay)
+		relayAddress, err = node.WaitForRelayAddress(waitCtx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("wait for relay address: %w", err)
+		}
+		fmt.Fprintf(os.Stderr, "relay address: %s\n", relayAddress)
+	}
 	listener, err := authority.NewListener(node, members)
 	if err != nil {
 		return err
@@ -216,7 +233,8 @@ func runRegionAuthority(arguments []string) error {
 	info := struct {
 		NodeID          string   `json:"node_id"`
 		ListenAddresses []string `json:"listen_addresses"`
-	}{node.NodeID(), node.ListenAddresses()}
+		RelayAddress    string   `json:"relay_address,omitempty"`
+	}{node.NodeID(), node.ListenAddresses(), relayAddress}
 	if err := writeJSON(info); err != nil {
 		return err
 	}

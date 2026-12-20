@@ -78,6 +78,13 @@ func TestRunRegionAuthorityRequiresMetadataForPlayerSessions(t *testing.T) {
 	}
 }
 
+func TestRunRegionAuthorityRejectsNegativeRelayWait(t *testing.T) {
+	err := runRegionAuthority([]string{"--store", t.TempDir(), "--wait-for-relay", "-1s"})
+	if err == nil || !strings.Contains(err.Error(), "--wait-for-relay") {
+		t.Fatalf("runRegionAuthority with a negative relay wait error = %v, want flag validation error", err)
+	}
+}
+
 type coordinatorTestNodes struct {
 	coordinator transport.Transport
 	nodeA       transport.Transport
