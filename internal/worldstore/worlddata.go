@@ -17,6 +17,12 @@ const (
 	// MaxWorldDataBytes is the largest accepted world metadata payload.
 	MaxWorldDataBytes     = 16 << 20
 	maxWorldDataNameBytes = 256
+	// DefaultWorldDataRetentionEntries is the number of retained metadata
+	// entries per (world,name) on a normal Open. Older entries and their
+	// operation indexes are pruned by the next commit for that name.
+	DefaultWorldDataRetentionEntries = 8
+	// MaxWorldDataRetentionEntries bounds the configurable retention window.
+	MaxWorldDataRetentionEntries = 1024
 )
 
 // WorldDataWrite requests one append for a (world, name) metadata record.
@@ -96,6 +102,19 @@ type WorldHead struct {
 	Writer       string
 	Entries      []WorldDataHead
 }
+
+// ValidateWorldDataRetention validates the per-(world,name) retention window.
+func ValidateWorldDataRetention(retention int) error { return validateWorldDataRetention(retention) }
+
+func validateWorldDataRetention(retention int) error {
+	if retention < 1 || retention > MaxWorldDataRetentionEntries {
+		return invalidf("world-data retention must be 1..%d entries", MaxWorldDataRetentionEntries)
+	}
+	return nil
+}
+
+// WorldDataRetention returns the configured per-(world,name) entry retention.
+func (store *Store) WorldDataRetention() int { return store.worldDataRetention }
 
 // ValidateWorldDataWorld validates a world identifier used by the metadata journal.
 func ValidateWorldDataWorld(world string) error { return validateWorldDataWorld(world) }
@@ -190,10 +209,24 @@ func (store *Store) appendWorldDataTx(tx *bolt.Tx, write WorldDataWrite) (WorldD
 	if err := validateSchema(tx); err != nil {
 		return WorldDataReceipt{}, err
 	}
+	if err := validateWorldDataRetention(store.worldDataRetention); err != nil {
+		return WorldDataReceipt{}, err
+	}
+	meta := tx.Bucket([]byte(bucketMeta))
+	if meta == nil {
+		return WorldDataReceipt{}, corruptf("meta bucket is missing")
+	}
 	entries := tx.Bucket([]byte(bucketWorldDataEntries))
 	heads := tx.Bucket([]byte(bucketWorldDataHeads))
 	operations := tx.Bucket([]byte(bucketWorldDataOperations))
 	worlds := tx.Bucket([]byte(bucketWorldDataWorlds))
+	feature, featureExists, err := loadWorldDataFeature(meta, store.id)
+	if err != nil {
+		return WorldDataReceipt{}, err
+	}
+	if !featureExists {
+		return WorldDataReceipt{}, corruptf("world-data feature marker is missing")
+	}
 	operationKey := encodeWorldDataOperationKey(write.World, write.Writer, write.OperationID)
 	if raw := operations.Get(operationKey); raw != nil {
 		name, sequence, err := decodeWorldDataOperation(store.id, operationKey, raw)
@@ -230,6 +263,13 @@ func (store *Store) appendWorldDataTx(tx *bolt.Tx, write WorldDataWrite) (WorldD
 	if err != nil {
 		return WorldDataReceipt{}, err
 	}
+	manifest, manifestExists, err := loadWorldDataManifest(meta, store.id, write.World)
+	if err != nil {
+		return WorldDataReceipt{}, err
+	}
+	if worldExists != manifestExists {
+		return WorldDataReceipt{}, corruptf("world-data manifest and world index disagree for %s", write.World)
+	}
 	headSequence, headExists, err := loadWorldDataHead(heads, store.id, write.World, write.Name)
 	if err != nil {
 		return WorldDataReceipt{}, err
@@ -261,6 +301,14 @@ func (store *Store) appendWorldDataTx(tx *bolt.Tx, write WorldDataWrite) (WorldD
 	}
 	sequence := headSequence + 1
 	version := worldIndex.Version + 1
+	pruned, err := pruneWorldDataEntriesTx(tx, store.id, write.World, write.Name, sequence,
+		store.worldDataRetention)
+	if err != nil {
+		return WorldDataReceipt{}, err
+	}
+	if manifest.EntryCount < uint64(pruned) || feature.EntryCount < uint64(pruned) {
+		return WorldDataReceipt{}, corruptf("world-data retention counters are behind pruned entries")
+	}
 	entryKey := encodeWorldDataEntryKey(write.World, write.Name, sequence)
 	if entries.Get(entryKey) != nil {
 		return WorldDataReceipt{}, corruptf("world-data sequence %d is already occupied for %s/%s", sequence, write.World, write.Name)
@@ -288,6 +336,28 @@ func (store *Store) appendWorldDataTx(tx *bolt.Tx, write WorldDataWrite) (WorldD
 	}
 	if err := operations.Put(operationKey, encodeWorldDataOperation(store.id, operationKey, write.Name, sequence)); err != nil {
 		return WorldDataReceipt{}, fmt.Errorf("update world-data operation index: %w", err)
+	}
+	updatedManifest := worldDataManifest{
+		Version: version, EntryCount: manifest.EntryCount + 1 - uint64(pruned),
+		NameCount: manifest.NameCount,
+	}
+	if !headExists {
+		updatedManifest.NameCount++
+	}
+	manifestKey := worldDataManifestKey(write.World)
+	if err := meta.Put(manifestKey, encodeWorldDataManifest(store.id, manifestKey, updatedManifest)); err != nil {
+		return WorldDataReceipt{}, fmt.Errorf("update world-data manifest: %w", err)
+	}
+	updatedFeature := worldDataFeature{
+		Format:     worldDataFeatureFormat,
+		EntryCount: feature.EntryCount + 1 - uint64(pruned),
+		WorldCount: feature.WorldCount,
+	}
+	if !worldExists {
+		updatedFeature.WorldCount++
+	}
+	if err := meta.Put([]byte(metaWorldDataFeatureKey), encodeWorldDataFeature(store.id, updatedFeature)); err != nil {
+		return WorldDataReceipt{}, fmt.Errorf("update world-data feature marker: %w", err)
 	}
 	return receipt, nil
 }
@@ -436,6 +506,97 @@ func (store *Store) ReadWorldHead(ctx context.Context, world string, authorize f
 		return WorldHead{}, err
 	}
 	return head, nil
+}
+
+func loadWorldDataFeature(meta *bolt.Bucket, instance [16]byte) (worldDataFeature, bool, error) {
+	if meta == nil {
+		return worldDataFeature{}, false, corruptf("meta bucket is missing")
+	}
+	raw := meta.Get([]byte(metaWorldDataFeatureKey))
+	if raw == nil {
+		return worldDataFeature{}, false, nil
+	}
+	feature, err := decodeWorldDataFeature(instance, raw)
+	if err != nil {
+		return worldDataFeature{}, false, err
+	}
+	return feature, true, nil
+}
+
+func loadWorldDataManifest(meta *bolt.Bucket, instance [16]byte, world string) (worldDataManifest, bool, error) {
+	if meta == nil {
+		return worldDataManifest{}, false, corruptf("meta bucket is missing")
+	}
+	key := worldDataManifestKey(world)
+	raw := meta.Get(key)
+	if raw == nil {
+		return worldDataManifest{}, false, nil
+	}
+	manifest, err := decodeWorldDataManifest(instance, key, raw)
+	if err != nil {
+		return worldDataManifest{}, false, err
+	}
+	return manifest, true, nil
+}
+
+// pruneWorldDataEntriesTx deletes entries older than the per-name retention
+// window and their operation indexes. The new sequence is the one about to be
+// committed; the latest entry of the name is always retained. Operation
+// idempotency is guaranteed only for operations still inside the window.
+func pruneWorldDataEntriesTx(tx *bolt.Tx, instance [16]byte, world, name string, newSequence uint64, retention int) (int, error) {
+	if err := validateWorldDataRetention(retention); err != nil {
+		return 0, err
+	}
+	if newSequence <= uint64(retention) {
+		return 0, nil
+	}
+	cutoff := newSequence - uint64(retention)
+	entries := tx.Bucket([]byte(bucketWorldDataEntries))
+	operations := tx.Bucket([]byte(bucketWorldDataOperations))
+	if entries == nil || operations == nil {
+		return 0, corruptf("world-data buckets are missing")
+	}
+	type doomed struct {
+		entryKey     []byte
+		operationKey []byte
+	}
+	var remove []doomed
+	worldKey := encodeWorldDataWorldKey(world)
+	cursor := entries.Cursor()
+	for key, raw := cursor.Seek(worldKey); key != nil && bytes.HasPrefix(key, worldKey); key, raw = cursor.Next() {
+		if raw == nil {
+			return 0, corruptf("world-data entry bucket contains a nested bucket")
+		}
+		keyWorld, keyName, sequence, err := decodeWorldDataEntryKey(key)
+		if err != nil {
+			return 0, err
+		}
+		if keyWorld != world {
+			return 0, corruptf("world-data entry key points outside world %s", world)
+		}
+		if keyName != name || sequence > cutoff {
+			continue
+		}
+		entry, err := decodeWorldDataEntry(instance, world, name, sequence, raw)
+		if err != nil {
+			return 0, err
+		}
+		operationKey := encodeWorldDataOperationKey(world, entry.Write.Writer, entry.Write.OperationID)
+		indexedName, indexedSequence, err := decodeWorldDataOperation(instance, operationKey, operations.Get(operationKey))
+		if err != nil || indexedName != name || indexedSequence != sequence {
+			return 0, corruptf("world-data operation index disagrees with pruned entry %s/%s sequence %d", world, name, sequence)
+		}
+		remove = append(remove, doomed{entryKey: bytes.Clone(key), operationKey: operationKey})
+	}
+	for _, item := range remove {
+		if err := entries.Delete(item.entryKey); err != nil {
+			return 0, fmt.Errorf("prune world-data entry: %w", err)
+		}
+		if err := operations.Delete(item.operationKey); err != nil {
+			return 0, fmt.Errorf("prune world-data operation: %w", err)
+		}
+	}
+	return len(remove), nil
 }
 
 func loadWorldDataHead(bucket *bolt.Bucket, instance [16]byte, world, name string) (uint64, bool, error) {

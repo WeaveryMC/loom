@@ -164,6 +164,91 @@ func decodeWorldDataWorld(instance [16]byte, worldKey, raw []byte) (worldDataWor
 	return index, nil
 }
 
+const (
+	metaWorldDataFeatureKey     = "world-data-feature"
+	metaWorldDataManifestPrefix = "world-data-manifest\x00"
+	worldDataFeatureFormat      = 1
+	worldDataFeatureDomain      = "loom/worldstore/world-data-feature/v1\x00"
+	worldDataManifestDomain     = "loom/worldstore/world-data-manifest/v1\x00"
+)
+
+type worldDataFeature struct {
+	Format     uint64
+	EntryCount uint64
+	WorldCount uint64
+}
+
+type worldDataManifest struct {
+	Version    uint64
+	EntryCount uint64
+	NameCount  uint64
+}
+
+func worldDataManifestKey(world string) []byte {
+	key := make([]byte, 0, len(metaWorldDataManifestPrefix)+len(world))
+	key = append(key, metaWorldDataManifestPrefix...)
+	return append(key, world...)
+}
+
+func decodeWorldDataManifestKey(key []byte) (string, error) {
+	if !bytes.HasPrefix(key, []byte(metaWorldDataManifestPrefix)) {
+		return "", corruptf("invalid world-data manifest key")
+	}
+	world := string(key[len(metaWorldDataManifestPrefix):])
+	if err := validateWorldDataWorld(world); err != nil {
+		return "", corruptf("invalid world in world-data manifest key")
+	}
+	return world, nil
+}
+
+func encodeWorldDataFeature(instance [16]byte, feature worldDataFeature) []byte {
+	body := make([]byte, 0, 24+sha256.Size)
+	body = binary.BigEndian.AppendUint64(body, feature.Format)
+	body = binary.BigEndian.AppendUint64(body, feature.EntryCount)
+	body = binary.BigEndian.AppendUint64(body, feature.WorldCount)
+	return withDigest(instance, worldDataFeatureDomain, []byte(metaWorldDataFeatureKey), body)
+}
+
+func decodeWorldDataFeature(instance [16]byte, raw []byte) (worldDataFeature, error) {
+	if len(raw) != 24+sha256.Size || !hasDigest(instance, worldDataFeatureDomain, []byte(metaWorldDataFeatureKey), raw) {
+		return worldDataFeature{}, corruptf("world-data feature marker checksum mismatch or truncation")
+	}
+	feature := worldDataFeature{
+		Format:     binary.BigEndian.Uint64(raw[:8]),
+		EntryCount: binary.BigEndian.Uint64(raw[8:16]),
+		WorldCount: binary.BigEndian.Uint64(raw[16:24]),
+	}
+	if feature.Format != worldDataFeatureFormat || feature.EntryCount > math.MaxInt64 ||
+		feature.WorldCount > math.MaxInt64 || feature.WorldCount > feature.EntryCount {
+		return worldDataFeature{}, corruptf("invalid world-data feature marker")
+	}
+	return feature, nil
+}
+
+func encodeWorldDataManifest(instance [16]byte, key []byte, manifest worldDataManifest) []byte {
+	body := make([]byte, 0, 24+sha256.Size)
+	body = binary.BigEndian.AppendUint64(body, manifest.Version)
+	body = binary.BigEndian.AppendUint64(body, manifest.EntryCount)
+	body = binary.BigEndian.AppendUint64(body, manifest.NameCount)
+	return withDigest(instance, worldDataManifestDomain, key, body)
+}
+
+func decodeWorldDataManifest(instance [16]byte, key, raw []byte) (worldDataManifest, error) {
+	if len(raw) != 24+sha256.Size || !hasDigest(instance, worldDataManifestDomain, key, raw) {
+		return worldDataManifest{}, corruptf("world-data manifest checksum mismatch or truncation")
+	}
+	manifest := worldDataManifest{
+		Version:    binary.BigEndian.Uint64(raw[:8]),
+		EntryCount: binary.BigEndian.Uint64(raw[8:16]),
+		NameCount:  binary.BigEndian.Uint64(raw[16:24]),
+	}
+	if manifest.Version == 0 || manifest.Version > math.MaxInt64 || manifest.EntryCount == 0 ||
+		manifest.EntryCount > math.MaxInt64 || manifest.NameCount == 0 || manifest.NameCount > manifest.EntryCount {
+		return worldDataManifest{}, corruptf("invalid world-data manifest")
+	}
+	return manifest, nil
+}
+
 func encodeWorldDataEntry(instance [16]byte, entry WorldData) ([]byte, error) {
 	write := entry.Write
 	receipt := entry.Receipt

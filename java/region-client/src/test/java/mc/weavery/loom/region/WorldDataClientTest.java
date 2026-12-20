@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.UnaryOperator;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -43,7 +44,10 @@ class WorldDataClientTest {
         AtomicReference<ReadWorldDataRequest> readRequest = new AtomicReference<>();
         AtomicReference<ReadWorldHeadRequest> headRequest = new AtomicReference<>();
         AtomicBoolean corruptReceipt = new AtomicBoolean();
+        AtomicBoolean corruptReadReceipt = new AtomicBoolean();
+        AtomicReference<UnaryOperator<WorldHead>> headTransform = new AtomicReference<>();
         Server server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+                .maxInboundMessageSize(32 * 1024 * 1024)
                 .addService(new WorldStoreServiceGrpc.WorldStoreServiceImplBase() {
                     @Override
                     public void commitWorldData(CommitWorldDataRequest request, StreamObserver<WorldDataReceipt> observer) {
@@ -72,7 +76,12 @@ class WorldDataClientTest {
                             observer.onError(Status.NOT_FOUND.asRuntimeException());
                             return;
                         }
-                        observer.onNext(value);
+                        StoredWorldData response = value;
+                        if (corruptReadReceipt.get()) {
+                            response = StoredWorldData.newBuilder(value).setReceipt(
+                                    value.getReceipt().toBuilder().setChecksum(ByteString.copyFrom(new byte[32]))).build();
+                        }
+                        observer.onNext(response);
                         observer.onCompleted();
                     }
 
@@ -104,7 +113,12 @@ class WorldDataClientTest {
                                     .setWrittenEpoch(latest.getReceipt().getWrittenEpoch())
                                     .setWriterNodeId(latest.getReceipt().getWriterNodeId());
                         }
-                        observer.onNext(head.build());
+                        WorldHead response = head.build();
+                        UnaryOperator<WorldHead> transform = headTransform.get();
+                        if (transform != null) {
+                            response = transform.apply(response);
+                        }
+                        observer.onNext(response);
                         observer.onCompleted();
                     }
                 }).build().start();
@@ -158,6 +172,34 @@ class WorldDataClientTest {
             assertEquals(0L, empty.writtenEpoch());
             assertEquals("", empty.writerNodeId());
             assertEquals(List.of(), empty.entries());
+
+            headTransform.set(value -> value.toBuilder().setVersion(4).build());
+            assertThrows(IllegalStateException.class, () -> client.readWorldHead(world, epoch));
+            headTransform.set(value -> {
+                WorldHead.Builder builder = value.toBuilder();
+                builder.setEntries(0, builder.getEntries(0).toBuilder().setVersion(3).build());
+                return builder.build();
+            });
+            assertThrows(IllegalStateException.class, () -> client.readWorldHead(world, epoch));
+            headTransform.set(value -> {
+                WorldHead.Builder builder = value.toBuilder();
+                builder.setEntries(0, builder.getEntries(0).toBuilder().setWrittenEpoch(epoch + 1).build());
+                return builder.build();
+            });
+            assertThrows(IllegalStateException.class, () -> client.readWorldHead(world, epoch));
+            headTransform.set(value -> value.toBuilder().setWriterNodeId("node-b").build());
+            assertThrows(IllegalStateException.class, () -> client.readWorldHead(world, epoch));
+            headTransform.set(value -> value.toBuilder().setVersion(1).build());
+            assertThrows(IllegalStateException.class, () -> client.readWorldHead("minecraft:the_end", epoch));
+            headTransform.set(null);
+
+            corruptReadReceipt.set(true);
+            assertThrows(IllegalStateException.class, () -> client.readWorldData(world, "level.dat", epoch));
+            corruptReadReceipt.set(false);
+
+            byte[] large = new byte[16 * 1024 * 1024];
+            assertEquals(4L, client.commitWorldData(world, "data/large.dat", epoch, new UUID(11, 12), 0, large).version());
+            assertArrayEquals(large, client.readWorldData(world, "data/large.dat", epoch).payload());
 
             corruptReceipt.set(true);
             assertThrows(IllegalStateException.class, () -> client.commitWorldData(world, "data/raids.dat", epoch,

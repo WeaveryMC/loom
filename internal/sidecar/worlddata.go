@@ -152,7 +152,7 @@ func (proxy *WorldStoreProxy) ReadWorldHead(ctx context.Context, request *worlds
 		return nil, worldStoreError(worldstore.ErrInvalid)
 	}
 	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.ReadWorldHead", func(ctx context.Context) (*worldstorev1.WorldHead, error) {
-		return proxy.upstream.ReadWorldHead(ctx, request)
+		return proxy.upstream.ReadWorldHead(ctx, request, grpc.MaxCallRecvMsgSize(WorldDataMessageLimit))
 	})
 }
 

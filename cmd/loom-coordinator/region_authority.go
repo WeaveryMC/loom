@@ -88,6 +88,7 @@ func runRegionAuthority(arguments []string) error {
 	root := flags.String("store", "", "dedicated local directory for Region lease records")
 	playerSessionRoot := flags.String("player-session-store", "", "experimental independent player session bbolt directory")
 	journalRoot := flags.String("world-store", "", "separate local directory for the experimental chunk journal")
+	worldDataRetention := flags.Int("world-data-retention", worldstore.DefaultWorldDataRetentionEntries, "retained WorldData metadata entries per (world,name), 1..1024")
 	coordinatorMetadata := flags.String("coordinator-metadata", "", "coordinator metadata path used to enforce Region placements (required with --player-session-store)")
 	identity := flags.String("identity", ".loom/region-authority.key", "libp2p identity key path")
 	holePunch := flags.Bool("hole-punch", false, "enable DCUtR hole punching")
@@ -110,6 +111,9 @@ func runRegionAuthority(arguments []string) error {
 	if *waitForRelay < 0 {
 		return errors.New("--wait-for-relay cannot be negative")
 	}
+	if err := worldstore.ValidateWorldDataRetention(*worldDataRetention); err != nil {
+		return err
+	}
 	members, err := authority.NewMembership(workers)
 	if err != nil {
 		return err
@@ -130,9 +134,9 @@ func runRegionAuthority(arguments []string) error {
 			return err
 		}
 		if bound {
-			journal, err = worldstore.OpenExisting(*journalRoot)
+			journal, err = worldstore.OpenExistingWithWorldDataRetention(*journalRoot, *worldDataRetention)
 		} else {
-			journal, err = worldstore.Open(*journalRoot)
+			journal, err = worldstore.OpenWithWorldDataRetention(*journalRoot, *worldDataRetention)
 		}
 		if err != nil {
 			return err

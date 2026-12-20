@@ -248,10 +248,11 @@ type Entry struct {
 // full-Region snapshots. All methods are safe for concurrent use; bbolt
 // serializes write transactions and reads observe committed snapshots.
 type Store struct {
-	mu     sync.RWMutex
-	db     *bolt.DB
-	id     [16]byte
-	closed bool
+	mu                 sync.RWMutex
+	db                 *bolt.DB
+	id                 [16]byte
+	worldDataRetention int
+	closed             bool
 }
 
 // Open opens or creates the store in dir. The database always lives at the fixed
@@ -264,15 +265,30 @@ type Store struct {
 // empty snapshot buckets after its history is verified. The bbolt exclusive lock
 // rejects a second opener.
 func Open(dir string) (*Store, error) {
-	return openStore(dir, true)
+	return openStore(dir, true, DefaultWorldDataRetentionEntries)
 }
 
 // OpenExisting never initializes a journal. A paired authority must use it on restart.
 func OpenExisting(dir string) (*Store, error) {
-	return openStore(dir, false)
+	return openStore(dir, false, DefaultWorldDataRetentionEntries)
 }
 
-func openStore(dir string, create bool) (*Store, error) {
+// OpenWithWorldDataRetention opens or creates the store with a bounded
+// per-(world,name) retention window for metadata entries and operation indexes.
+func OpenWithWorldDataRetention(dir string, retention int) (*Store, error) {
+	return openStore(dir, true, retention)
+}
+
+// OpenExistingWithWorldDataRetention reopens a store with the requested metadata
+// retention window. Already pruned entries are never recreated.
+func OpenExistingWithWorldDataRetention(dir string, retention int) (*Store, error) {
+	return openStore(dir, false, retention)
+}
+
+func openStore(dir string, create bool, retention int) (*Store, error) {
+	if err := validateWorldDataRetention(retention); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(dir) == "" {
 		return nil, invalidf("store directory is required")
 	}
@@ -342,7 +358,11 @@ func openStore(dir string, create bool) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{db: db, id: id}, nil
+	if err := ensureWorldDataMetadata(db, id); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Store{db: db, id: id, worldDataRetention: retention}, nil
 }
 
 // Close releases the database and its exclusive lock. It is idempotent.

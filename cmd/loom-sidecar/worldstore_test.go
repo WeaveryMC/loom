@@ -285,6 +285,11 @@ func TestWorldStorePrimaryRestartProcesses(t *testing.T) {
 	if _, err := worldStoreB.CommitWorldData(ctx, withoutWorldDataLease); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("target committed world data without holding the anchor lease: %v", err)
 	}
+	if _, err := worldStoreB.ReadWorldHead(ctx, &worldstorev1.ReadWorldHeadRequest{
+		NodeId: nodeB, World: "minecraft:overworld", Epoch: anchorFirst.GetEpoch(),
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("target read world data without holding the anchor lease: %v", err)
+	}
 
 	// Do not release or shorten A's original grant. B may acquire only after
 	// the expiry persisted by the original primary has actually passed.
@@ -326,6 +331,14 @@ func TestWorldStorePrimaryRestartProcesses(t *testing.T) {
 	staleWorldData.Payload = []byte("stale world metadata")
 	if _, err := worldStoreA.CommitWorldData(ctx, staleWorldData); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("old owner committed world data after failover: %v", err)
+	}
+	if _, err := worldStoreA.ReadWorldData(ctx, worldDataReadRequest); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("old owner read world data after failover: %v", err)
+	}
+	if _, err := worldStoreA.ReadWorldHead(ctx, &worldstorev1.ReadWorldHeadRequest{
+		NodeId: nodeA, World: "minecraft:overworld", Epoch: anchorFirst.GetEpoch(),
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("old owner read world head after failover: %v", err)
 	}
 	worldDataSecond := &worldstorev1.CommitWorldDataRequest{
 		NodeId: nodeB, World: "minecraft:overworld", Name: "level.dat", Epoch: anchorSecond.GetEpoch(),
