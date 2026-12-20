@@ -32,7 +32,7 @@ loom-transport listen \
 
 ## Coordinator 与服务入口
 
-`loom-coordinator serve-region-authority` 支持可重复的 `--relay` 与 `--hole-punch`。配置 `--relay` 时会等待第一个 relay 预约完成（`--wait-for-relay`，默认 30s），并在启动 JSON 中输出 `relay_address`（形如 `<relay-addr>/p2p-circuit/p2p/<coordinator-peer-id>`）；sidecar 的 `--authority` 可直接使用该地址。coordinator 的 Region authority、player-session 与 WorldStore 协议共享同一个 libp2p 节点和 relay circuit。等待超时或预约被拒会以非零状态退出，不会静默跳过 relay 可达性。
+`loom-coordinator serve-region-authority` 支持可重复的 `--relay` 与 `--hole-punch`。配置 `--relay` 时会等待第一个 relay 预约完成（`--wait-for-relay`，默认 30s），并在启动 JSON 中输出 `relay_address`（形如 `<relay-addr>/p2p-circuit/p2p/<coordinator-peer-id>`）；sidecar 的 `--authority` 可直接使用该地址。coordinator 的 Region authority、player-session 与 WorldStore 协议共享同一个 libp2p 节点和 relay circuit。等待超时或预约被拒会以非零状态退出，不会静默跳过 relay 可达性。启动 JSON 的 `relay_address`/`listen_addresses` 含可拨号的 circuit multiaddr，属于 operator-only 输出；Loom 的 stderr 日志会对私有/静态 relay 地址脱敏（预约日志只含 relay peer ID、失败类别与到期时间，不打印 relay multiaddr）。
 
 `loom-sidecar` 与 `loom-region-sync serve` 同样支持可重复的 `--relay`、`--hole-punch` 与 `--wait-for-relay`，成功等待后也会在启动输出中给出 `relay_address`（例如 sidecar 的 checkpoint peer 协议需要被拨号时）。
 
