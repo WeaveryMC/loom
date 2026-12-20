@@ -3,6 +3,7 @@ package worldstore
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"sync"
 	"testing"
@@ -322,7 +323,7 @@ func TestLegacyJournalUpgradesForWorldData(t *testing.T) {
 				return err
 			}
 		}
-		return deleteWorldDataMeta(tx)
+		return downgradeToV1PreMarker(tx)
 	})
 	if err := errors.Join(removeErr, db.Close()); err != nil {
 		t.Fatal(err)
@@ -611,11 +612,7 @@ func TestWorldDataPreMarkerJournalMigratesManifests(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := errors.Join(db.Update(func(tx *bolt.Tx) error {
-		meta := tx.Bucket([]byte(bucketMeta))
-		if err := meta.Delete([]byte(metaWorldDataFeatureKey)); err != nil {
-			return err
-		}
-		if err := meta.Delete(worldDataManifestKey("minecraft:overworld")); err != nil {
+		if err := downgradeToV1PreMarker(tx); err != nil {
 			return err
 		}
 		return nil
@@ -819,6 +816,396 @@ func TestWorldDataMaxPayloadBoundary(t *testing.T) {
 	oversized.Payload = make([]byte, MaxWorldDataBytes+1)
 	if _, err := store.AppendWorldData(ctx, oversized, permit); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("oversized world-data payload was not invalid: %v", err)
+	}
+}
+
+func setSchemaMagic(tx *bolt.Tx, magic string) error {
+	meta := tx.Bucket([]byte(bucketMeta))
+	if meta == nil {
+		return corruptf("meta bucket is missing")
+	}
+	return meta.Put([]byte(metaSchemaKey), []byte(magic))
+}
+
+func downgradeToV1PreMarker(tx *bolt.Tx) error {
+	if err := deleteWorldDataMeta(tx); err != nil {
+		return err
+	}
+	return setSchemaMagic(tx, schemaMagicV1)
+}
+
+func legacyV1WouldOpen(tx *bolt.Tx) bool {
+	meta := tx.Bucket([]byte(bucketMeta))
+	return meta != nil && string(meta.Get([]byte(metaSchemaKey))) == schemaMagicV1
+}
+
+func clearWorldDataBuckets(tx *bolt.Tx) error {
+	for _, name := range worldDataBuckets {
+		bucket := tx.Bucket([]byte(name))
+		if bucket == nil {
+			return corruptf("world-data bucket %s is missing", name)
+		}
+		var keys [][]byte
+		cursor := bucket.Cursor()
+		for key, _ := cursor.First(); key != nil; key, _ = cursor.Next() {
+			keys = append(keys, bytes.Clone(key))
+		}
+		for _, key := range keys {
+			if err := bucket.Delete(key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func TestPreMarkerSuffixAndVersionGapsAreRefused(t *testing.T) {
+	ctx := t.Context()
+	cases := []struct {
+		name   string
+		mutate func(tx *bolt.Tx) error
+	}{
+		{"first-entry-removed", func(tx *bolt.Tx) error {
+			return tx.Bucket([]byte(bucketWorldDataEntries)).Delete(
+				encodeWorldDataEntryKey("minecraft:overworld", "level.dat", 1))
+		}},
+		{"middle-entry-removed", func(tx *bolt.Tx) error {
+			return tx.Bucket([]byte(bucketWorldDataEntries)).Delete(
+				encodeWorldDataEntryKey("minecraft:overworld", "level.dat", 2))
+		}},
+		{"last-entry-removed", func(tx *bolt.Tx) error {
+			return tx.Bucket([]byte(bucketWorldDataEntries)).Delete(
+				encodeWorldDataEntryKey("minecraft:overworld", "level.dat", 3))
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := t.TempDir()
+			store := openJournal(t, path)
+			permit := func() error { return nil }
+			for sequence := 1; sequence <= 3; sequence++ {
+				write := worldDataTestWrite("minecraft:overworld", "level.dat", "node-a", 1,
+					uint64(sequence-1), byte(sequence), "payload")
+				if _, err := store.AppendWorldData(ctx, write, permit); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err := bolt.Open(path+"/"+dbFileName, 0o600, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(db.Update(func(tx *bolt.Tx) error {
+				if err := downgradeToV1PreMarker(tx); err != nil {
+					return err
+				}
+				return tc.mutate(tx)
+			}), db.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if opened, err := OpenExisting(path); !errors.Is(err, ErrCorrupt) {
+				if opened != nil {
+					_ = opened.Close()
+				}
+				t.Fatalf("pre-marker suffix/gap was accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestV1RetentionSuffixIsRefused(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir()
+	store, err := OpenWithWorldDataRetention(path, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit := func() error { return nil }
+	for sequence := 1; sequence <= 6; sequence++ {
+		write := worldDataTestWrite("minecraft:overworld", "level.dat", "node-a", 1,
+			uint64(sequence-1), byte(sequence), "payload")
+		if _, err := store.AppendWorldData(ctx, write, permit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := bolt.Open(path+"/"+dbFileName, 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(db.Update(downgradeToV1PreMarker), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if opened, err := OpenExisting(path); !errors.Is(err, ErrCorrupt) {
+		if opened != nil {
+			_ = opened.Close()
+		}
+		t.Fatalf("pre-marker retention suffix was accepted: %v", err)
+	}
+}
+
+func TestV1EmptyBucketsUpgradeAndV2RequiresFeatureMarker(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir()
+	store := openJournal(t, path)
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := bolt.Open(path+"/"+dbFileName, 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(db.Update(downgradeToV1PreMarker), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenExisting(path)
+	if err != nil {
+		t.Fatalf("empty v1 pre-marker store did not upgrade: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = bolt.Open(path+"/"+dbFileName, 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacyOpens bool
+	var schema string
+	if err := errors.Join(db.View(func(tx *bolt.Tx) error {
+		legacyOpens = legacyV1WouldOpen(tx)
+		schema = string(tx.Bucket([]byte(bucketMeta)).Get([]byte(metaSchemaKey)))
+		return nil
+	}), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if legacyOpens || schema != schemaMagicV2 {
+		t.Fatalf("empty v1 store was not upgraded to v2: schema=%q legacyOpens=%v", schema, legacyOpens)
+	}
+	// Simulate feature/manifests deletion from a v2 store while records are
+	// cleared or only a suffix remains: schema v2 requires the feature marker.
+	for _, recordsCleared := range []bool{false, true} {
+		path := t.TempDir()
+		store := openJournal(t, path)
+		if recordsCleared {
+			if _, err := store.AppendWorldData(ctx, worldDataTestWrite("minecraft:overworld", "level.dat", "node-a", 1, 0, 1, "payload"), func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, err := bolt.Open(path+"/"+dbFileName, 0o600, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(db.Update(func(tx *bolt.Tx) error {
+			if err := deleteWorldDataMeta(tx); err != nil {
+				return err
+			}
+			if recordsCleared {
+				return clearWorldDataBuckets(tx)
+			}
+			return nil
+		}), db.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if opened, err := OpenExisting(path); !errors.Is(err, ErrCorrupt) {
+			if opened != nil {
+				_ = opened.Close()
+			}
+			t.Fatalf("v2 feature deletion (recordsCleared=%v) was accepted: %v", recordsCleared, err)
+		}
+	}
+}
+
+func TestV2LegacyWriterAppendWithoutMarkersFailsClosed(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir()
+	store := openJournal(t, path)
+	instance := store.ID()
+	permit := func() error { return nil }
+	first := worldDataTestWrite("minecraft:overworld", "level.dat", "node-a", 1, 0, 1, "first")
+	if _, err := store.AppendWorldData(ctx, first, permit); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := bolt.Open(path+"/"+dbFileName, 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an old writer appending a raw entry without updating feature or
+	// manifest counts. The new binary must fail closed instead of accepting it.
+	if err := errors.Join(db.Update(func(tx *bolt.Tx) error {
+		if err := setSchemaMagic(tx, schemaMagicV2); err != nil {
+			return err
+		}
+		entryWrite := worldDataTestWrite("minecraft:overworld", "level.dat", "node-a", 1, 1, 2, "legacy-append")
+		receipt := WorldDataReceipt{
+			World: "minecraft:overworld", Name: "level.dat", Writer: "node-a", Epoch: 1,
+			OperationID: entryWrite.OperationID, Sequence: 2, Version: 2, Checksum: sha256.Sum256(entryWrite.Payload),
+		}
+		encoded, err := encodeWorldDataEntry(instance, WorldData{Write: entryWrite, Receipt: receipt})
+		if err != nil {
+			return err
+		}
+		entries := tx.Bucket([]byte(bucketWorldDataEntries))
+		heads := tx.Bucket([]byte(bucketWorldDataHeads))
+		worlds := tx.Bucket([]byte(bucketWorldDataWorlds))
+		operations := tx.Bucket([]byte(bucketWorldDataOperations))
+		if err := entries.Put(encodeWorldDataEntryKey("minecraft:overworld", "level.dat", 2), encoded); err != nil {
+			return err
+		}
+		headKey := encodeWorldDataKey("minecraft:overworld", "level.dat")
+		if err := heads.Put(headKey, encodeIndex(instance, worldDataHeadDomain, headKey, 2)); err != nil {
+			return err
+		}
+		worldKey := encodeWorldDataWorldKey("minecraft:overworld")
+		if err := worlds.Put(worldKey, encodeWorldDataWorld(instance, worldKey, worldDataWorld{Version: 2, Epoch: 1, Writer: "node-a"})); err != nil {
+			return err
+		}
+		operationKey := encodeWorldDataOperationKey("minecraft:overworld", "node-a", entryWrite.OperationID)
+		return operations.Put(operationKey, encodeWorldDataOperation(instance, operationKey, "level.dat", 2))
+	}), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if opened, err := OpenExisting(path); !errors.Is(err, ErrCorrupt) {
+		if opened != nil {
+			_ = opened.Close()
+		}
+		t.Fatalf("old-writer append without markers was accepted: %v", err)
+	}
+}
+
+func TestWorldDataRetentionMaxEntries(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir()
+	store, err := OpenWithWorldDataRetention(path, MaxWorldDataRetentionEntries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.db.NoSync = true
+	permit := func() error { return nil }
+	commits := MaxWorldDataRetentionEntries + 2
+	for sequence := 1; sequence <= commits; sequence++ {
+		write := worldDataTestWrite("minecraft:overworld", "level.dat", "node-a", 1,
+			uint64(sequence-1), 1, "x")
+		binary.BigEndian.PutUint32(write.OperationID[:4], uint32(sequence))
+		if _, err := store.AppendWorldData(ctx, write, permit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if head, err := store.ReadWorldHead(ctx, "minecraft:overworld", permit); err != nil || head.Version != uint64(commits) || head.Entries[0].Sequence != uint64(commits) {
+		t.Fatalf("max-retention head: %+v, %v", head, err)
+	}
+	store.db.NoSync = false
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := bolt.Open(path+"/"+dbFileName, 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, operations, err := func() (int, int, error) {
+		defer db.Close()
+		entryCount, err := countWorldDataRecords(db, bucketWorldDataEntries)
+		if err != nil {
+			return 0, 0, err
+		}
+		operationCount, err := countWorldDataRecords(db, bucketWorldDataOperations)
+		return entryCount, operationCount, err
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries != MaxWorldDataRetentionEntries || operations != MaxWorldDataRetentionEntries {
+		t.Fatalf("max retention counts: entries=%d operations=%d", entries, operations)
+	}
+	store, err = OpenExistingWithWorldDataRetention(path, MaxWorldDataRetentionEntries)
+	if err != nil {
+		t.Fatalf("max-retention store did not verify: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+}
+
+func TestWorldDataLargeHead(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir()
+	store := openJournal(t, path)
+	store.db.NoSync = true
+	permit := func() error { return nil }
+	const names = 64
+	for index := 0; index < names; index++ {
+		name := "data/entry-" + string(rune('A'+index/26)) + string(rune('a'+index%26)) + ".dat"
+		write := worldDataTestWrite("minecraft:overworld", name, "node-a", 1, 0, byte(index+1), "x")
+		if _, err := store.AppendWorldData(ctx, write, permit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.db.NoSync = false
+	head, err := store.ReadWorldHead(ctx, "minecraft:overworld", permit)
+	if err != nil || len(head.Entries) != names || head.Version != names {
+		t.Fatalf("large head: entries=%d version=%d err=%v", len(head.Entries), head.Version, err)
+	}
+	for index := 1; index < len(head.Entries); index++ {
+		if head.Entries[index-1].Name >= head.Entries[index].Name {
+			t.Fatalf("large head is not sorted at %d", index)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenExisting(path)
+	if err != nil {
+		t.Fatalf("large-head store did not verify: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+}
+
+func TestV1FeatureJournalUpgradesSchemaV2(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir()
+	store := openJournal(t, path)
+	if _, err := store.AppendWorldData(ctx, worldDataTestWrite("minecraft:overworld", "level.dat", "node-a", 1, 0, 1, "payload"), func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := bolt.Open(path+"/"+dbFileName, 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(db.Update(func(tx *bolt.Tx) error { return setSchemaMagic(tx, schemaMagicV1) }), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenExisting(path)
+	if err != nil {
+		t.Fatalf("v1 feature-bearing journal did not upgrade: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = bolt.Open(path+"/"+dbFileName, 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema string
+	var legacyOpens bool
+	if err := errors.Join(db.View(func(tx *bolt.Tx) error {
+		schema = string(tx.Bucket([]byte(bucketMeta)).Get([]byte(metaSchemaKey)))
+		legacyOpens = legacyV1WouldOpen(tx)
+		return nil
+	}), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if schema != schemaMagicV2 || legacyOpens {
+		t.Fatalf("v1 feature-bearing journal schema after upgrade: %q legacyOpens=%v", schema, legacyOpens)
 	}
 }
 

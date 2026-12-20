@@ -19,7 +19,7 @@ type worldDataOrderMeta struct {
 // verification. Once the feature marker exists, missing buckets, missing
 // manifests, or changed counts fail closed instead of silently creating an
 // empty metadata journal.
-func verifyWorldData(tx *bolt.Tx, instance [16]byte) error {
+func verifyWorldData(tx *bolt.Tx, instance [16]byte, schema string) error {
 	meta := tx.Bucket([]byte(bucketMeta))
 	if meta == nil {
 		return corruptf("meta bucket is missing")
@@ -36,6 +36,9 @@ func verifyWorldData(tx *bolt.Tx, instance [16]byte) error {
 		}
 	}
 	if featureRaw == nil {
+		if schema == schemaMagicV2 {
+			return corruptf("schema v2 requires the world-data feature marker")
+		}
 		if len(manifests) != 0 {
 			return corruptf("world-data manifests exist without the feature marker")
 		}
@@ -123,11 +126,21 @@ func verifyWorldDataStructure(tx *bolt.Tx, instance [16]byte, feature *worldData
 		}
 		nameKey := string(encodeWorldDataKey(world, name))
 		previous, seen := lastSequence[nameKey]
-		if seen && (sequence != previous+1 || write.PreviousSequence != previous) {
+		if feature == nil {
+			// A pre-marker journal has no retention and no suffix: every name must
+			// start at sequence 1 with no predecessor.
+			if !seen {
+				if sequence != 1 || write.PreviousSequence != 0 {
+					return corruptf("pre-marker world-data entry %s/%s starts at sequence %d (previous %d)", world, name, sequence, write.PreviousSequence)
+				}
+			} else if sequence != previous+1 || write.PreviousSequence != previous {
+				return corruptf("pre-marker world-data entry %s/%s sequence %d conflicts with committed history", world, name, sequence)
+			}
+		} else if seen && (sequence != previous+1 || write.PreviousSequence != previous) {
 			return corruptf("world-data entry %s/%s sequence %d conflicts with committed history", world, name, sequence)
 		}
-		// The first retained entry may have a pruned predecessor; decode already
-		// verifies its PreviousSequence is non-negative and below its sequence.
+		// Only a retained journal with the feature marker may have a suffix whose
+		// first entry has a pruned predecessor; decode verifies previous < sequence.
 		lastSequence[nameKey] = sequence
 		versions := worldVersions[world]
 		if versions == nil {
@@ -243,6 +256,17 @@ func verifyWorldDataStructure(tx *bolt.Tx, instance [16]byte, feature *worldData
 	if feature == nil {
 		if len(manifests) != 0 {
 			return corruptf("world-data manifests exist without the feature marker")
+		}
+		for world, versions := range worldVersions {
+			var maxVersion uint64
+			for version := range versions {
+				if version > maxVersion {
+					maxVersion = version
+				}
+			}
+			if maxVersion == 0 || uint64(len(versions)) != maxVersion {
+				return corruptf("pre-marker world-data versions are not contiguous from 1 in world %s", world)
+			}
 		}
 		return nil
 	}
