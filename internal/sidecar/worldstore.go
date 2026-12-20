@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"time"
 
 	"github.com/WeaveryMC/loom/internal/authority"
 	"github.com/WeaveryMC/loom/internal/region"
@@ -239,13 +240,19 @@ type WorldStoreProxy struct {
 	worldstorev1.UnimplementedWorldStoreServiceServer
 	nodeID   string
 	upstream worldstorev1.WorldStoreServiceClient
+	timeout  time.Duration
+	observer *UpstreamObserver
 }
 
-func NewWorldStoreProxy(nodeID string, upstream worldstorev1.WorldStoreServiceClient) (*WorldStoreProxy, error) {
+func NewWorldStoreProxy(nodeID string, upstream worldstorev1.WorldStoreServiceClient, options ...ProxyOption) (*WorldStoreProxy, error) {
 	if !authority.ValidNodeID(nodeID) || upstream == nil {
 		return nil, errors.New("WorldStore proxy requires a worker node ID and shared upstream")
 	}
-	return &WorldStoreProxy{nodeID: nodeID, upstream: upstream}, nil
+	resolved, err := resolveProxyOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	return &WorldStoreProxy{nodeID: nodeID, upstream: upstream, timeout: resolved.timeout, observer: resolved.observer}, nil
 }
 
 func (proxy *WorldStoreProxy) CommitChunk(ctx context.Context, request *worldstorev1.CommitChunkRequest) (*worldstorev1.ChunkReceipt, error) {
@@ -255,9 +262,9 @@ func (proxy *WorldStoreProxy) CommitChunk(ctx context.Context, request *worldsto
 	if _, err := parseChunkWrite(proxy.nodeID, request); err != nil {
 		return nil, worldStoreError(err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
-	defer cancel()
-	return proxy.upstream.CommitChunk(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreChunkMessageLimit))
+	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.CommitChunk", func(ctx context.Context) (*worldstorev1.ChunkReceipt, error) {
+		return proxy.upstream.CommitChunk(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreChunkMessageLimit))
+	})
 }
 
 func (proxy *WorldStoreProxy) CommitBatch(ctx context.Context, request *worldstorev1.CommitBatchRequest) (*worldstorev1.CommitBatchResponse, error) {
@@ -271,9 +278,9 @@ func (proxy *WorldStoreProxy) CommitBatch(ctx context.Context, request *worldsto
 	if _, err := parseChunkBatch(proxy.nodeID, regionID, request.GetEpoch(), request); err != nil {
 		return nil, worldStoreError(err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
-	defer cancel()
-	return proxy.upstream.CommitBatch(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreBatchMessageLimit))
+	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.CommitBatch", func(ctx context.Context) (*worldstorev1.CommitBatchResponse, error) {
+		return proxy.upstream.CommitBatch(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreBatchMessageLimit))
+	})
 }
 
 func (proxy *WorldStoreProxy) ReadChunk(ctx context.Context, request *worldstorev1.ReadChunkRequest) (*worldstorev1.StoredChunk, error) {
@@ -283,9 +290,9 @@ func (proxy *WorldStoreProxy) ReadChunk(ctx context.Context, request *worldstore
 	if _, err := parseChunk(request.GetChunk()); err != nil {
 		return nil, worldStoreError(err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
-	defer cancel()
-	return proxy.upstream.ReadChunk(ctx, request, grpc.MaxCallRecvMsgSize(WorldStoreChunkMessageLimit))
+	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.ReadChunk", func(ctx context.Context) (*worldstorev1.StoredChunk, error) {
+		return proxy.upstream.ReadChunk(ctx, request, grpc.MaxCallRecvMsgSize(WorldStoreChunkMessageLimit))
+	})
 }
 
 func (proxy *WorldStoreProxy) ReadRegionHead(ctx context.Context, request *worldstorev1.ReadRegionHeadRequest) (*worldstorev1.RegionHead, error) {
@@ -295,9 +302,9 @@ func (proxy *WorldStoreProxy) ReadRegionHead(ctx context.Context, request *world
 	if _, err := parseRegion(request.GetRegion()); err != nil {
 		return nil, worldStoreError(worldstore.ErrInvalid)
 	}
-	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
-	defer cancel()
-	return proxy.upstream.ReadRegionHead(ctx, request)
+	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.ReadRegionHead", func(ctx context.Context) (*worldstorev1.RegionHead, error) {
+		return proxy.upstream.ReadRegionHead(ctx, request)
+	})
 }
 
 func (proxy *WorldStoreProxy) ListRegionChunkHeads(ctx context.Context, request *worldstorev1.ListRegionChunkHeadsRequest) (*worldstorev1.ListRegionChunkHeadsResponse, error) {
@@ -307,9 +314,9 @@ func (proxy *WorldStoreProxy) ListRegionChunkHeads(ctx context.Context, request 
 	if _, err := parseRegion(request.GetRegion()); err != nil {
 		return nil, worldStoreError(worldstore.ErrInvalid)
 	}
-	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
-	defer cancel()
-	return proxy.upstream.ListRegionChunkHeads(ctx, request)
+	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.ListRegionChunkHeads", func(ctx context.Context) (*worldstorev1.ListRegionChunkHeadsResponse, error) {
+		return proxy.upstream.ListRegionChunkHeads(ctx, request)
+	})
 }
 
 func (proxy *WorldStoreProxy) CommitRegionSnapshot(ctx context.Context, request *worldstorev1.CommitRegionSnapshotRequest) (*worldstorev1.RegionSnapshotReceipt, error) {
@@ -319,9 +326,9 @@ func (proxy *WorldStoreProxy) CommitRegionSnapshot(ctx context.Context, request 
 	if _, err := parseSnapshotWrite(proxy.nodeID, request); err != nil {
 		return nil, worldStoreError(err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
-	defer cancel()
-	return proxy.upstream.CommitRegionSnapshot(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreMessageLimit))
+	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.CommitRegionSnapshot", func(ctx context.Context) (*worldstorev1.RegionSnapshotReceipt, error) {
+		return proxy.upstream.CommitRegionSnapshot(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreMessageLimit))
+	})
 }
 
 func (proxy *WorldStoreProxy) ReadLatestRegionSnapshot(ctx context.Context, request *worldstorev1.ReadLatestRegionSnapshotRequest) (*worldstorev1.StoredRegionSnapshot, error) {
@@ -331,9 +338,9 @@ func (proxy *WorldStoreProxy) ReadLatestRegionSnapshot(ctx context.Context, requ
 	if _, err := parseRegion(request.GetRegion()); err != nil {
 		return nil, worldStoreError(worldstore.ErrInvalid)
 	}
-	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
-	defer cancel()
-	return proxy.upstream.ReadLatestRegionSnapshot(ctx, request, grpc.MaxCallRecvMsgSize(WorldStoreMessageLimit))
+	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.ReadLatestRegionSnapshot", func(ctx context.Context) (*worldstorev1.StoredRegionSnapshot, error) {
+		return proxy.upstream.ReadLatestRegionSnapshot(ctx, request, grpc.MaxCallRecvMsgSize(WorldStoreMessageLimit))
+	})
 }
 
 func parseSnapshotWrite(nodeID string, request *worldstorev1.CommitRegionSnapshotRequest) (worldstore.SnapshotWrite, error) {

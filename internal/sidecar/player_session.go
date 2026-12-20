@@ -14,8 +14,6 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const playerSessionTimeout = 30 * time.Second
-
 // PlayerSessionAuthorizer verifies that nodeID holds the Region placement and
 // live leader lease for playerRegion and invokes use while the authority
 // boundary is still held. Both player-data publish and player-session takeover
@@ -495,83 +493,89 @@ type PlayerSessionProxy struct {
 	playerv1.UnimplementedPlayerSessionServiceServer
 	nodeID   string
 	upstream playerv1.PlayerSessionServiceClient
+	timeout  time.Duration
+	observer *UpstreamObserver
 }
 
-func NewPlayerSessionProxy(nodeID string, upstream playerv1.PlayerSessionServiceClient) (*PlayerSessionProxy, error) {
+func NewPlayerSessionProxy(nodeID string, upstream playerv1.PlayerSessionServiceClient, options ...ProxyOption) (*PlayerSessionProxy, error) {
 	if !authority.ValidNodeID(nodeID) || upstream == nil {
 		return nil, errors.New("valid node ID and upstream player session authority are required")
 	}
-	return &PlayerSessionProxy{nodeID: nodeID, upstream: upstream}, nil
+	resolved, err := resolveProxyOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	return &PlayerSessionProxy{nodeID: nodeID, upstream: upstream, timeout: resolved.timeout, observer: resolved.observer}, nil
 }
 
 func (proxy *PlayerSessionProxy) Acquire(ctx context.Context, request *playerv1.PlayerSessionAcquireRequest) (*playerv1.PlayerSessionResponse, error) {
-	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.Acquire)
+	return forwardPlayerSession(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "PlayerSession.Acquire", request, proxy.upstream.Acquire)
 }
 
 func (proxy *PlayerSessionProxy) Query(ctx context.Context, request *playerv1.PlayerSessionQueryRequest) (*playerv1.PlayerSessionResponse, error) {
-	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.Query)
+	return forwardPlayerSession(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "PlayerSession.Query", request, proxy.upstream.Query)
 }
 
 func (proxy *PlayerSessionProxy) Begin(ctx context.Context, request *playerv1.PlayerSessionBeginRequest) (*playerv1.PlayerSessionResponse, error) {
-	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.Begin)
+	return forwardPlayerSession(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "PlayerSession.Begin", request, proxy.upstream.Begin)
 }
 
 func (proxy *PlayerSessionProxy) Seal(ctx context.Context, request *playerv1.PlayerSessionSealRequest) (*playerv1.PlayerSessionResponse, error) {
-	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.Seal)
+	return forwardPlayerSession(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "PlayerSession.Seal", request, proxy.upstream.Seal)
 }
 
 func (proxy *PlayerSessionProxy) TargetReady(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionResponse, error) {
-	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.TargetReady)
+	return forwardPlayerSession(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "PlayerSession.TargetReady", request, proxy.upstream.TargetReady)
 }
 
 func (proxy *PlayerSessionProxy) Commit(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionResponse, error) {
-	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.Commit)
+	return forwardPlayerSession(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "PlayerSession.Commit", request, proxy.upstream.Commit)
 }
 
 func (proxy *PlayerSessionProxy) MarkTransferSent(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionResponse, error) {
-	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.MarkTransferSent)
+	return forwardPlayerSession(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "PlayerSession.MarkTransferSent", request, proxy.upstream.MarkTransferSent)
 }
 
 func (proxy *PlayerSessionProxy) PrepareJoin(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionJoinResponse, error) {
-	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.PrepareJoin)
+	return forwardPlayerSession(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "PlayerSession.PrepareJoin", request, proxy.upstream.PrepareJoin)
 }
 
 func (proxy *PlayerSessionProxy) JoinComplete(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionResponse, error) {
-	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.JoinComplete)
+	return forwardPlayerSession(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "PlayerSession.JoinComplete", request, proxy.upstream.JoinComplete)
 }
 
 func (proxy *PlayerSessionProxy) PutPlayerData(ctx context.Context, request *playerv1.PlayerDataPutRequest) (*playerv1.PlayerDataPutResponse, error) {
-	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.PutPlayerData)
+	return forwardPlayerSession(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "PlayerSession.PutPlayerData", request, proxy.upstream.PutPlayerData)
 }
 
 func (proxy *PlayerSessionProxy) GetPlayerData(ctx context.Context, request *playerv1.PlayerDataGetRequest) (*playerv1.PlayerDataGetResponse, error) {
-	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.GetPlayerData)
+	return forwardPlayerSession(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "PlayerSession.GetPlayerData", request, proxy.upstream.GetPlayerData)
 }
 
 func (proxy *PlayerSessionProxy) QueryPlayerData(ctx context.Context, request *playerv1.PlayerDataQueryRequest) (*playerv1.PlayerDataQueryResponse, error) {
-	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.QueryPlayerData)
+	return forwardPlayerSession(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "PlayerSession.QueryPlayerData", request, proxy.upstream.QueryPlayerData)
 }
 
 func (proxy *PlayerSessionProxy) GetPreviousPlayerData(ctx context.Context, request *playerv1.PlayerDataGetRequest) (*playerv1.PlayerDataGetResponse, error) {
-	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.GetPreviousPlayerData)
+	return forwardPlayerSession(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "PlayerSession.GetPreviousPlayerData", request, proxy.upstream.GetPreviousPlayerData)
 }
 
 func (proxy *PlayerSessionProxy) Takeover(ctx context.Context, request *playerv1.PlayerSessionTakeoverRequest) (*playerv1.PlayerSessionResponse, error) {
-	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.Takeover)
+	return forwardPlayerSession(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "PlayerSession.Takeover", request, proxy.upstream.Takeover)
 }
 
 func (proxy *PlayerSessionProxy) Claim(ctx context.Context, request *playerv1.PlayerSessionClaimRequest) (*playerv1.PlayerSessionResponse, error) {
-	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.Claim)
+	return forwardPlayerSession(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "PlayerSession.Claim", request, proxy.upstream.Claim)
 }
 
-func forwardPlayerSession[T interface{ GetNodeId() string }, R any](ctx context.Context, nodeID string, request T, call func(context.Context, T, ...grpc.CallOption) (R, error)) (R, error) {
+func forwardPlayerSession[T interface{ GetNodeId() string }, R any](ctx context.Context, nodeID string, timeout time.Duration, observer *UpstreamObserver, operation string, request T, call func(context.Context, T, ...grpc.CallOption) (R, error)) (R, error) {
 	if request.GetNodeId() != nodeID {
 		var result R
 		return result, status.Error(codes.PermissionDenied, "node ID does not match this sidecar")
 	}
-	ctx, cancel := context.WithTimeout(ctx, playerSessionTimeout)
-	defer cancel()
-	return call(ctx, request,
-		grpc.MaxCallRecvMsgSize(session.MaxSnapshotBytes+64<<10),
-		grpc.MaxCallSendMsgSize(session.MaxSnapshotBytes+64<<10))
+	return callUpstream(ctx, timeout, observer, operation, func(ctx context.Context) (R, error) {
+		return call(ctx, request,
+			grpc.MaxCallRecvMsgSize(session.MaxSnapshotBytes+64<<10),
+			grpc.MaxCallSendMsgSize(session.MaxSnapshotBytes+64<<10))
+	})
 }

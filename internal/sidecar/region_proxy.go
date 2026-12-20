@@ -13,8 +13,6 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const authorityTimeout = 5 * time.Second
-
 // RegionProxy forwards the JVM's loopback RPCs to one configured authority.
 // It must never fall back to the local development store on failure.
 type RegionProxy struct {
@@ -23,45 +21,51 @@ type RegionProxy struct {
 	upstream    regionv1.RegionServiceClient
 	checkpoints *checkpoint.Store
 	members     *authority.Membership
+	timeout     time.Duration
+	observer    *UpstreamObserver
 }
 
-func NewRegionProxy(nodeID string, upstream regionv1.RegionServiceClient, checkpoints *checkpoint.Store, members *authority.Membership) (*RegionProxy, error) {
+func NewRegionProxy(nodeID string, upstream regionv1.RegionServiceClient, checkpoints *checkpoint.Store, members *authority.Membership, options ...ProxyOption) (*RegionProxy, error) {
 	if !authority.ValidNodeID(nodeID) || upstream == nil || checkpoints != nil && members == nil {
 		return nil, errors.New("valid node ID, upstream Region authority, and checkpoint membership are required")
 	}
-	return &RegionProxy{nodeID: nodeID, upstream: upstream, checkpoints: checkpoints, members: members}, nil
+	resolved, err := resolveProxyOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	return &RegionProxy{nodeID: nodeID, upstream: upstream, checkpoints: checkpoints, members: members, timeout: resolved.timeout, observer: resolved.observer}, nil
 }
 
 func (proxy *RegionProxy) Acquire(ctx context.Context, request *regionv1.AcquireRequest) (*regionv1.LeaseResponse, error) {
-	return forward(ctx, proxy.nodeID, request, proxy.upstream.Acquire)
+	return forward(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "Region.Acquire", request, proxy.upstream.Acquire)
 }
 
 func (proxy *RegionProxy) ForceHandoff(ctx context.Context, request *regionv1.ForceHandoffRequest) (*regionv1.LeaseResponse, error) {
-	return forward(ctx, proxy.nodeID, request, proxy.upstream.ForceHandoff)
+	return forward(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "Region.ForceHandoff", request, proxy.upstream.ForceHandoff)
 }
 
 func (proxy *RegionProxy) Renew(ctx context.Context, request *regionv1.RenewRequest) (*regionv1.LeaseResponse, error) {
-	return forward(ctx, proxy.nodeID, request, proxy.upstream.Renew)
+	return forward(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "Region.Renew", request, proxy.upstream.Renew)
 }
 
 func (proxy *RegionProxy) Release(ctx context.Context, request *regionv1.ReleaseRequest) (*regionv1.LeaseResponse, error) {
-	return forward(ctx, proxy.nodeID, request, proxy.upstream.Release)
+	return forward(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "Region.Release", request, proxy.upstream.Release)
 }
 
 func (proxy *RegionProxy) AuthorizeWrite(ctx context.Context, request *regionv1.AuthorizeWriteRequest) (*regionv1.LeaseResponse, error) {
-	return forward(ctx, proxy.nodeID, request, proxy.upstream.AuthorizeWrite)
+	return forward(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "Region.AuthorizeWrite", request, proxy.upstream.AuthorizeWrite)
 }
 
 func (proxy *RegionProxy) PrepareTransfer(ctx context.Context, request *regionv1.TransferRequest) (*regionv1.TransferResponse, error) {
-	return forward(ctx, proxy.nodeID, request, proxy.upstream.PrepareTransfer)
+	return forward(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "Region.PrepareTransfer", request, proxy.upstream.PrepareTransfer)
 }
 
 func (proxy *RegionProxy) JoinTransfer(ctx context.Context, request *regionv1.TransferResponse) (*regionv1.TransferResponse, error) {
-	return forward(ctx, proxy.nodeID, request, proxy.upstream.JoinTransfer)
+	return forward(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "Region.JoinTransfer", request, proxy.upstream.JoinTransfer)
 }
 
 func (proxy *RegionProxy) ActivateTransfer(ctx context.Context, request *regionv1.TransferResponse) (*regionv1.TransferResponse, error) {
-	return forward(ctx, proxy.nodeID, request, proxy.upstream.ActivateTransfer)
+	return forward(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "Region.ActivateTransfer", request, proxy.upstream.ActivateTransfer)
 }
 
 func (proxy *RegionProxy) CompleteTransfer(ctx context.Context, request *regionv1.TransferResponse) (*regionv1.LeaseResponse, error) {
@@ -89,19 +93,19 @@ func (proxy *RegionProxy) CompleteTransfer(ctx context.Context, request *regionv
 	if _, _, err := proxy.checkpoints.Status(ctx, query); err != nil {
 		return nil, checkpointError(err)
 	}
-	return forward(ctx, proxy.nodeID, request, proxy.upstream.CompleteTransfer)
+	return forward(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "Region.CompleteTransfer", request, proxy.upstream.CompleteTransfer)
 }
 
 func (proxy *RegionProxy) AbortTransfer(ctx context.Context, request *regionv1.TransferResponse) (*regionv1.LeaseResponse, error) {
-	return forward(ctx, proxy.nodeID, request, proxy.upstream.AbortTransfer)
+	return forward(ctx, proxy.nodeID, proxy.timeout, proxy.observer, "Region.AbortTransfer", request, proxy.upstream.AbortTransfer)
 }
 
-func forward[T interface{ GetNodeId() string }, R any](ctx context.Context, nodeID string, request T, call func(context.Context, T, ...grpc.CallOption) (R, error)) (R, error) {
+func forward[T interface{ GetNodeId() string }, R any](ctx context.Context, nodeID string, timeout time.Duration, observer *UpstreamObserver, operation string, request T, call func(context.Context, T, ...grpc.CallOption) (R, error)) (R, error) {
 	if request.GetNodeId() != nodeID {
 		var result R
 		return result, status.Error(codes.PermissionDenied, "node ID does not match this sidecar")
 	}
-	ctx, cancel := context.WithTimeout(ctx, authorityTimeout)
-	defer cancel()
-	return call(ctx, request)
+	return callUpstream(ctx, timeout, observer, operation, func(ctx context.Context) (R, error) {
+		return call(ctx, request)
+	})
 }

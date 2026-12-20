@@ -90,19 +90,24 @@ func TestRelayedCoordinatorSidecarProcesses(t *testing.T) {
 		"--relay", relayAddress,
 		"--hole-punch",
 		"--wait-for-relay", "30s",
+		"--authority-timeout", "30s",
 		"--listen", "/ip4/127.0.0.1/udp/0/quic-v1",
 		"--grpc", "127.0.0.1:0",
 	)
 	var sidecarAInfo struct {
-		NodeID          string   `json:"node_id"`
-		GRPCAddress     string   `json:"grpc_address"`
-		ListenAddresses []string `json:"listen_addresses"`
-		RelayAddress    string   `json:"relay_address"`
+		NodeID             string   `json:"node_id"`
+		GRPCAddress        string   `json:"grpc_address"`
+		ListenAddresses    []string `json:"listen_addresses"`
+		RelayAddress       string   `json:"relay_address"`
+		AuthorityTimeoutMS int64    `json:"authority_timeout_ms"`
 	}
 	sidecarA.readStartup(t, &sidecarAInfo)
 	wantSidecarACircuit := relayAddress + relayCircuitSuffix + nodeAID
 	if sidecarAInfo.NodeID != nodeAID || sidecarAInfo.RelayAddress != wantSidecarACircuit {
 		t.Fatalf("unexpected node-a sidecar startup: %+v (want relay %q)", sidecarAInfo, wantSidecarACircuit)
+	}
+	if sidecarAInfo.AuthorityTimeoutMS != 30000 {
+		t.Fatalf("sidecar authority_timeout_ms = %d, want 30000", sidecarAInfo.AuthorityTimeoutMS)
 	}
 	clientA := dialRegionService(t, sidecarAInfo.GRPCAddress)
 	lease, err := clientA.Acquire(ctx, &regionv1.AcquireRequest{
@@ -128,9 +133,13 @@ func TestRelayedCoordinatorSidecarProcesses(t *testing.T) {
 		"--grpc", "127.0.0.1:0",
 	)
 	var sidecarBInfo struct {
-		GRPCAddress string `json:"grpc_address"`
+		GRPCAddress        string `json:"grpc_address"`
+		AuthorityTimeoutMS int64  `json:"authority_timeout_ms"`
 	}
 	sidecarB.readStartup(t, &sidecarBInfo)
+	if sidecarBInfo.AuthorityTimeoutMS != 30000 {
+		t.Fatalf("sidecar default authority_timeout_ms = %d, want 30000", sidecarBInfo.AuthorityTimeoutMS)
+	}
 	clientB := dialRegionService(t, sidecarBInfo.GRPCAddress)
 	rpcCtx, rpcCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer rpcCancel()

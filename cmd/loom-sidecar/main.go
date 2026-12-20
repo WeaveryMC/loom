@@ -70,6 +70,7 @@ func run(arguments []string) error {
 	grpcAddress := flags.String("grpc", "127.0.0.1:50051", "local gRPC listen address")
 	holePunch := flags.Bool("hole-punch", false, "enable DCUtR hole punching")
 	waitForRelay := flags.Duration("wait-for-relay", 30*time.Second, "maximum time to wait for the first relay address when --relay is set; 0 skips waiting")
+	authorityTimeout := flags.Duration("authority-timeout", sidecar.DefaultAuthorityTimeout, "maximum time per RPC forwarded to the shared authority/coordinator; keep it >= the JVM rpc-timeout-millis (default 30s; previously fixed at 5s)")
 	var listen addressFlags
 	var relays addressFlags
 	workers := make(workerFlags)
@@ -96,6 +97,9 @@ func run(arguments []string) error {
 	}
 	if *waitForRelay < 0 {
 		return errors.New("--wait-for-relay cannot be negative")
+	}
+	if *authorityTimeout <= 0 {
+		return errors.New("--authority-timeout must be positive")
 	}
 	if host, _, err := net.SplitHostPort(*grpcAddress); err != nil {
 		return fmt.Errorf("parse gRPC address: %w", err)
@@ -129,6 +133,17 @@ func run(arguments []string) error {
 	service, err := sidecar.NewService(node)
 	if err != nil {
 		return err
+	}
+	var upstreamObserver *sidecar.UpstreamObserver
+	if *sharedAuthority != "" {
+		upstreamObserver = sidecar.NewUpstreamObserver(*nodeID, *authorityTimeout, func() []string {
+			paths, err := node.ConnectionPaths(*sharedAuthority)
+			if err != nil {
+				return nil
+			}
+			return paths
+		}, nil)
+		fmt.Fprintf(os.Stderr, "authority timeout: %s\n", *authorityTimeout)
 	}
 	listener, err := net.Listen("tcp", *grpcAddress)
 	if err != nil {
@@ -167,13 +182,15 @@ func run(arguments []string) error {
 			return err
 		}
 		defer connection.Close()
-		proxy, err := sidecar.NewRegionProxy(*nodeID, regionv1.NewRegionServiceClient(connection), checkpoints, members)
+		proxy, err := sidecar.NewRegionProxy(*nodeID, regionv1.NewRegionServiceClient(connection), checkpoints, members,
+			sidecar.WithAuthorityTimeout(*authorityTimeout), sidecar.WithUpstreamObserver(upstreamObserver))
 		if err != nil {
 			return err
 		}
 		regionv1.RegisterRegionServiceServer(server, proxy)
 		if *playerSessions {
-			playerProxy, err := sidecar.NewPlayerSessionProxy(*nodeID, playerv1.NewPlayerSessionServiceClient(connection))
+			playerProxy, err := sidecar.NewPlayerSessionProxy(*nodeID, playerv1.NewPlayerSessionServiceClient(connection),
+				sidecar.WithAuthorityTimeout(*authorityTimeout), sidecar.WithUpstreamObserver(upstreamObserver))
 			if err != nil {
 				return err
 			}
@@ -184,7 +201,8 @@ func run(arguments []string) error {
 			return err
 		}
 		defer dataConnection.Close()
-		worldStore, err := sidecar.NewWorldStoreProxy(*nodeID, worldstorev1.NewWorldStoreServiceClient(dataConnection))
+		worldStore, err := sidecar.NewWorldStoreProxy(*nodeID, worldstorev1.NewWorldStoreServiceClient(dataConnection),
+			sidecar.WithAuthorityTimeout(*authorityTimeout), sidecar.WithUpstreamObserver(upstreamObserver))
 		if err != nil {
 			return err
 		}
@@ -241,11 +259,15 @@ func run(arguments []string) error {
 		server.GracefulStop()
 	}()
 	startup := struct {
-		NodeID          string   `json:"node_id"`
-		GRPCAddress     string   `json:"grpc_address"`
-		ListenAddresses []string `json:"listen_addresses"`
-		RelayAddress    string   `json:"relay_address,omitempty"`
+		NodeID             string   `json:"node_id"`
+		GRPCAddress        string   `json:"grpc_address"`
+		ListenAddresses    []string `json:"listen_addresses"`
+		RelayAddress       string   `json:"relay_address,omitempty"`
+		AuthorityTimeoutMS int64    `json:"authority_timeout_ms,omitempty"`
 	}{NodeID: node.NodeID(), GRPCAddress: listener.Addr().String(), ListenAddresses: node.ListenAddresses(), RelayAddress: relayAddress}
+	if upstreamObserver != nil {
+		startup.AuthorityTimeoutMS = authorityTimeout.Milliseconds()
+	}
 	if err := json.NewEncoder(os.Stdout).Encode(startup); err != nil {
 		return err
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -187,6 +188,7 @@ func NewLibp2p(ctx context.Context, config Config) (Transport, error) {
 // published through the address factory only after the relay accepts it, and is
 // refreshed before expiry. Failures retry until the node context is cancelled.
 func (transport *libp2pTransport) maintainPrivateRelay(ctx context.Context, relay peer.AddrInfo) {
+	attempts := 0
 	for {
 		if ctx.Err() != nil {
 			return
@@ -206,11 +208,19 @@ func (transport *libp2pTransport) maintainPrivateRelay(ctx context.Context, rela
 		cancel()
 		if connected != nil {
 			transport.setPrivateRelay(relay, false)
+			attempts++
+			if attempts == 1 || attempts%10 == 0 {
+				log.Printf("loom relay reservation failed relay=%s attempt=%d err=%v", relay.ID, attempts, connected)
+			}
 			if !sleepContext(ctx, time.Second) {
 				return
 			}
 			continue
 		}
+		attempts = 0
+		circuit := ma.StringCast(fmt.Sprintf("/p2p/%s/p2p-circuit", relay.ID))
+		log.Printf("loom relay reservation established relay=%s circuit=%s expires=%s",
+			relay.ID, relay.Addrs[0].Encapsulate(circuit), expiration.UTC().Format(time.RFC3339))
 		wait := 5 * time.Minute
 		if !expiration.IsZero() {
 			wait = time.Until(expiration) - 30*time.Second
