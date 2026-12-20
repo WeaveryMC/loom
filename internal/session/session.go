@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sync"
+	"time"
 
 	"github.com/WeaveryMC/loom/internal/region"
 	"github.com/google/uuid"
@@ -39,6 +40,8 @@ var (
 	ErrPlayerDataFence           = errors.New("player data access is not authorized for the current player-session owner")
 	ErrPlayerDataVersionConflict = errors.New("player data version conflict")
 	ErrUnsupportedPlayerData     = errors.New("unsupported player data record format")
+	ErrPlayerDataWithoutSession  = errors.New("player data exists without a player session")
+	ErrRegionLease               = errors.New("player session operation requires a live leader Region lease owned by the caller")
 )
 
 // State is the durable player handoff lifecycle.
@@ -105,6 +108,44 @@ type PlayerDataRecord struct {
 	RegionWorld      string `json:"region_world,omitempty"`
 	RegionX          int    `json:"region_x,omitempty"`
 	RegionZ          int    `json:"region_z,omitempty"`
+}
+
+// PlayerDataQuery is the latest player-data record paired with the current
+// player-session record. HasSession is false when the session record is
+// missing (for example after a partial restore); the record's publisher
+// OwnerNodeID/SessionEpoch are historical and must not be confused with the
+// live session ownership in Session.
+type PlayerDataQuery struct {
+	Record     PlayerDataRecord
+	Session    Record
+	HasSession bool
+}
+
+// PlayerDataWithoutSessionError reports that Acquire found a published
+// player-data record without a session record. Creating an ordinary owner here
+// would bypass the Region placement/lease authorization required for Claim.
+type PlayerDataWithoutSessionError struct {
+	Version      uint64
+	OwnerNodeID  string
+	SessionEpoch uint64
+}
+
+func (e *PlayerDataWithoutSessionError) Error() string {
+	return fmt.Sprintf("%v: version=%d owner=%s session_epoch=%d; use an authorized Claim or Takeover",
+		ErrPlayerDataWithoutSession, e.Version, e.OwnerNodeID, e.SessionEpoch)
+}
+
+func (e *PlayerDataWithoutSessionError) Unwrap() error { return ErrPlayerDataWithoutSession }
+
+// RegionLeasePrecondition is the Region authority leader-lease evidence that
+// must accompany a session Claim or Takeover. The caller's operation is only
+// admitted while this lease is owned by the caller and unexpired; an expired
+// lease or a lease for another node must not be discarded by the authorizer.
+type RegionLeasePrecondition struct {
+	Epoch     uint64
+	Owner     string
+	State     region.Lifecycle
+	ExpiresAt time.Time
 }
 
 // PlayerDataFenceError reports that a player-data write or read is not
@@ -179,9 +220,11 @@ func Open(root string) (*Store, error) {
 }
 
 // PutPlayerData stores a complete latest player snapshot, fenced by the ACTIVE
-// session owner/epoch and an expected_version compare-and-set. A successful
-// write increments the per-player replication version and moves the previous
-// record and snapshot into the retained previous-version buckets.
+// session owner/epoch and an expected_version compare-and-set. Every write must
+// carry the player's Region; the authority boundary verifies that the caller
+// holds its placement and live leader lease before this method is reached. A
+// successful write increments the per-player replication version and moves the
+// previous record and snapshot into the retained previous-version buckets.
 func (store *Store) PutPlayerData(ctx context.Context, nodeID, playerUUID string, sessionEpoch, expectedVersion uint64, snapshot []byte, checksum string, playerRegion region.ID) (PlayerDataRecord, error) {
 	if err := validatePlayer(nodeID, playerUUID); err != nil {
 		return PlayerDataRecord{}, err
@@ -189,7 +232,7 @@ func (store *Store) PutPlayerData(ctx context.Context, nodeID, playerUUID string
 	if !validEpoch(sessionEpoch) || len(snapshot) == 0 || len(snapshot) > MaxSnapshotBytes || !validLowerHex(checksum, 64) {
 		return PlayerDataRecord{}, ErrInvalidRequest
 	}
-	if err := validateOptionalRegion(playerRegion); err != nil {
+	if err := playerRegion.Validate(); err != nil {
 		return PlayerDataRecord{}, ErrInvalidRequest
 	}
 	sum := sha256.Sum256(snapshot)
@@ -256,15 +299,9 @@ func (store *Store) PutPlayerData(ctx context.Context, nodeID, playerUUID string
 			next.PreviousVersion = current.Version
 			next.PreviousChecksum = current.SnapshotChecksum
 		}
-		if playerRegion.World != "" {
-			next.RegionWorld = playerRegion.World
-			next.RegionX = playerRegion.X
-			next.RegionZ = playerRegion.Z
-		} else if found {
-			next.RegionWorld = current.RegionWorld
-			next.RegionX = current.RegionX
-			next.RegionZ = current.RegionZ
-		}
+		next.RegionWorld = playerRegion.World
+		next.RegionX = playerRegion.X
+		next.RegionZ = playerRegion.Z
 		if err := next.validate(); err != nil {
 			return err
 		}
@@ -362,38 +399,49 @@ func (store *Store) GetPreviousPlayerData(ctx context.Context, nodeID, playerUUI
 	return result, snapshot, nil
 }
 
-// QueryPlayerData returns the latest record metadata without snapshot bytes.
-// Any authenticated worker may call it to discover the recorded Region and
-// version before requesting an authority-verified takeover. Snapshot bytes are
-// only released to the ACTIVE session owner through GetPlayerData.
-func (store *Store) QueryPlayerData(ctx context.Context, nodeID, playerUUID string) (PlayerDataRecord, error) {
+// QueryPlayerData returns the latest record metadata without snapshot bytes,
+// paired with the current session record when one exists. Any authenticated
+// worker may call it to discover the recorded Region and version before
+// requesting an authority-verified takeover or claim. The record's publisher
+// owner/epoch and the live session owner/epoch/state are reported separately.
+// Snapshot bytes are only released to the ACTIVE session owner through
+// GetPlayerData.
+func (store *Store) QueryPlayerData(ctx context.Context, nodeID, playerUUID string) (PlayerDataQuery, error) {
 	if err := validatePlayer(nodeID, playerUUID); err != nil {
-		return PlayerDataRecord{}, err
+		return PlayerDataQuery{}, err
 	}
-	var result PlayerDataRecord
+	var result PlayerDataQuery
 	err := store.withTx(ctx, false, func(tx *bolt.Tx) error {
-		current, found, err := loadPlayerDataRecord(tx.Bucket(playerDataBucket), []byte(playerUUID))
+		key := []byte(playerUUID)
+		current, found, err := loadPlayerDataRecord(tx.Bucket(playerDataBucket), key)
 		if err != nil {
 			return err
 		}
 		if !found {
 			return ErrNotFound
 		}
-		result = current
+		session, hasSession, err := loadRecord(tx.Bucket(recordsBucket), key)
+		if err != nil {
+			return err
+		}
+		result = PlayerDataQuery{Record: current, Session: session, HasSession: hasSession}
 		return nil
 	})
 	if err != nil {
-		return PlayerDataRecord{}, err
+		return PlayerDataQuery{}, err
 	}
 	return result, nil
 }
 
 // Takeover moves a pristine ACTIVE session to nodeID after the authority has
-// verified its Region placement/lease. The stored player-data Region must match
+// verified its Region placement and live leader lease while holding the Region
+// order boundary. lease is that verified leader-lease precondition; an expired
+// or foreign lease fails closed. The stored player-data Region must match
 // playerRegion; a session without a published, Region-tagged snapshot fails
-// closed. The previous owner's session epoch becomes stale, so its player-data
-// writes are rejected by the owner/epoch fence.
-func (store *Store) Takeover(ctx context.Context, nodeID, playerUUID string, expectedEpoch uint64, playerRegion region.ID) (Record, error) {
+// closed. A missing session record must use Claim instead. The previous owner's
+// session epoch becomes stale, so its player-data writes are rejected by the
+// owner/epoch fence.
+func (store *Store) Takeover(ctx context.Context, nodeID, playerUUID string, expectedEpoch uint64, playerRegion region.ID, lease RegionLeasePrecondition) (Record, error) {
 	if err := validatePlayer(nodeID, playerUUID); err != nil {
 		return Record{}, err
 	}
@@ -402,6 +450,9 @@ func (store *Store) Takeover(ctx context.Context, nodeID, playerUUID string, exp
 	}
 	if err := playerRegion.Validate(); err != nil {
 		return Record{}, ErrInvalidRequest
+	}
+	if err := validateRegionLease(lease, nodeID); err != nil {
+		return Record{}, err
 	}
 	var result Record
 	err := store.withTx(ctx, true, func(tx *bolt.Tx) error {
@@ -465,9 +516,68 @@ func (store *Store) Takeover(ctx context.Context, nodeID, playerUUID string, exp
 	return result, nil
 }
 
+// Claim creates a pristine ACTIVE session at epoch 1 for nodeID when the
+// session record is missing but a format 2 player-data record with a recorded
+// Region exists. It is the authorized recovery path for an Acquire that fails
+// closed with PlayerDataWithoutSessionError: the caller's Region placement and
+// live leader lease (passed as lease while the authority boundary is held) must
+// authorize the recorded Region, which must match playerRegion.
+func (store *Store) Claim(ctx context.Context, nodeID, playerUUID string, playerRegion region.ID, lease RegionLeasePrecondition) (Record, error) {
+	if err := validatePlayer(nodeID, playerUUID); err != nil {
+		return Record{}, err
+	}
+	if err := playerRegion.Validate(); err != nil {
+		return Record{}, ErrInvalidRequest
+	}
+	if err := validateRegionLease(lease, nodeID); err != nil {
+		return Record{}, err
+	}
+	var result Record
+	err := store.withTx(ctx, true, func(tx *bolt.Tx) error {
+		key := []byte(playerUUID)
+		if _, found, err := loadRecord(tx.Bucket(recordsBucket), key); err != nil {
+			return err
+		} else if found {
+			return ErrConflict
+		}
+		record, found, err := loadPlayerDataRecord(tx.Bucket(playerDataBucket), key)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrNotFound
+		}
+		if record.RegionWorld == "" {
+			return &PlayerDataFenceError{Reason: "region_missing", Version: record.Version}
+		}
+		if record.RegionWorld != playerRegion.World || record.RegionX != playerRegion.X || record.RegionZ != playerRegion.Z {
+			return &PlayerDataFenceError{Reason: "region_mismatch", Version: record.Version}
+		}
+		next := Record{FormatVersion: formatVersion, PlayerUUID: playerUUID, SessionEpoch: 1, OwnerNodeID: nodeID, State: Active}
+		if err := next.validate(); err != nil {
+			return err
+		}
+		encoded, err := json.Marshal(next)
+		if err != nil {
+			return err
+		}
+		if err := tx.Bucket(recordsBucket).Put(key, encoded); err != nil {
+			return err
+		}
+		result = next
+		return nil
+	})
+	if err != nil {
+		return Record{}, err
+	}
+	return result, nil
+}
+
 func playerDataSessionFence(session Record, found bool, nodeID string, sessionEpoch uint64) *PlayerDataFenceError {
 	if !found {
-		return &PlayerDataFenceError{Reason: "session_missing", SessionEpoch: sessionEpoch}
+		// A missing session has no current owner, epoch, or state; do not echo
+		// the caller's requested epoch as if it were the live session epoch.
+		return &PlayerDataFenceError{Reason: "session_missing"}
 	}
 	if session.State != Active {
 		return &PlayerDataFenceError{Reason: "session_not_active", OwnerNodeID: session.OwnerNodeID,
@@ -517,14 +627,14 @@ func verifiedPlayerDataSnapshot(bucket *bolt.Bucket, key []byte, record PlayerDa
 	return bytes.Clone(stored), nil
 }
 
-func validateOptionalRegion(playerRegion region.ID) error {
-	if playerRegion.World == "" {
-		if playerRegion.X != 0 || playerRegion.Z != 0 {
-			return errors.New("region coordinates require a world")
-		}
-		return nil
+func validateRegionLease(lease RegionLeasePrecondition, nodeID string) error {
+	if lease.Owner != nodeID || lease.State != region.Leader || lease.Epoch == 0 {
+		return fmt.Errorf("%w: owner=%q state=%q epoch=%d", ErrRegionLease, lease.Owner, lease.State, lease.Epoch)
 	}
-	return playerRegion.Validate()
+	if lease.ExpiresAt.IsZero() || !lease.ExpiresAt.After(time.Now().UTC()) {
+		return fmt.Errorf("%w: lease expired at %s", ErrRegionLease, lease.ExpiresAt.UTC().Format(time.RFC3339Nano))
+	}
+	return nil
 }
 
 func loadPlayerDataRecord(bucket *bolt.Bucket, key []byte) (PlayerDataRecord, bool, error) {
@@ -596,15 +706,45 @@ func (store *Store) Acquire(ctx context.Context, nodeID, playerUUID string) (Rec
 	if err := validatePlayer(nodeID, playerUUID); err != nil {
 		return Record{}, err
 	}
-	return store.update(ctx, playerUUID, func(current Record, found bool, _ *bolt.Bucket, _ []byte) (Record, bool, error) {
+	var result Record
+	err := store.withTx(ctx, true, func(tx *bolt.Tx) error {
+		key := []byte(playerUUID)
+		current, found, err := loadRecord(tx.Bucket(recordsBucket), key)
+		if err != nil {
+			return err
+		}
 		if found {
 			if current.State == Active && current.OwnerNodeID == nodeID {
-				return current, false, nil
+				result = current
+				return nil
 			}
-			return Record{}, false, ErrConflict
+			return ErrConflict
 		}
-		return Record{FormatVersion: formatVersion, PlayerUUID: playerUUID, SessionEpoch: 1, OwnerNodeID: nodeID, State: Active}, true, nil
+		record, foundData, err := loadPlayerDataRecord(tx.Bucket(playerDataBucket), key)
+		if err != nil {
+			return err
+		}
+		if foundData {
+			return &PlayerDataWithoutSessionError{Version: record.Version, OwnerNodeID: record.OwnerNodeID, SessionEpoch: record.SessionEpoch}
+		}
+		next := Record{FormatVersion: formatVersion, PlayerUUID: playerUUID, SessionEpoch: 1, OwnerNodeID: nodeID, State: Active}
+		if err := next.validate(); err != nil {
+			return err
+		}
+		encoded, err := json.Marshal(next)
+		if err != nil {
+			return err
+		}
+		if err := tx.Bucket(recordsBucket).Put(key, encoded); err != nil {
+			return err
+		}
+		result = next
+		return nil
 	})
+	if err != nil {
+		return Record{}, err
+	}
+	return result, nil
 }
 
 func (store *Store) Query(ctx context.Context, nodeID, playerUUID string) (Record, error) {

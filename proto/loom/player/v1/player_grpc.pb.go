@@ -33,6 +33,7 @@ const (
 	PlayerSessionService_QueryPlayerData_FullMethodName       = "/loom.player.v1.PlayerSessionService/QueryPlayerData"
 	PlayerSessionService_GetPreviousPlayerData_FullMethodName = "/loom.player.v1.PlayerSessionService/GetPreviousPlayerData"
 	PlayerSessionService_Takeover_FullMethodName              = "/loom.player.v1.PlayerSessionService/Takeover"
+	PlayerSessionService_Claim_FullMethodName                 = "/loom.player.v1.PlayerSessionService/Claim"
 )
 
 // PlayerSessionServiceClient is the client API for PlayerSessionService service.
@@ -59,15 +60,25 @@ type PlayerSessionServiceClient interface {
 	PutPlayerData(ctx context.Context, in *PlayerDataPutRequest, opts ...grpc.CallOption) (*PlayerDataPutResponse, error)
 	GetPlayerData(ctx context.Context, in *PlayerDataGetRequest, opts ...grpc.CallOption) (*PlayerDataGetResponse, error)
 	// Metadata-only read used to discover the recorded player Region and version
-	// before an authority-verified takeover. It never returns snapshot bytes.
-	QueryPlayerData(ctx context.Context, in *PlayerDataQueryRequest, opts ...grpc.CallOption) (*PlayerDataRecord, error)
+	// before an authority-verified takeover or claim. It never returns snapshot
+	// bytes; current_owner_node_id/current_session_epoch/session_state describe
+	// the live session rather than the last record publisher.
+	QueryPlayerData(ctx context.Context, in *PlayerDataQueryRequest, opts ...grpc.CallOption) (*PlayerDataQueryResponse, error)
 	// Returns the retained previous snapshot version for rollback or inspection.
 	GetPreviousPlayerData(ctx context.Context, in *PlayerDataGetRequest, opts ...grpc.CallOption) (*PlayerDataGetResponse, error)
 	// Moves ACTIVE player-session ownership to an authority-verified node after a
 	// failover. The caller must present the player's recorded Region; the Region
-	// placement or lease authorizer must accept it. The previous owner's session
-	// epoch then becomes stale and its player-data writes are fenced.
+	// placement or lease authorizer must accept it and keeps the Region order
+	// boundary held through the session write. The previous owner's session epoch
+	// then becomes stale and its player-data writes are fenced. A missing session
+	// record is rejected; recover that case with Claim.
 	Takeover(ctx context.Context, in *PlayerSessionTakeoverRequest, opts ...grpc.CallOption) (*PlayerSessionResponse, error)
+	// Claims a player whose published player-data record exists but whose session
+	// record is missing (for example after a partial restore). The caller must
+	// present the recorded Region and be authorized by that Region's placement
+	// and live leader lease. Claim creates a pristine ACTIVE session at epoch 1
+	// owned by the caller; ordinary Acquire fails closed for the same state.
+	Claim(ctx context.Context, in *PlayerSessionClaimRequest, opts ...grpc.CallOption) (*PlayerSessionResponse, error)
 }
 
 type playerSessionServiceClient struct {
@@ -188,9 +199,9 @@ func (c *playerSessionServiceClient) GetPlayerData(ctx context.Context, in *Play
 	return out, nil
 }
 
-func (c *playerSessionServiceClient) QueryPlayerData(ctx context.Context, in *PlayerDataQueryRequest, opts ...grpc.CallOption) (*PlayerDataRecord, error) {
+func (c *playerSessionServiceClient) QueryPlayerData(ctx context.Context, in *PlayerDataQueryRequest, opts ...grpc.CallOption) (*PlayerDataQueryResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(PlayerDataRecord)
+	out := new(PlayerDataQueryResponse)
 	err := c.cc.Invoke(ctx, PlayerSessionService_QueryPlayerData_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
@@ -212,6 +223,16 @@ func (c *playerSessionServiceClient) Takeover(ctx context.Context, in *PlayerSes
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(PlayerSessionResponse)
 	err := c.cc.Invoke(ctx, PlayerSessionService_Takeover_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *playerSessionServiceClient) Claim(ctx context.Context, in *PlayerSessionClaimRequest, opts ...grpc.CallOption) (*PlayerSessionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PlayerSessionResponse)
+	err := c.cc.Invoke(ctx, PlayerSessionService_Claim_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -242,15 +263,25 @@ type PlayerSessionServiceServer interface {
 	PutPlayerData(context.Context, *PlayerDataPutRequest) (*PlayerDataPutResponse, error)
 	GetPlayerData(context.Context, *PlayerDataGetRequest) (*PlayerDataGetResponse, error)
 	// Metadata-only read used to discover the recorded player Region and version
-	// before an authority-verified takeover. It never returns snapshot bytes.
-	QueryPlayerData(context.Context, *PlayerDataQueryRequest) (*PlayerDataRecord, error)
+	// before an authority-verified takeover or claim. It never returns snapshot
+	// bytes; current_owner_node_id/current_session_epoch/session_state describe
+	// the live session rather than the last record publisher.
+	QueryPlayerData(context.Context, *PlayerDataQueryRequest) (*PlayerDataQueryResponse, error)
 	// Returns the retained previous snapshot version for rollback or inspection.
 	GetPreviousPlayerData(context.Context, *PlayerDataGetRequest) (*PlayerDataGetResponse, error)
 	// Moves ACTIVE player-session ownership to an authority-verified node after a
 	// failover. The caller must present the player's recorded Region; the Region
-	// placement or lease authorizer must accept it. The previous owner's session
-	// epoch then becomes stale and its player-data writes are fenced.
+	// placement or lease authorizer must accept it and keeps the Region order
+	// boundary held through the session write. The previous owner's session epoch
+	// then becomes stale and its player-data writes are fenced. A missing session
+	// record is rejected; recover that case with Claim.
 	Takeover(context.Context, *PlayerSessionTakeoverRequest) (*PlayerSessionResponse, error)
+	// Claims a player whose published player-data record exists but whose session
+	// record is missing (for example after a partial restore). The caller must
+	// present the recorded Region and be authorized by that Region's placement
+	// and live leader lease. Claim creates a pristine ACTIVE session at epoch 1
+	// owned by the caller; ordinary Acquire fails closed for the same state.
+	Claim(context.Context, *PlayerSessionClaimRequest) (*PlayerSessionResponse, error)
 	mustEmbedUnimplementedPlayerSessionServiceServer()
 }
 
@@ -294,7 +325,7 @@ func (UnimplementedPlayerSessionServiceServer) PutPlayerData(context.Context, *P
 func (UnimplementedPlayerSessionServiceServer) GetPlayerData(context.Context, *PlayerDataGetRequest) (*PlayerDataGetResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetPlayerData not implemented")
 }
-func (UnimplementedPlayerSessionServiceServer) QueryPlayerData(context.Context, *PlayerDataQueryRequest) (*PlayerDataRecord, error) {
+func (UnimplementedPlayerSessionServiceServer) QueryPlayerData(context.Context, *PlayerDataQueryRequest) (*PlayerDataQueryResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method QueryPlayerData not implemented")
 }
 func (UnimplementedPlayerSessionServiceServer) GetPreviousPlayerData(context.Context, *PlayerDataGetRequest) (*PlayerDataGetResponse, error) {
@@ -302,6 +333,9 @@ func (UnimplementedPlayerSessionServiceServer) GetPreviousPlayerData(context.Con
 }
 func (UnimplementedPlayerSessionServiceServer) Takeover(context.Context, *PlayerSessionTakeoverRequest) (*PlayerSessionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Takeover not implemented")
+}
+func (UnimplementedPlayerSessionServiceServer) Claim(context.Context, *PlayerSessionClaimRequest) (*PlayerSessionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Claim not implemented")
 }
 func (UnimplementedPlayerSessionServiceServer) mustEmbedUnimplementedPlayerSessionServiceServer() {}
 func (UnimplementedPlayerSessionServiceServer) testEmbeddedByValue()                              {}
@@ -576,6 +610,24 @@ func _PlayerSessionService_Takeover_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _PlayerSessionService_Claim_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PlayerSessionClaimRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PlayerSessionServiceServer).Claim(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PlayerSessionService_Claim_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PlayerSessionServiceServer).Claim(ctx, req.(*PlayerSessionClaimRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // PlayerSessionService_ServiceDesc is the grpc.ServiceDesc for PlayerSessionService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -638,6 +690,10 @@ var PlayerSessionService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Takeover",
 			Handler:    _PlayerSessionService_Takeover_Handler,
+		},
+		{
+			MethodName: "Claim",
+			Handler:    _PlayerSessionService_Claim_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

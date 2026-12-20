@@ -11,8 +11,10 @@ import mc.weavery.loom.player.v1.PlayerDataGetResponse;
 import mc.weavery.loom.player.v1.PlayerDataPutRequest;
 import mc.weavery.loom.player.v1.PlayerDataPutResponse;
 import mc.weavery.loom.player.v1.PlayerDataQueryRequest;
+import mc.weavery.loom.player.v1.PlayerDataQueryResponse;
 import mc.weavery.loom.player.v1.PlayerDataRecord;
 import mc.weavery.loom.player.v1.PlayerSession;
+import mc.weavery.loom.player.v1.PlayerSessionClaimRequest;
 import mc.weavery.loom.player.v1.PlayerSessionResponse;
 import mc.weavery.loom.player.v1.PlayerSessionServiceGrpc;
 import mc.weavery.loom.player.v1.PlayerSessionState;
@@ -51,6 +53,10 @@ final class PlayerDataClientTest {
     private PlayerDataGetRequest previousRequest;
     private PlayerDataQueryRequest queryRequest;
     private PlayerSessionTakeoverRequest takeoverRequest;
+    private PlayerSessionClaimRequest claimRequest;
+    private String queryOwner = "node-a";
+    private long queryEpoch = 2;
+    private PlayerSessionState queryState = PlayerSessionState.PLAYER_SESSION_STATE_ACTIVE;
 
     @BeforeEach
     void start() throws Exception {
@@ -86,13 +92,15 @@ final class PlayerDataClientTest {
 
                     @Override
                     public void queryPlayerData(PlayerDataQueryRequest request,
-                                                StreamObserver<PlayerDataRecord> observer) {
+                                                StreamObserver<PlayerDataQueryResponse> observer) {
                         queryRequest = request;
                         if (nextError != null) {
                             observer.onError(nextError.asRuntimeException());
                             return;
                         }
-                        observer.onNext(nextRecord);
+                        observer.onNext(PlayerDataQueryResponse.newBuilder().setRecord(nextRecord)
+                                .setCurrentOwnerNodeId(queryOwner).setCurrentSessionEpoch(queryEpoch)
+                                .setSessionState(queryState).build());
                         observer.onCompleted();
                     }
 
@@ -100,6 +108,18 @@ final class PlayerDataClientTest {
                     public void takeover(PlayerSessionTakeoverRequest request,
                                          StreamObserver<PlayerSessionResponse> observer) {
                         takeoverRequest = request;
+                        if (nextError != null) {
+                            observer.onError(nextError.asRuntimeException());
+                            return;
+                        }
+                        observer.onNext(PlayerSessionResponse.newBuilder().setSession(nextSession).build());
+                        observer.onCompleted();
+                    }
+
+                    @Override
+                    public void claim(PlayerSessionClaimRequest request,
+                                      StreamObserver<PlayerSessionResponse> observer) {
+                        claimRequest = request;
                         if (nextError != null) {
                             observer.onError(nextError.asRuntimeException());
                             return;
@@ -153,6 +173,8 @@ final class PlayerDataClientTest {
                 () -> client.putPlayerData(PLAYER, 2, 0, SNAPSHOT, CHECKSUM, "bad world!", 100, 100));
         assertThrows(IllegalArgumentException.class,
                 () -> client.putPlayerData(PLAYER, 2, 0, SNAPSHOT, CHECKSUM, "", 100, 100));
+        assertThrows(IllegalArgumentException.class,
+                () -> client.putPlayerData(PLAYER, 2, 0, SNAPSHOT, CHECKSUM, null, 0, 0));
         assertEquals("node-a", putRequest.getNodeId());
         nextRecord = record(2, 1, "node-a", "node-b", 2, CHECKSUM, SNAPSHOT.length, 0, "", REGION_WORLD, 100, 100);
         assertThrows(IllegalStateException.class,
@@ -191,14 +213,31 @@ final class PlayerDataClientTest {
 
     @Test
     void queryAndTakeoverValidateRecordAndResponse() {
-        PlayerDataRecordView metadata = client.queryPlayerData(PLAYER);
+        PlayerDataQueryView query = client.queryPlayerData(PLAYER);
         assertEquals("node-a", queryRequest.getNodeId());
         assertEquals(PLAYER.toString(), queryRequest.getPlayerUuid());
+        PlayerDataRecordView metadata = query.record();
         assertEquals(1, metadata.version());
         assertEquals("node-a", metadata.ownerNodeId());
         assertEquals(2, metadata.sessionEpoch());
         assertTrue(metadata.hasRegion());
         assertEquals(REGION_WORLD, metadata.regionWorld());
+        assertEquals("node-a", query.currentOwnerNodeId());
+        assertEquals(2, query.currentSessionEpoch());
+        assertEquals(PlayerSessionView.State.ACTIVE, query.sessionState());
+        assertTrue(query.hasSession());
+        queryOwner = "";
+        queryEpoch = 0;
+        queryState = PlayerSessionState.PLAYER_SESSION_STATE_UNSPECIFIED;
+        PlayerDataQueryView missingSession = client.queryPlayerData(PLAYER);
+        assertEquals("", missingSession.currentOwnerNodeId());
+        assertEquals(0, missingSession.currentSessionEpoch());
+        assertTrue(missingSession.sessionState() == null && !missingSession.hasSession());
+        queryOwner = "node-a";
+        assertThrows(IllegalStateException.class, () -> client.queryPlayerData(PLAYER));
+        queryOwner = "node-a";
+        queryEpoch = 2;
+        queryState = PlayerSessionState.PLAYER_SESSION_STATE_ACTIVE;
         PlayerSessionView taken = client.takeover(PLAYER, 1, REGION_WORLD, 100, 100);
         assertEquals(1, takeoverRequest.getExpectedSessionEpoch());
         assertEquals(REGION_WORLD, takeoverRequest.getRegionWorld());
@@ -223,6 +262,30 @@ final class PlayerDataClientTest {
         assertThrows(IllegalStateException.class, () -> client.queryPlayerData(PLAYER));
         nextRecord = record(2, 1, "node-a", "node-a", 1, CHECKSUM, SNAPSHOT.length, 0, "", "", 1, 0);
         assertThrows(IllegalStateException.class, () -> client.queryPlayerData(PLAYER));
+    }
+
+    @Test
+    void claimSendsRecordedRegionAndValidatesPristineEpochOne() {
+        nextSession = active("node-a", 1);
+        PlayerSessionView claimed = client.claim(PLAYER, REGION_WORLD, 100, 100);
+        assertEquals("node-a", claimRequest.getNodeId());
+        assertEquals(PLAYER.toString(), claimRequest.getPlayerUuid());
+        assertEquals(REGION_WORLD, claimRequest.getRegionWorld());
+        assertEquals(100, claimRequest.getRegionX());
+        assertEquals(100, claimRequest.getRegionZ());
+        assertEquals(1, claimed.sessionEpoch());
+        assertEquals("node-a", claimed.ownerNodeId());
+        assertEquals(PlayerSessionView.State.ACTIVE, claimed.state());
+        assertThrows(IllegalArgumentException.class, () -> client.claim(PLAYER, "", 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> client.claim(PLAYER, "bad world!", 0, 0));
+        nextSession = active("node-a", 2);
+        assertThrows(IllegalStateException.class, () -> client.claim(PLAYER, REGION_WORLD, 100, 100));
+        nextSession = active("node-b", 1);
+        assertThrows(IllegalStateException.class, () -> client.claim(PLAYER, REGION_WORLD, 100, 100));
+        nextError = Status.PERMISSION_DENIED.withDescription("claim denied");
+        StatusRuntimeException denied = assertThrows(StatusRuntimeException.class,
+                () -> client.claim(PLAYER, REGION_WORLD, 100, 100));
+        assertEquals(Status.Code.PERMISSION_DENIED, denied.getStatus().getCode());
     }
 
     private void replyGet(StreamObserver<PlayerDataGetResponse> observer) {

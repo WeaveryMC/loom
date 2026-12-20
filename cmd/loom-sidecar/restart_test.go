@@ -43,6 +43,7 @@ func testPlayerSessionRestartRecovery(t *testing.T, restartTarget string) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
+	metadataPath := writeCoordinatorMetadata(t, directory)
 	type startupInfo struct {
 		NodeID          string   `json:"node_id"`
 		GRPCAddress     string   `json:"grpc_address"`
@@ -54,6 +55,7 @@ func testPlayerSessionRestartRecovery(t *testing.T, restartTarget string) {
 			"serve-region-authority",
 			"--store", filepath.Join(directory, "region-authority-store"),
 			"--player-session-store", filepath.Join(directory, "player-session-store"),
+			"--coordinator-metadata", metadataPath,
 			"--identity", filepath.Join(directory, "coordinator.key"),
 			"--listen", coordinatorListen,
 			"--allow-worker", nodeA+"="+peerA,

@@ -9,15 +9,18 @@ import mc.weavery.loom.player.v1.PlayerDataGetResponse;
 import mc.weavery.loom.player.v1.PlayerDataPutRequest;
 import mc.weavery.loom.player.v1.PlayerDataPutResponse;
 import mc.weavery.loom.player.v1.PlayerDataQueryRequest;
+import mc.weavery.loom.player.v1.PlayerDataQueryResponse;
 import mc.weavery.loom.player.v1.PlayerDataRecord;
 import mc.weavery.loom.player.v1.PlayerSessionAcquireRequest;
 import mc.weavery.loom.player.v1.PlayerSessionBeginRequest;
+import mc.weavery.loom.player.v1.PlayerSessionClaimRequest;
 import mc.weavery.loom.player.v1.PlayerSessionJoinIntent;
 import mc.weavery.loom.player.v1.PlayerSessionJoinResponse;
 import mc.weavery.loom.player.v1.PlayerSessionQueryRequest;
 import mc.weavery.loom.player.v1.PlayerSessionResponse;
 import mc.weavery.loom.player.v1.PlayerSessionSealRequest;
 import mc.weavery.loom.player.v1.PlayerSessionServiceGrpc;
+import mc.weavery.loom.player.v1.PlayerSessionState;
 import mc.weavery.loom.player.v1.PlayerSessionTakeoverRequest;
 import mc.weavery.loom.player.v1.PlayerSessionTransitionRequest;
 
@@ -85,7 +88,8 @@ public final class PlayerSessionClient implements AutoCloseable {
      * Publishes a complete player-data snapshot fenced by the ACTIVE owner session
      * epoch and an expected-version compare-and-set. The player Region is stored
      * with the record so a later takeover can be fenced by Region placement or
-     * lease ownership. Pass empty regionWorld when no Region is known.
+     * lease ownership. The player Region is required and the coordinator verifies
+     * that this node holds its placement and live leader lease.
      */
     public PlayerDataView putPlayerData(UUID playerUuid, long sessionEpoch, long expectedVersion,
                                         byte[] snapshot, String snapshotChecksum,
@@ -97,7 +101,7 @@ public final class PlayerSessionClient implements AutoCloseable {
         }
         requireSnapshot(snapshot);
         requireChecksum(snapshotChecksum);
-        requirePlayerRegion(regionWorld, regionX, regionZ, false);
+        requirePlayerRegion(regionWorld, regionX, regionZ, true);
         if (!MessageDigest.isEqual(HexFormat.of().parseHex(snapshotChecksum), sha256(snapshot))) {
             throw new IllegalArgumentException("player data checksum does not match snapshot bytes");
         }
@@ -136,14 +140,34 @@ public final class PlayerSessionClient implements AutoCloseable {
     }
 
     /**
-     * Reads record metadata only (no snapshot bytes). Any authenticated worker may
-     * call it to discover the recorded Region and version before a takeover.
+     * Reads record metadata (no snapshot bytes) together with the current session
+     * owner, epoch, and state. The record's ownerNodeId/sessionEpoch identify the
+     * version's publisher; the current fields describe the live session and
+     * sessionState is null when no session record exists.
      */
-    public PlayerDataRecordView queryPlayerData(UUID playerUuid) {
+    public PlayerDataQueryView queryPlayerData(UUID playerUuid) {
         String player = requirePlayer(playerUuid);
-        PlayerDataRecord record = stub().queryPlayerData(PlayerDataQueryRequest.newBuilder()
+        PlayerDataQueryResponse response = stub().queryPlayerData(PlayerDataQueryRequest.newBuilder()
                 .setNodeId(nodeId).setPlayerUuid(player).build());
-        return playerDataRecord(record, playerUuid);
+        if (response == null || !response.hasRecord()) {
+            throw new IllegalStateException("queryPlayerData response omitted the record");
+        }
+        PlayerDataRecordView record = playerDataRecord(response.getRecord(), playerUuid);
+        PlayerSessionView.State state = sessionState(response.getSessionState());
+        if (state == null) {
+            require(response.getCurrentOwnerNodeId().isEmpty() && response.getCurrentSessionEpoch() == 0,
+                    "QueryPlayerData without a session reported a current owner or epoch");
+            return new PlayerDataQueryView(record, "", 0, null);
+        }
+        require(validOptionalNode(response.getCurrentOwnerNodeId()) && response.getCurrentSessionEpoch() > 0,
+                "QueryPlayerData returned invalid current session metadata");
+        require(switch (state) {
+                    case ACTIVE, SEALING, COMMITTED -> !response.getCurrentOwnerNodeId().isEmpty();
+                    case SEALED, TARGET_READY -> response.getCurrentOwnerNodeId().isEmpty();
+                },
+                "QueryPlayerData current owner does not match the session state");
+        return new PlayerDataQueryView(record, response.getCurrentOwnerNodeId(),
+                response.getCurrentSessionEpoch(), state);
     }
 
     /**
@@ -165,6 +189,29 @@ public final class PlayerSessionClient implements AutoCloseable {
                         && session.transferId().isEmpty(),
                 "Takeover did not return a pristine ACTIVE session owned by this node");
         return observe(session);
+    }
+
+    /**
+     * Claims a player whose published player data exists without a session record
+     * (for example after a partial restore). The caller must present the recorded
+     * Region and be authorized for it; the coordinator creates a pristine ACTIVE
+     * session at epoch 1 owned by this node. Ordinary Acquire fails closed for the
+     * same state. The per-client observed epoch is reset because a Claim recovers
+     * a lost session record rather than advancing an existing epoch.
+     */
+    public PlayerSessionView claim(UUID playerUuid, String regionWorld, int regionX, int regionZ) {
+        String player = requirePlayer(playerUuid);
+        requirePlayerRegion(regionWorld, regionX, regionZ, true);
+        PlayerSessionView session = session(stub().claim(PlayerSessionClaimRequest.newBuilder()
+                .setNodeId(nodeId).setPlayerUuid(player).setRegionWorld(regionWorld)
+                .setRegionX(regionX).setRegionZ(regionZ).build()), playerUuid);
+        require(session.state() == PlayerSessionView.State.ACTIVE && session.ownerNodeId().equals(nodeId)
+                        && session.sessionEpoch() == 1 && session.sourceNodeId().isEmpty()
+                        && session.targetNodeId().isEmpty() && session.transferId().isEmpty()
+                        && session.transferSourceEpoch() == 0 && session.snapshotChecksum().isEmpty(),
+                "Claim did not return a pristine ACTIVE epoch 1 session owned by this node");
+        observedEpochs.put(playerUuid, session.sessionEpoch());
+        return session;
     }
 
     private static PlayerDataView playerData(PlayerDataRecord record, UUID playerUuid, byte[] snapshot) {
@@ -433,21 +480,28 @@ public final class PlayerSessionClient implements AutoCloseable {
                 || session.getSnapshotChecksum().isEmpty() != (session.getSnapshotSize() == 0)) {
             throw new IllegalStateException("invalid player-session identity, epoch, or snapshot metadata");
         }
-        PlayerSessionView.State state = switch (session.getState()) {
-            case PLAYER_SESSION_STATE_ACTIVE -> PlayerSessionView.State.ACTIVE;
-            case PLAYER_SESSION_STATE_SEALING -> PlayerSessionView.State.SEALING;
-            case PLAYER_SESSION_STATE_SEALED -> PlayerSessionView.State.SEALED;
-            case PLAYER_SESSION_STATE_TARGET_READY -> PlayerSessionView.State.TARGET_READY;
-            case PLAYER_SESSION_STATE_COMMITTED -> PlayerSessionView.State.COMMITTED;
-            case PLAYER_SESSION_STATE_UNSPECIFIED, UNRECOGNIZED ->
-                    throw new IllegalStateException("player-session response has an unknown state");
-        };
+        PlayerSessionView.State state = sessionState(session.getState());
+        if (state == null) {
+            throw new IllegalStateException("player-session response has an unknown state");
+        }
         PlayerSessionView view = new PlayerSessionView(session.getFormatVersion(), UUID.fromString(player),
                 session.getSessionEpoch(), session.getOwnerNodeId(), state, session.getSourceNodeId(),
                 session.getTargetNodeId(), session.getTransferId(), session.getTransferSourceEpoch(),
                 session.getSnapshotChecksum(), session.getSnapshotSize(), session.getTransferSent());
         validateState(view);
         return view;
+    }
+
+    private static PlayerSessionView.State sessionState(PlayerSessionState state) {
+        return switch (state) {
+            case PLAYER_SESSION_STATE_UNSPECIFIED -> null;
+            case PLAYER_SESSION_STATE_ACTIVE -> PlayerSessionView.State.ACTIVE;
+            case PLAYER_SESSION_STATE_SEALING -> PlayerSessionView.State.SEALING;
+            case PLAYER_SESSION_STATE_SEALED -> PlayerSessionView.State.SEALED;
+            case PLAYER_SESSION_STATE_TARGET_READY -> PlayerSessionView.State.TARGET_READY;
+            case PLAYER_SESSION_STATE_COMMITTED -> PlayerSessionView.State.COMMITTED;
+            case UNRECOGNIZED -> throw new IllegalStateException("player-session response has an unknown state");
+        };
     }
 
     private static void validateState(PlayerSessionView session) {

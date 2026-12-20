@@ -53,17 +53,19 @@ func (source metadataPlacementSource) Placements(_ context.Context) (map[region.
 	return placements, nil
 }
 
-// regionTakeoverAuthorizer authorizes a player-session takeover only when the
-// caller still holds the live leader lease (and, when configured, the active
-// placement) for the player's recorded Region. Without a placement source the
-// live lease remains the authority; a stale or fenced node holds neither.
-type regionTakeoverAuthorizer struct {
+// regionSessionAuthorizer authorizes player-data publish and player-session
+// takeover/claim only while the caller still holds the active placement and
+// live leader lease for the player's Region. It runs the local session/store
+// write inside authority.Service.WithLeaderLease, which holds the Region order
+// boundary so a ForceHandoff or ownership transition cannot interleave between
+// authorization and the write. The coordinator requires --coordinator-metadata
+// when player sessions are enabled, so placement enforcement is never skipped.
+type regionSessionAuthorizer struct {
 	service *authority.Service
 }
 
-func (authorizer regionTakeoverAuthorizer) AuthorizeTakeover(ctx context.Context, nodeID, _ string, playerRegion region.ID) error {
-	_, err := authorizer.service.LeaderLease(ctx, nodeID, playerRegion)
-	return err
+func (authorizer regionSessionAuthorizer) WithPlayerRegionLease(ctx context.Context, nodeID, _ string, playerRegion region.ID, use func(authority.Lease) error) error {
+	return authorizer.service.WithLeaderLease(ctx, nodeID, playerRegion, use)
 }
 
 type workerFlags map[string]string
@@ -86,7 +88,7 @@ func runRegionAuthority(arguments []string) error {
 	root := flags.String("store", "", "dedicated local directory for Region lease records")
 	playerSessionRoot := flags.String("player-session-store", "", "experimental independent player session bbolt directory")
 	journalRoot := flags.String("world-store", "", "separate local directory for the experimental chunk journal")
-	coordinatorMetadata := flags.String("coordinator-metadata", "", "optional coordinator metadata path used to enforce Region placements")
+	coordinatorMetadata := flags.String("coordinator-metadata", "", "coordinator metadata path used to enforce Region placements (required with --player-session-store)")
 	identity := flags.String("identity", ".loom/region-authority.key", "libp2p identity key path")
 	var listen, advertise multiaddrs
 	workers := make(workerFlags)
@@ -98,6 +100,9 @@ func runRegionAuthority(arguments []string) error {
 	}
 	if flags.NArg() != 0 {
 		return errors.New("serve-region-authority takes flags only")
+	}
+	if err := validatePlayerSessionMetadata(*playerSessionRoot, *coordinatorMetadata); err != nil {
+		return err
 	}
 	members, err := authority.NewMembership(workers)
 	if err != nil {
@@ -181,7 +186,7 @@ func runRegionAuthority(arguments []string) error {
 	defer server.Stop()
 	regionv1.RegisterRegionServiceServer(server, bridge)
 	if playerSessions != nil {
-		playerService, err := sidecar.NewPlayerSessionAuthorityWithAuthorizer(playerSessions, members, regionTakeoverAuthorizer{service})
+		playerService, err := sidecar.NewPlayerSessionAuthorityWithAuthorizer(playerSessions, members, regionSessionAuthorizer{service})
 		if err != nil {
 			return err
 		}
@@ -233,4 +238,15 @@ func runRegionAuthority(arguments []string) error {
 		return nil
 	}
 	return err
+}
+
+// validatePlayerSessionMetadata fails closed at startup when player sessions
+// are enabled without a placement source. Without this check a misconfigured
+// production coordinator would accept Takeover/Claim/Put authorized only by a
+// live lease and silently skip placement ownership.
+func validatePlayerSessionMetadata(playerSessionRoot, coordinatorMetadata string) error {
+	if playerSessionRoot != "" && coordinatorMetadata == "" {
+		return errors.New("--coordinator-metadata is required when --player-session-store is enabled")
+	}
+	return nil
 }
