@@ -26,15 +26,25 @@ service PlayerSessionService {
   rpc PutPlayerData(PlayerDataPutRequest) returns (PlayerDataPutResponse);
   rpc GetPlayerData(PlayerDataGetRequest) returns (PlayerDataGetResponse);
   // Metadata-only read used to discover the recorded player Region and version
-  // before an authority-verified takeover. It never returns snapshot bytes.
-  rpc QueryPlayerData(PlayerDataQueryRequest) returns (PlayerDataRecord);
+  // before an authority-verified takeover or claim. It never returns snapshot
+  // bytes; current_owner_node_id/current_session_epoch/session_state describe
+  // the live session rather than the last record publisher.
+  rpc QueryPlayerData(PlayerDataQueryRequest) returns (PlayerDataQueryResponse);
   // Returns the retained previous snapshot version for rollback or inspection.
   rpc GetPreviousPlayerData(PlayerDataGetRequest) returns (PlayerDataGetResponse);
   // Moves ACTIVE player-session ownership to an authority-verified node after a
   // failover. The caller must present the player's recorded Region; the Region
-  // placement or lease authorizer must accept it. The previous owner's session
-  // epoch then becomes stale and its player-data writes are fenced.
+  // placement or lease authorizer must accept it and keeps the Region order
+  // boundary held through the session write. The previous owner's session epoch
+  // then becomes stale and its player-data writes are fenced. A missing session
+  // record is rejected; recover that case with Claim.
   rpc Takeover(PlayerSessionTakeoverRequest) returns (PlayerSessionResponse);
+  // Claims a player whose published player-data record exists but whose session
+  // record is missing (for example after a partial restore). The caller must
+  // present the recorded Region and be authorized by that Region's placement
+  // and live leader lease. Claim creates a pristine ACTIVE session at epoch 1
+  // owned by the caller; ordinary Acquire fails closed for the same state.
+  rpc Claim(PlayerSessionClaimRequest) returns (PlayerSessionResponse);
 }
 
 enum PlayerSessionState {
@@ -131,6 +141,15 @@ message PlayerSessionTakeoverRequest {
   int32 region_z = 6;
 }
 
+message PlayerSessionClaimRequest {
+  string node_id = 1;
+  string player_uuid = 2;
+  // The player's recorded Region; it must match the latest PlayerDataRecord.
+  string region_world = 3;
+  int32 region_x = 4;
+  int32 region_z = 5;
+}
+
 message PlayerDataRecord {
   uint64 format_version = 1;
   string player_uuid = 2;
@@ -140,6 +159,8 @@ message PlayerDataRecord {
   string snapshot_checksum = 5;
   int64 snapshot_size = 6;
   // The session owner and epoch that published this version.
+  // These are publisher metadata; QueryPlayerData also reports the live session
+  // owner/epoch/state separately.
   string owner_node_id = 7;
   uint64 session_epoch = 8;
   // The retained previous version; zero/empty for version 1.
@@ -163,7 +184,9 @@ message PlayerDataPutRequest {
   // The version the caller last observed, or 0 when no snapshot exists yet.
   uint64 expected_version = 6;
   // The player's Region at save time. Stored with the version so a later
-  // takeover can be fenced by Region placement or lease ownership.
+  // takeover can be fenced by Region placement or lease ownership. Every Put
+  // must carry the player's current Region and the caller must hold the live
+  // leader lease (and placement when configured) for it.
   string region_world = 7;
   int32 region_x = 8;
   int32 region_z = 9;
@@ -176,6 +199,18 @@ message PlayerDataPutResponse {
 message PlayerDataQueryRequest {
   string node_id = 1;
   string player_uuid = 2;
+}
+
+// PlayerDataQueryResponse pairs the latest published record metadata with the
+// current session record. The record's owner_node_id/session_epoch identify the
+// version's publisher; current_owner_node_id/current_session_epoch/session_state
+// come from the live session record and are empty/zero/UNSPECIFIED when no
+// session record exists.
+message PlayerDataQueryResponse {
+  PlayerDataRecord record = 1;
+  string current_owner_node_id = 2;
+  uint64 current_session_epoch = 3;
+  PlayerSessionState session_state = 4;
 }
 
 message PlayerDataGetRequest {
@@ -194,7 +229,9 @@ message PlayerDataGetResponse {
 // error. Status.details contains one PlayerDataFence message.
 message PlayerDataFence {
   // session_missing, session_not_active, not_owner, session_epoch_mismatch,
-  // version_conflict, or region_mismatch.
+  // version_conflict, region_missing, region_mismatch, or
+  // player_data_without_session (Acquire conflict; use an authorized Claim or
+  // Takeover).
   string reason = 1;
   uint64 current_version = 2;
   string owner_node_id = 3;

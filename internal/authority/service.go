@@ -128,28 +128,47 @@ func (service *Service) AuthorizeWrite(ctx context.Context, nodeID string, id re
 // LeaderLease returns the caller's live leader lease for id, including the
 // active placement when placement enforcement is configured. It is a read-only
 // authorization check for protocols (such as player-session takeover) that must
-// be fenced by the same Region ownership without moving the Region lease.
+// be fenced by the same Region ownership without moving the Region lease. It
+// releases the Region order boundary before returning; callers that must bind a
+// follow-up write to the same lease use WithLeaderLease instead.
 func (service *Service) LeaderLease(ctx context.Context, nodeID string, id region.ID) (Lease, error) {
-	if !ValidNodeID(nodeID) {
-		return Lease{}, ErrInvalidRequest
-	}
-	if err := id.Validate(); err != nil {
-		return Lease{}, ErrInvalidRequest
-	}
-	if err := service.requirePlacement(ctx, nodeID, id); err != nil {
-		return Lease{}, err
-	}
-	state, err := service.store.snapshot(ctx, id)
+	var lease Lease
+	err := service.WithLeaderLease(ctx, nodeID, id, func(verified Lease) error {
+		lease = verified
+		return nil
+	})
 	if err != nil {
 		return Lease{}, err
 	}
-	if state.State != region.Leader || state.Owner != nodeID {
-		return Lease{}, region.ErrNotOwner
+	return lease, nil
+}
+
+// WithLeaderLease verifies the caller's placement and live leader lease for id
+// and invokes use while the Region order boundary is held. Ownership
+// transitions (ForceHandoff, Acquire, Release, Prepare, Activate, Abort,
+// Complete) require the exclusive order boundary, so none can interleave
+// between the verification and use. Renewals hold only the writer lock and may
+// extend the expiry; they never shorten or move the lease. Implementations must
+// treat the verified lease (including its epoch and expiry) as a precondition
+// rather than discarding it. use must not reenter Service methods that acquire
+// the Region order or writer lock (and must not retain the lease beyond use).
+func (service *Service) WithLeaderLease(ctx context.Context, nodeID string, id region.ID, use func(Lease) error) error {
+	if !ValidNodeID(nodeID) || id.Validate() != nil || use == nil {
+		return ErrInvalidRequest
 	}
-	if !service.now().UTC().Before(state.ExpiresAt) {
-		return Lease{}, region.ErrLeaseExpired
+	if err := service.requirePlacement(ctx, nodeID, id); err != nil {
+		return err
 	}
-	return state.Lease, nil
+	return service.store.withOrder(ctx, id, func(snapshot func() record) error {
+		state := snapshot()
+		if state.State != region.Leader || state.Owner != nodeID {
+			return region.ErrNotOwner
+		}
+		if !service.now().UTC().Before(state.ExpiresAt) {
+			return region.ErrLeaseExpired
+		}
+		return use(state.Lease)
+	})
 }
 
 // WithWritableLease holds the Region order boundary until local storage returns.

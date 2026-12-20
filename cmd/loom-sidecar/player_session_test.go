@@ -39,11 +39,13 @@ func TestPlayerSessionAuthorityProcesses(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
+	metadataPath := writeCoordinatorMetadata(t, directory)
 
 	coordinator := startCommand(t, coordinatorBinary,
 		"serve-region-authority",
 		"--store", filepath.Join(directory, "region-authority-store"),
 		"--player-session-store", filepath.Join(directory, "player-session-store"),
+		"--coordinator-metadata", metadataPath,
 		"--identity", filepath.Join(directory, "coordinator.key"),
 		"--listen", "/ip4/127.0.0.1/udp/0/quic-v1",
 		"--allow-worker", nodeA+"="+peerA,
