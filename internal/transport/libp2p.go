@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
@@ -15,9 +17,11 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	coreprotocol "github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/host/eventbus"
+	circuitv2 "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
 	relayv2 "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
 	libp2pping "github.com/libp2p/go-libp2p/p2p/protocol/ping"
 	ma "github.com/multiformats/go-multiaddr"
+	manet "github.com/multiformats/go-multiaddr/net"
 )
 
 const (
@@ -27,11 +31,22 @@ const (
 )
 
 type libp2pTransport struct {
-	host host.Host
+	host   host.Host
+	relayM sync.Mutex
+	// privateRelayAddrs holds circuit addresses (without the local /p2p/<self>
+	// suffix) for static relays whose configured address is not public; they are
+	// explicitly reserved and advertised through the address factory.
+	privateRelayAddrs map[peer.ID][]ma.Multiaddr
+	relaySnapshot     atomic.Pointer[[]ma.Multiaddr]
+	cancel            context.CancelFunc
+	background        sync.WaitGroup
 }
 
 // NewLibp2p starts a node with encrypted transports and the ping protocol enabled.
-func NewLibp2p(_ context.Context, config Config) (Transport, error) {
+func NewLibp2p(ctx context.Context, config Config) (Transport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	key, err := LoadOrCreateIdentity(config.IdentityPath)
 	if err != nil {
 		return nil, err
@@ -43,6 +58,7 @@ func NewLibp2p(_ context.Context, config Config) (Transport, error) {
 	if listen == nil {
 		listen = DefaultListenAddresses()
 	}
+	transport := &libp2pTransport{privateRelayAddrs: make(map[peer.ID][]ma.Multiaddr)}
 	options := []libp2p.Option{
 		libp2p.Identity(key),
 		libp2p.ListenAddrStrings(listen...),
@@ -54,35 +70,72 @@ func NewLibp2p(_ context.Context, config Config) (Transport, error) {
 	if config.ForcePublic {
 		options = append(options, libp2p.ForceReachabilityPublic())
 	}
-	if len(config.AdvertiseAddresses) > 0 {
-		advertised := make([]ma.Multiaddr, 0, len(config.AdvertiseAddresses))
-		for _, address := range config.AdvertiseAddresses {
-			parsed, err := ma.NewMultiaddr(address)
-			if err != nil {
-				return nil, fmt.Errorf("parse advertise address: %w", err)
-			}
-			advertised = append(advertised, parsed)
+	var advertised []ma.Multiaddr
+	for _, address := range config.AdvertiseAddresses {
+		parsed, err := ma.NewMultiaddr(address)
+		if err != nil {
+			return nil, fmt.Errorf("parse advertise address: %w", err)
 		}
-		options = append(options, libp2p.AddrsFactory(func([]ma.Multiaddr) []ma.Multiaddr {
-			return advertised
-		}))
+		advertised = append(advertised, parsed)
 	}
 	if config.NATService {
 		options = append(options, libp2p.EnableNATService())
 	}
-	if len(config.StaticRelays) > 0 {
-		relays := make([]peer.AddrInfo, 0, len(config.StaticRelays))
-		for _, address := range config.StaticRelays {
-			info, err := peer.AddrInfoFromString(address)
-			if err != nil {
-				return nil, fmt.Errorf("parse static relay: %w", err)
-			}
-			if info.ID == "" {
-				return nil, errors.New("static relay must include a node ID")
-			}
-			relays = append(relays, *info)
+	var autoRelays, explicitRelays []peer.AddrInfo
+	for _, address := range config.StaticRelays {
+		info, err := peer.AddrInfoFromString(address)
+		if err != nil {
+			return nil, fmt.Errorf("parse static relay: %w", err)
 		}
-		options = append(options, libp2p.EnableAutoRelayWithStaticRelays(relays))
+		if info.ID == "" {
+			return nil, errors.New("static relay must include a node ID")
+		}
+		if len(info.Addrs) == 0 {
+			return nil, errors.New("static relay must include an address")
+		}
+		// AutoRelay only advertises/publicly reserves relay addresses that are
+		// publicly routable. Static relays with loopback or private addresses
+		// (loopback POC and private LAN deployments) get an explicit Circuit
+		// Relay v2 reservation below instead of being silently filtered out.
+		public := false
+		for _, addr := range info.Addrs {
+			if manet.IsPublicAddr(addr) {
+				public = true
+				break
+			}
+		}
+		if public {
+			autoRelays = append(autoRelays, *info)
+		} else {
+			explicitRelays = append(explicitRelays, *info)
+		}
+	}
+	if len(autoRelays) > 0 {
+		options = append(options, libp2p.EnableAutoRelayWithStaticRelays(autoRelays))
+	}
+	if len(advertised) > 0 || len(explicitRelays) > 0 {
+		options = append(options, libp2p.AddrsFactory(func(addrs []ma.Multiaddr) []ma.Multiaddr {
+			base := addrs
+			if len(advertised) > 0 {
+				base = make([]ma.Multiaddr, 0, len(advertised)+len(addrs))
+				base = append(base, advertised...)
+				// AutoRelay circuit addresses are still reachable through the
+				// relay even when a direct --advertise address is configured.
+				for _, addr := range addrs {
+					if strings.Contains(addr.String(), "/p2p-circuit") {
+						base = append(base, addr)
+					}
+				}
+			}
+			private := transport.privateRelayAddresses()
+			if len(private) == 0 {
+				return base
+			}
+			result := make([]ma.Multiaddr, 0, len(base)+len(private))
+			result = append(result, base...)
+			result = append(result, private...)
+			return result
+		}))
 	}
 	if config.EnableHolePunching {
 		options = append(options, libp2p.EnableHolePunching())
@@ -113,7 +166,104 @@ func NewLibp2p(_ context.Context, config Config) (Transport, error) {
 	if err != nil {
 		return nil, fmt.Errorf("start libp2p host: %w", err)
 	}
-	return &libp2pTransport{host: h}, nil
+	transport.host = h
+	if len(explicitRelays) > 0 {
+		runCtx, cancel := context.WithCancel(ctx)
+		transport.cancel = cancel
+		for _, relay := range explicitRelays {
+			relay := relay
+			transport.background.Add(1)
+			go func() {
+				defer transport.background.Done()
+				transport.maintainPrivateRelay(runCtx, relay)
+			}()
+		}
+	}
+	return transport, nil
+}
+
+// maintainPrivateRelay holds a Circuit Relay v2 reservation for a static relay
+// whose configured address is not publicly routable. The reservation address is
+// published through the address factory only after the relay accepts it, and is
+// refreshed before expiry. Failures retry until the node context is cancelled.
+func (transport *libp2pTransport) maintainPrivateRelay(ctx context.Context, relay peer.AddrInfo) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		reserveCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		expiration := time.Time{}
+		connected := transport.host.Connect(reserveCtx, relay)
+		if connected == nil {
+			reservation, err := circuitv2.Reserve(reserveCtx, transport.host, relay)
+			if err == nil {
+				expiration = reservation.Expiration
+				transport.setPrivateRelay(relay, true)
+			} else {
+				connected = err
+			}
+		}
+		cancel()
+		if connected != nil {
+			transport.setPrivateRelay(relay, false)
+			if !sleepContext(ctx, time.Second) {
+				return
+			}
+			continue
+		}
+		wait := 5 * time.Minute
+		if !expiration.IsZero() {
+			wait = time.Until(expiration) - 30*time.Second
+			if wait < time.Second {
+				wait = time.Second
+			}
+		}
+		if !sleepContext(ctx, wait) {
+			return
+		}
+	}
+}
+
+func sleepContext(ctx context.Context, duration time.Duration) bool {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (transport *libp2pTransport) setPrivateRelay(relay peer.AddrInfo, active bool) {
+	circuit := ma.StringCast(fmt.Sprintf("/p2p/%s/p2p-circuit", relay.ID))
+	addrs := make([]ma.Multiaddr, 0, len(relay.Addrs))
+	for _, addr := range relay.Addrs {
+		addrs = append(addrs, addr.Encapsulate(circuit))
+	}
+	transport.relayM.Lock()
+	defer transport.relayM.Unlock()
+	if active {
+		transport.privateRelayAddrs[relay.ID] = addrs
+	} else {
+		delete(transport.privateRelayAddrs, relay.ID)
+	}
+	combined := make([]ma.Multiaddr, 0, len(transport.privateRelayAddrs))
+	for _, relayAddrs := range transport.privateRelayAddrs {
+		combined = append(combined, relayAddrs...)
+	}
+	sort.Slice(combined, func(i, j int) bool {
+		return combined[i].String() < combined[j].String()
+	})
+	transport.relaySnapshot.Store(&combined)
+}
+
+func (transport *libp2pTransport) privateRelayAddresses() []ma.Multiaddr {
+	snapshot := transport.relaySnapshot.Load()
+	if snapshot == nil {
+		return nil
+	}
+	return *snapshot
 }
 
 func relayResources(config Config) (relayv2.Resources, error) {
@@ -226,7 +376,11 @@ func (transport *libp2pTransport) OpenStream(ctx context.Context, peerAddress, p
 		return nil, err
 	}
 	info, _ := peer.AddrInfoFromString(peerAddress)
-	stream, err := transport.host.NewStream(ctx, info.ID, coreprotocol.ID(protocol))
+	// Circuit Relay v2 connections are limited connections. Application
+	// protocols that deliberately use the relay fallback must opt in; a direct
+	// connection, once available (for example after DCUtR), remains preferred by
+	// the swarm.
+	stream, err := transport.host.NewStream(network.WithAllowLimitedConn(ctx, protocol), info.ID, coreprotocol.ID(protocol))
 	if err != nil {
 		return nil, fmt.Errorf("open stream %s: %w", protocol, err)
 	}
@@ -280,5 +434,10 @@ func (transport *libp2pTransport) firstRelayAddress() string {
 }
 
 func (transport *libp2pTransport) Close() error {
-	return transport.host.Close()
+	if transport.cancel != nil {
+		transport.cancel()
+	}
+	err := transport.host.Close()
+	transport.background.Wait()
+	return err
 }

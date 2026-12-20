@@ -30,11 +30,17 @@ loom-transport listen \
 
 使用 `--wait-for-relay 75s` 等待第一个 `/p2p-circuit` 地址，避免与预约过程竞争。`--hole-punch` 会额外启用 DCUtR。打洞成功后，后续 stream 可以使用直连；relay 上的长连接需要由应用代码重新建立。Ping 报告会逐次记录 `connection_paths`，只包含 `direct` 和/或 `relay`，不输出私有地址。
 
+## Coordinator 与服务入口
+
+`loom-coordinator serve-region-authority` 支持可重复的 `--relay` 与 `--hole-punch`。配置 `--relay` 时会等待第一个 relay 预约完成（`--wait-for-relay`，默认 30s），并在启动 JSON 中输出 `relay_address`（形如 `<relay-addr>/p2p-circuit/p2p/<coordinator-peer-id>`）；sidecar 的 `--authority` 可直接使用该地址。coordinator 的 Region authority、player-session 与 WorldStore 协议共享同一个 libp2p 节点和 relay circuit。等待超时或预约被拒会以非零状态退出，不会静默跳过 relay 可达性。
+
+`loom-sidecar` 与 `loom-region-sync serve` 同样支持可重复的 `--relay`、`--hole-punch` 与 `--wait-for-relay`，成功等待后也会在启动输出中给出 `relay_address`（例如 sidecar 的 checkpoint peer 协议需要被拨号时）。
+
 ## 监听地址与发布地址
 
 `--listen` 控制本地绑定，`--advertise` 覆盖向 peer 发布的地址。当公网地址与绑定地址不同时，例如 DNS、NAT 映射或 EasyTier 主机名，应使用 `--advertise`。如果已有稳定的发现名称，不要写死会变化的 overlay IP。
 
-AutoRelay 会过滤 relay 发布中的私网地址，因此本机测试使用 loopback 上的显式 Circuit Relay v2 预约。公网节点测试必须使用可达的公网 DNS/IP 或合适的发现名称。
+AutoRelay 会过滤 relay 发布中的私网地址。Loom transport 因此对配置为 `--relay` 的非公网静态 relay 地址（loopback/私网）改用显式 Circuit Relay v2 预约并由自身发布 circuit 地址：loopback POC 可以直接工作；这不等同于 NAT 场景可用的公网 VPS relay。公网 IP/DNS 的静态 relay 仍走 AutoRelay。公网部署必须使用可达的公网 DNS/IP 或合适的发现名称，relay 的 peer 白名单必须包含所有需要预约或通过它连接的 coordinator/sidecar peer（relay 同时校验 source 与 destination）。
 
 ## 安全与当前限制
 

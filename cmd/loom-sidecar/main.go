@@ -69,6 +69,7 @@ func run(arguments []string) error {
 	playerSessions := flags.Bool("player-sessions", false, "enable the experimental player session authority proxy")
 	grpcAddress := flags.String("grpc", "127.0.0.1:50051", "local gRPC listen address")
 	holePunch := flags.Bool("hole-punch", false, "enable DCUtR hole punching")
+	waitForRelay := flags.Duration("wait-for-relay", 30*time.Second, "maximum time to wait for the first relay address when --relay is set; 0 skips waiting")
 	var listen addressFlags
 	var relays addressFlags
 	workers := make(workerFlags)
@@ -93,6 +94,9 @@ func run(arguments []string) error {
 	if len(workers) > 0 && *checkpointStore == "" {
 		return errors.New("--allow-worker requires --checkpoint-store")
 	}
+	if *waitForRelay < 0 {
+		return errors.New("--wait-for-relay cannot be negative")
+	}
 	if host, _, err := net.SplitHostPort(*grpcAddress); err != nil {
 		return fmt.Errorf("parse gRPC address: %w", err)
 	} else if host != "127.0.0.1" && host != "::1" && host != "localhost" {
@@ -112,6 +116,16 @@ func run(arguments []string) error {
 		return err
 	}
 	defer node.Close()
+	relayAddress := ""
+	if len(relays) > 0 && *waitForRelay > 0 {
+		waitCtx, cancel := context.WithTimeout(ctx, *waitForRelay)
+		relayAddress, err = node.WaitForRelayAddress(waitCtx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("wait for relay address: %w", err)
+		}
+		fmt.Fprintf(os.Stderr, "relay address: %s\n", relayAddress)
+	}
 	service, err := sidecar.NewService(node)
 	if err != nil {
 		return err
@@ -230,7 +244,8 @@ func run(arguments []string) error {
 		NodeID          string   `json:"node_id"`
 		GRPCAddress     string   `json:"grpc_address"`
 		ListenAddresses []string `json:"listen_addresses"`
-	}{NodeID: node.NodeID(), GRPCAddress: listener.Addr().String(), ListenAddresses: node.ListenAddresses()}
+		RelayAddress    string   `json:"relay_address,omitempty"`
+	}{NodeID: node.NodeID(), GRPCAddress: listener.Addr().String(), ListenAddresses: node.ListenAddresses(), RelayAddress: relayAddress}
 	if err := json.NewEncoder(os.Stdout).Encode(startup); err != nil {
 		return err
 	}

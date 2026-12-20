@@ -30,11 +30,17 @@ loom-transport listen \
 
 Use `--wait-for-relay 75s` to wait for the first `/p2p-circuit` address instead of racing the reservation. `--hole-punch` additionally enables DCUtR. A successful hole punch can make later streams use a direct connection; long-lived streams on the relay must be reopened by application code. `connection_paths` is recorded per ping attempt and contains only `direct` and/or `relay`, not private addresses.
 
+## Coordinator and service entrypoints
+
+`loom-coordinator serve-region-authority` accepts repeated `--relay` options and `--hole-punch`. When `--relay` is set it waits for the first relay reservation (`--wait-for-relay`, default 30s) and prints a `relay_address` field in its startup JSON containing the `/p2p-circuit/p2p/<coordinator-peer-id>` address. Pass that address to sidecar `--authority`; the coordinator's gRPC authority, player-session and WorldStore protocols all share the same libp2p node and relay circuit. A timeout or rejected reservation exits non-zero instead of silently skipping placement/relay reachability.
+
+`loom-sidecar` and `loom-region-sync serve` accept the same repeated `--relay`, `--hole-punch` and `--wait-for-relay` flags and also report `relay_address` when waiting succeeds. This matters when a sidecar's peer checkpoint protocol is dialed or when a peer needs its circuit address.
+
 ## Advertise versus listen
 
 `--listen` controls local binding. `--advertise` replaces addresses announced to peers. Use it when the public address differs from the bind address, such as DNS names, NAT mappings, or an EasyTier hostname. Never hardcode a changing overlay IP when a stable discovery name is available.
 
-AutoRelay filters private addresses from relay advertisements. Local tests therefore use an explicit Circuit Relay v2 reservation over loopback. Public-node tests must use a reachable public DNS/IP or an appropriate discovery name.
+AutoRelay filters private addresses from relay advertisements. Loom's transport therefore performs an explicit Circuit Relay v2 reservation and advertises the circuit address itself for static `--relay` addresses that are not publicly routable (loopback/private LAN): this makes local loopback POCs work without an external relay and is not a replacement for a public VPS relay in NAT deployments. Static relays with public IP/DNS addresses continue to use AutoRelay. Public-node deployments must use a reachable public DNS/IP or an appropriate discovery name, and the relay's peer allowlist must include every coordinator/sidecar peer that will reserve or connect through it (both source and destination are checked).
 
 ## Security and current limits
 
