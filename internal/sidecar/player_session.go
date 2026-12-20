@@ -121,6 +121,37 @@ func (service *PlayerSessionAuthority) JoinComplete(ctx context.Context, request
 	return playerSessionResponse(service.store.JoinComplete(ctx, nodeID, request.GetPlayerUuid(), request.GetTransferId(), request.GetExpectedSessionEpoch(), request.GetSnapshotChecksum()))
 }
 
+func (service *PlayerSessionAuthority) PutPlayerData(ctx context.Context, request *playerv1.PlayerDataPutRequest) (*playerv1.PlayerDataPutResponse, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	record, err := service.store.PutPlayerData(ctx, nodeID, request.GetPlayerUuid(), request.GetSnapshot(), request.GetSnapshotChecksum())
+	if err != nil {
+		return nil, playerSessionError(err)
+	}
+	return &playerv1.PlayerDataPutResponse{Record: playerDataProto(record)}, nil
+}
+
+func (service *PlayerSessionAuthority) GetPlayerData(ctx context.Context, request *playerv1.PlayerDataGetRequest) (*playerv1.PlayerDataGetResponse, error) {
+	nodeID, err := service.caller(ctx, request.GetNodeId())
+	if err != nil {
+		return nil, err
+	}
+	record, snapshot, err := service.store.GetPlayerData(ctx, nodeID, request.GetPlayerUuid())
+	if err != nil {
+		return nil, playerSessionError(err)
+	}
+	return &playerv1.PlayerDataGetResponse{Record: playerDataProto(record), Snapshot: snapshot}, nil
+}
+
+func playerDataProto(record session.PlayerDataRecord) *playerv1.PlayerDataRecord {
+	return &playerv1.PlayerDataRecord{
+		FormatVersion: record.FormatVersion, PlayerUuid: record.PlayerUUID, Version: record.Version,
+		SourceNodeId: record.SourceNodeID, SnapshotChecksum: record.SnapshotChecksum, SnapshotSize: record.SnapshotSize,
+	}
+}
+
 func playerSessionResponse(record session.Record, err error) (*playerv1.PlayerSessionResponse, error) {
 	if err != nil {
 		return nil, playerSessionError(err)
@@ -218,6 +249,14 @@ func (proxy *PlayerSessionProxy) PrepareJoin(ctx context.Context, request *playe
 
 func (proxy *PlayerSessionProxy) JoinComplete(ctx context.Context, request *playerv1.PlayerSessionTransitionRequest) (*playerv1.PlayerSessionResponse, error) {
 	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.JoinComplete)
+}
+
+func (proxy *PlayerSessionProxy) PutPlayerData(ctx context.Context, request *playerv1.PlayerDataPutRequest) (*playerv1.PlayerDataPutResponse, error) {
+	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.PutPlayerData)
+}
+
+func (proxy *PlayerSessionProxy) GetPlayerData(ctx context.Context, request *playerv1.PlayerDataGetRequest) (*playerv1.PlayerDataGetResponse, error) {
+	return forwardPlayerSession(ctx, proxy.nodeID, request, proxy.upstream.GetPlayerData)
 }
 
 func forwardPlayerSession[T interface{ GetNodeId() string }, R any](ctx context.Context, nodeID string, request T, call func(context.Context, T, ...grpc.CallOption) (R, error)) (R, error) {

@@ -4,6 +4,11 @@ import com.google.protobuf.ByteString;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import mc.weavery.loom.player.v1.PlayerSession;
+import mc.weavery.loom.player.v1.PlayerDataGetRequest;
+import mc.weavery.loom.player.v1.PlayerDataGetResponse;
+import mc.weavery.loom.player.v1.PlayerDataPutRequest;
+import mc.weavery.loom.player.v1.PlayerDataPutResponse;
+import mc.weavery.loom.player.v1.PlayerDataRecord;
 import mc.weavery.loom.player.v1.PlayerSessionAcquireRequest;
 import mc.weavery.loom.player.v1.PlayerSessionBeginRequest;
 import mc.weavery.loom.player.v1.PlayerSessionJoinIntent;
@@ -71,6 +76,49 @@ public final class PlayerSessionClient implements AutoCloseable {
         String player = requirePlayer(playerUuid);
         return observe(session(stub().query(PlayerSessionQueryRequest.newBuilder()
                 .setNodeId(nodeId).setPlayerUuid(player).build()), playerUuid));
+    }
+
+    /** Publishes the latest complete player-data snapshot; each call increments its version. */
+    public PlayerDataView putPlayerData(UUID playerUuid, byte[] snapshot, String snapshotChecksum) {
+        String player = requirePlayer(playerUuid);
+        requireSnapshot(snapshot);
+        requireChecksum(snapshotChecksum);
+        if (!MessageDigest.isEqual(HexFormat.of().parseHex(snapshotChecksum), sha256(snapshot))) {
+            throw new IllegalArgumentException("player data checksum does not match snapshot bytes");
+        }
+        PlayerDataPutResponse response = stub().putPlayerData(PlayerDataPutRequest.newBuilder()
+                .setNodeId(nodeId).setPlayerUuid(player).setSnapshot(ByteString.copyFrom(snapshot))
+                .setSnapshotChecksum(snapshotChecksum).build());
+        PlayerDataView view = playerData(response.getRecord(), playerUuid, snapshot);
+        require(view.sourceNodeId().equals(nodeId), "PutPlayerData returned a different source node");
+        return view;
+    }
+
+    /** Fetches and verifies the latest replicated player-data snapshot, or throws NOT_FOUND. */
+    public PlayerDataView getPlayerData(UUID playerUuid) {
+        String player = requirePlayer(playerUuid);
+        PlayerDataGetResponse response = stub().getPlayerData(PlayerDataGetRequest.newBuilder()
+                .setNodeId(nodeId).setPlayerUuid(player).build());
+        return playerData(response.getRecord(), playerUuid, response.getSnapshot().toByteArray());
+    }
+
+    private static PlayerDataView playerData(PlayerDataRecord record, UUID playerUuid, byte[] snapshot) {
+        require(record != null && record.getPlayerUuid().equals(playerUuid.toString()),
+                "player data record returned a different player");
+        require(record.getFormatVersion() == 1 && record.getVersion() > 0,
+                "player data record has an unsupported format or version");
+        require(validOptionalNode(record.getSourceNodeId()) && !record.getSourceNodeId().isEmpty(),
+                "player data record has an invalid source node");
+        require(CHECKSUM.matcher(record.getSnapshotChecksum()).matches(),
+                "player data record has an invalid checksum");
+        require(record.getSnapshotSize() == snapshot.length && snapshot.length > 0
+                        && snapshot.length <= MAX_SNAPSHOT_BYTES,
+                "player data snapshot size does not match the record");
+        if (!MessageDigest.isEqual(HexFormat.of().parseHex(record.getSnapshotChecksum()), sha256(snapshot))) {
+            throw new IllegalStateException("player data snapshot checksum mismatch");
+        }
+        return new PlayerDataView(record.getFormatVersion(), playerUuid, record.getVersion(),
+                record.getSourceNodeId(), record.getSnapshotChecksum(), record.getSnapshotSize(), snapshot);
     }
 
     public PlayerSessionView begin(UUID playerUuid, long expectedSessionEpoch,
