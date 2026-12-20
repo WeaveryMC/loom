@@ -18,6 +18,15 @@ service WorldStoreService {
   // One immutable full-Region checkpoint and its manifest in a single journal commit.
   rpc CommitRegionSnapshot(CommitRegionSnapshotRequest) returns (RegionSnapshotReceipt);
   rpc ReadLatestRegionSnapshot(ReadLatestRegionSnapshotRequest) returns (StoredRegionSnapshot);
+  // World metadata (level.dat and data/*.dat), independent of chunk sequences.
+  // Writes and reads are authorized by the live lease of the world's spawn
+  // Region (world,0,0); a stale owner/epoch is rejected. Each (world,name) has
+  // its own CAS sequence; version is a world-wide revision incremented by every
+  // metadata commit. Payloads are 1..16 MiB, checksum is SHA-256, and operation
+  // IDs are idempotent within (world, writer, operation_id).
+  rpc CommitWorldData(CommitWorldDataRequest) returns (WorldDataReceipt);
+  rpc ReadWorldData(ReadWorldDataRequest) returns (StoredWorldData);
+  rpc ReadWorldHead(ReadWorldHeadRequest) returns (WorldHead);
 }
 
 enum ChunkType {
@@ -158,4 +167,68 @@ message ListRegionChunkHeadsResponse {
   uint64 snapshot_sequence = 4;
   uint64 written_epoch = 5;
   string writer_node_id = 6;
+}
+
+// WorldData is world-level metadata independent of chunk payloads. Writes and
+// reads use the spawn Region (world,0,0) lease as the authorization anchor.
+message CommitWorldDataRequest {
+  string node_id = 1;
+  string world = 2;
+  // Relative metadata name such as "level.dat" or "data/chunks.dat".
+  string name = 3;
+  uint64 epoch = 4;
+  // A nonzero 16-byte ID unique to the writer and world. Retries reuse it and
+  // the exact name, previous sequence, and payload.
+  bytes operation_id = 5;
+  // The last committed sequence for (world,name), or zero for its first write.
+  uint64 previous_sequence = 6;
+  bytes payload = 7;
+}
+
+message WorldDataReceipt {
+  string world = 1;
+  string name = 2;
+  uint64 sequence = 3; // Per-(world,name) CAS sequence.
+  bytes checksum = 4; // SHA-256 of payload.
+  uint64 version = 5; // World-wide metadata revision, incremented on every commit.
+  uint64 written_epoch = 6;
+  bytes operation_id = 7;
+  string writer_node_id = 8;
+}
+
+message ReadWorldDataRequest {
+  string node_id = 1;
+  string world = 2;
+  string name = 3;
+  uint64 epoch = 4;
+}
+
+message StoredWorldData {
+  WorldDataReceipt receipt = 1;
+  bytes payload = 2;
+}
+
+message ReadWorldHeadRequest {
+  string node_id = 1;
+  string world = 2;
+  uint64 epoch = 3;
+}
+
+message WorldDataHeadEntry {
+  string name = 1;
+  uint64 sequence = 2;
+  bytes checksum = 3;
+  uint64 version = 4;
+  uint64 written_epoch = 5;
+  string writer_node_id = 6;
+}
+
+// WorldHead is the current metadata head of one world across all stored names.
+message WorldHead {
+  string world = 1;
+  // Latest world-wide metadata revision, or zero when no name has been committed.
+  uint64 version = 2;
+  repeated WorldDataHeadEntry entries = 3;
+  uint64 written_epoch = 4;
+  string writer_node_id = 5;
 }

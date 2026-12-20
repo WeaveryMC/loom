@@ -136,6 +136,16 @@ func TestWorldStorePrimaryRestartProcesses(t *testing.T) {
 
 	leaseDuration := 30 * time.Second
 	id := &regionv1.Region{World: "minecraft:overworld", X: 12, Z: -34}
+	// WorldData uses the world's spawn Region (0,0) lease as its authorization
+	// anchor. Acquire it before the chunk Region so its expiry is covered by the
+	// wait below and failover moves both leases together.
+	worldDataAnchor := &regionv1.Region{World: "minecraft:overworld", X: 0, Z: 0}
+	anchorFirst, err := regionsA.Acquire(ctx, &regionv1.AcquireRequest{
+		NodeId: nodeA, Region: worldDataAnchor, LeaseDurationMs: leaseDuration.Milliseconds(),
+	})
+	if err != nil || anchorFirst.GetEpoch() != 1 || anchorFirst.GetOwner() != nodeA {
+		t.Fatalf("source world-data anchor acquire: %v, %v", anchorFirst, err)
+	}
 	first, err := regionsA.Acquire(ctx, &regionv1.AcquireRequest{
 		NodeId: nodeA, Region: id, LeaseDurationMs: leaseDuration.Milliseconds(),
 	})
@@ -145,6 +155,16 @@ func TestWorldStorePrimaryRestartProcesses(t *testing.T) {
 	if first.GetEpoch() != 1 || first.GetOwner() != nodeA || first.GetState() != "leader" || first.GetLeaseExpiresAt() == nil {
 		t.Fatalf("unexpected source lease: %v", first)
 	}
+	worldDataOperation := bytes.Repeat([]byte{0x20}, 16)
+	worldDataWrite := &worldstorev1.CommitWorldDataRequest{
+		NodeId: nodeA, World: "minecraft:overworld", Name: "level.dat", Epoch: anchorFirst.GetEpoch(),
+		OperationId: worldDataOperation, PreviousSequence: 0, Payload: []byte("world level data v1"),
+	}
+	worldDataReceipt, err := worldStoreA.CommitWorldData(ctx, worldDataWrite)
+	if err != nil {
+		t.Fatalf("source world-data commit: %v", err)
+	}
+	requireWorldDataReceipt(t, worldDataReceipt, worldDataWrite, 1, 1)
 
 	chunk := &worldstorev1.Chunk{Region: id, X: 100, Z: -270}
 	payloadOne := []byte("complete chunk version one")
@@ -211,6 +231,29 @@ func TestWorldStorePrimaryRestartProcesses(t *testing.T) {
 	}
 	requireWorldStoreReceipt(t, receipt, firstWrite, 1)
 
+	// WorldData survives the primary restart and its original operation retries
+	// idempotently before a failover to the other owner.
+	worldDataRetry, err := worldStoreA.CommitWorldData(ctx, worldDataWrite)
+	if err != nil {
+		t.Fatalf("world-data retry after restart: %v", err)
+	}
+	requireWorldDataReceipt(t, worldDataRetry, worldDataWrite, 1, 1)
+	worldDataReadRequest := &worldstorev1.ReadWorldDataRequest{
+		NodeId: nodeA, World: "minecraft:overworld", Name: "level.dat", Epoch: anchorFirst.GetEpoch(),
+	}
+	storedWorldData, err := worldStoreA.ReadWorldData(ctx, worldDataReadRequest)
+	if err != nil || !bytes.Equal(storedWorldData.GetPayload(), worldDataWrite.GetPayload()) {
+		t.Fatalf("world-data read after restart: payload=%q, %v", storedWorldData.GetPayload(), err)
+	}
+	requireWorldDataReceipt(t, storedWorldData.GetReceipt(), worldDataWrite, 1, 1)
+	worldHeadAfterRestart, err := worldStoreA.ReadWorldHead(ctx, &worldstorev1.ReadWorldHeadRequest{
+		NodeId: nodeA, World: "minecraft:overworld", Epoch: anchorFirst.GetEpoch(),
+	})
+	if err != nil || worldHeadAfterRestart.GetVersion() != 1 || len(worldHeadAfterRestart.GetEntries()) != 1 ||
+		worldHeadAfterRestart.GetEntries()[0].GetName() != "level.dat" || worldHeadAfterRestart.GetEntries()[0].GetSequence() != 1 {
+		t.Fatalf("world-data head after restart: %v, %v", worldHeadAfterRestart, err)
+	}
+
 	secondWrite := newWrite(nodeA, first.GetEpoch(), 1, 2, payloadTwo)
 	receipt, err = worldStoreA.CommitChunk(ctx, secondWrite)
 	if err != nil {
@@ -234,6 +277,13 @@ func TestWorldStorePrimaryRestartProcesses(t *testing.T) {
 	withoutLease := newWrite(nodeB, first.GetEpoch(), 2, 5, []byte("target has no lease"))
 	if _, err := worldStoreB.CommitChunk(ctx, withoutLease); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("target committed without holding the lease: %v", err)
+	}
+	withoutWorldDataLease := &worldstorev1.CommitWorldDataRequest{
+		NodeId: nodeB, World: "minecraft:overworld", Name: "level.dat", Epoch: anchorFirst.GetEpoch(),
+		OperationId: bytes.Repeat([]byte{0x24}, 16), PreviousSequence: 0, Payload: []byte("target has no world-data lease"),
+	}
+	if _, err := worldStoreB.CommitWorldData(ctx, withoutWorldDataLease); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("target committed world data without holding the anchor lease: %v", err)
 	}
 
 	// Do not release or shorten A's original grant. B may acquire only after
@@ -261,6 +311,55 @@ func TestWorldStorePrimaryRestartProcesses(t *testing.T) {
 	staleSource := newWrite(nodeA, first.GetEpoch(), 2, 6, []byte("stale source epoch"))
 	if _, err := worldStoreA.CommitChunk(ctx, staleSource); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("old source epoch was accepted after target acquisition: %v", err)
+	}
+	anchorSecond, err := regionsB.Acquire(ctx, &regionv1.AcquireRequest{
+		NodeId: nodeB, Region: worldDataAnchor, LeaseDurationMs: leaseDuration.Milliseconds(),
+	})
+	if err != nil || anchorSecond.GetEpoch() != anchorFirst.GetEpoch()+1 || anchorSecond.GetOwner() != nodeB {
+		t.Fatalf("target world-data anchor acquire: %v, %v", anchorSecond, err)
+	}
+	staleWorldData := proto.Clone(worldDataWrite).(*worldstorev1.CommitWorldDataRequest)
+	staleWorldData.NodeId = nodeA
+	staleWorldData.Epoch = anchorFirst.GetEpoch()
+	staleWorldData.OperationId = bytes.Repeat([]byte{0x21}, 16)
+	staleWorldData.PreviousSequence = 1
+	staleWorldData.Payload = []byte("stale world metadata")
+	if _, err := worldStoreA.CommitWorldData(ctx, staleWorldData); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("old owner committed world data after failover: %v", err)
+	}
+	worldDataSecond := &worldstorev1.CommitWorldDataRequest{
+		NodeId: nodeB, World: "minecraft:overworld", Name: "level.dat", Epoch: anchorSecond.GetEpoch(),
+		OperationId: bytes.Repeat([]byte{0x22}, 16), PreviousSequence: 1, Payload: []byte("world level data v2"),
+	}
+	worldDataReceipt2, err := worldStoreB.CommitWorldData(ctx, worldDataSecond)
+	if err != nil {
+		t.Fatalf("target world-data commit: %v", err)
+	}
+	requireWorldDataReceipt(t, worldDataReceipt2, worldDataSecond, 2, 2)
+	worldDataReadRequest = &worldstorev1.ReadWorldDataRequest{
+		NodeId: nodeB, World: "minecraft:overworld", Name: "level.dat", Epoch: anchorSecond.GetEpoch(),
+	}
+	storedWorldData, err = worldStoreB.ReadWorldData(ctx, worldDataReadRequest)
+	if err != nil || !bytes.Equal(storedWorldData.GetPayload(), worldDataSecond.GetPayload()) {
+		t.Fatalf("target world-data read: payload=%q, %v", storedWorldData.GetPayload(), err)
+	}
+	requireWorldDataReceipt(t, storedWorldData.GetReceipt(), worldDataSecond, 2, 2)
+	worldHead, err := worldStoreB.ReadWorldHead(ctx, &worldstorev1.ReadWorldHeadRequest{
+		NodeId: nodeB, World: "minecraft:overworld", Epoch: anchorSecond.GetEpoch(),
+	})
+	if err != nil || worldHead.GetVersion() != 2 || worldHead.GetWrittenEpoch() != anchorSecond.GetEpoch() ||
+		worldHead.GetWriterNodeId() != nodeB || len(worldHead.GetEntries()) != 1 ||
+		worldHead.GetEntries()[0].GetName() != "level.dat" || worldHead.GetEntries()[0].GetSequence() != 2 ||
+		worldHead.GetEntries()[0].GetVersion() != 2 {
+		t.Fatalf("target world-data head: %v, %v", worldHead, err)
+	}
+	forgedWorldData := proto.Clone(worldDataSecond).(*worldstorev1.CommitWorldDataRequest)
+	forgedWorldData.NodeId = nodeA
+	forgedWorldData.OperationId = bytes.Repeat([]byte{0x23}, 16)
+	forgedWorldData.PreviousSequence = 2
+	forgedWorldData.Payload = []byte("forged world metadata")
+	if _, err := worldStoreB.CommitWorldData(ctx, forgedWorldData); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("target sidecar accepted a forged world-data node ID: %v", err)
 	}
 
 	readRequest := &worldstorev1.ReadChunkRequest{NodeId: nodeB, Chunk: chunk, Epoch: second.GetEpoch()}
@@ -460,6 +559,19 @@ func requireBatchReceipt(t *testing.T, receipt *worldstorev1.ChunkReceipt, entry
 		!bytes.Equal(receipt.GetChecksum(), checksum[:]) {
 		t.Fatalf("unexpected WorldStore batch receipt: got %v, want sequence=%d, epoch=%d, operation=%x, checksum=%x",
 			receipt, sequence, epoch, entry.GetOperationId(), checksum)
+	}
+}
+
+func requireWorldDataReceipt(t *testing.T, receipt *worldstorev1.WorldDataReceipt,
+	request *worldstorev1.CommitWorldDataRequest, sequence, version uint64) {
+	t.Helper()
+	checksum := sha256.Sum256(request.GetPayload())
+	if receipt == nil || receipt.GetSequence() != sequence || receipt.GetVersion() != version ||
+		receipt.GetWrittenEpoch() != request.GetEpoch() || receipt.GetWorld() != request.GetWorld() ||
+		receipt.GetName() != request.GetName() || receipt.GetWriterNodeId() != request.GetNodeId() ||
+		!bytes.Equal(receipt.GetOperationId(), request.GetOperationId()) || !bytes.Equal(receipt.GetChecksum(), checksum[:]) {
+		t.Fatalf("unexpected world-data receipt: got %v, want sequence=%d version=%d epoch=%d writer=%s",
+			receipt, sequence, version, request.GetEpoch(), request.GetNodeId())
 	}
 }
 

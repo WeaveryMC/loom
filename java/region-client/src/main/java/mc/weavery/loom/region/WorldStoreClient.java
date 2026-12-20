@@ -10,12 +10,17 @@ import mc.weavery.loom.worldstore.v1.CommitBatchEntry;
 import mc.weavery.loom.worldstore.v1.CommitBatchRequest;
 import mc.weavery.loom.worldstore.v1.CommitChunkRequest;
 import mc.weavery.loom.worldstore.v1.CommitRegionSnapshotRequest;
+import mc.weavery.loom.worldstore.v1.CommitWorldDataRequest;
 import mc.weavery.loom.worldstore.v1.ListRegionChunkHeadsRequest;
 import mc.weavery.loom.worldstore.v1.ReadChunkRequest;
 import mc.weavery.loom.worldstore.v1.ReadLatestRegionSnapshotRequest;
 import mc.weavery.loom.worldstore.v1.ReadRegionHeadRequest;
+import mc.weavery.loom.worldstore.v1.ReadWorldDataRequest;
+import mc.weavery.loom.worldstore.v1.ReadWorldHeadRequest;
 import mc.weavery.loom.worldstore.v1.RegionSnapshotReceipt;
 import mc.weavery.loom.worldstore.v1.StoredRegionSnapshot;
+import mc.weavery.loom.worldstore.v1.WorldDataHeadEntry;
+import mc.weavery.loom.worldstore.v1.WorldDataReceipt;
 import mc.weavery.loom.worldstore.v1.WorldStoreServiceGrpc;
 
 import java.nio.ByteBuffer;
@@ -37,6 +42,9 @@ public final class WorldStoreClient implements AutoCloseable {
     private static final int MAX_BATCH_ENTRIES = 64;
     private static final int MAX_BATCH_PAYLOAD_BYTES = MAX_PAYLOAD_BYTES;
     private static final int MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
+    private static final int MAX_WORLD_DATA_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_WORLD_DATA_NAME_BYTES = 256;
+    private static final int MAX_WORLD_NAME_BYTES = 128;
     private static final int REGION_SHIFT = 3;
     private static final int OPERATION_ID_BYTES = 16;
     private static final UUID ZERO_UUID = new UUID(0, 0);
@@ -265,6 +273,88 @@ public final class WorldStoreClient implements AutoCloseable {
                 uuid(receipt.getOperationId()), receipt.getWriterNodeId(), receipt.getChunkCount(), data.toByteArray());
     }
 
+    /**
+     * Commits one world metadata record. The spawn Region (world,0,0) lease is the
+     * authorization anchor; previousSequence is the per-(world,name) CAS predecessor.
+     * Retries must reuse operationId, previousSequence, name, and exact payload.
+     */
+    public WorldDataCommit commitWorldData(String world, String name, long epoch, UUID operationId,
+                                           long previousSequence, byte[] payload) {
+        requireWorldDataKey(world, name);
+        requireRegionEpoch(new RegionId(world, 0, 0), epoch);
+        if (operationId == null || ZERO_UUID.equals(operationId) || previousSequence < 0) {
+            throw new IllegalArgumentException("invalid world-data operation ID or previous sequence");
+        }
+        requireWorldDataPayload(payload);
+        ByteString id = operationId(operationId);
+        ByteString data = ByteString.copyFrom(payload);
+        WorldDataReceipt receipt = this.stub().commitWorldData(CommitWorldDataRequest.newBuilder()
+                .setNodeId(this.nodeId).setWorld(world).setName(name).setEpoch(epoch).setOperationId(id)
+                .setPreviousSequence(previousSequence).setPayload(data).build());
+        requireWorldDataReceipt(receipt, world, name, epoch, operationId, data, true);
+        if (!this.nodeId.equals(receipt.getWriterNodeId()) || receipt.getSequence() <= previousSequence) {
+            throw new IllegalStateException("world-data receipt does not match the committed operation");
+        }
+        return worldDataCommit(receipt);
+    }
+
+    /** Reads the latest metadata record and receipt for (world,name). */
+    public WorldDataSnapshot readWorldData(String world, String name, long epoch) {
+        requireWorldDataKey(world, name);
+        requireRegionEpoch(new RegionId(world, 0, 0), epoch);
+        var result = this.stub().readWorldData(ReadWorldDataRequest.newBuilder().setNodeId(this.nodeId)
+                .setWorld(world).setName(name).setEpoch(epoch).build());
+        if (!result.hasReceipt()) {
+            throw new IllegalStateException("world-data read omitted the receipt");
+        }
+        ByteString data = result.getPayload();
+        if (data.isEmpty() || data.size() > MAX_WORLD_DATA_BYTES) {
+            throw new IllegalStateException("invalid world-data read payload size");
+        }
+        WorldDataReceipt receipt = result.getReceipt();
+        requireWorldDataReceipt(receipt, world, name, epoch, null, data, false);
+        return new WorldDataSnapshot(worldDataCommit(receipt), data.toByteArray());
+    }
+
+    /** Reads all (world,name) metadata heads sorted by name plus the world revision/fence. */
+    public WorldDataHead readWorldHead(String world, long epoch) {
+        requireWorldDataWorld(world);
+        requireRegionEpoch(new RegionId(world, 0, 0), epoch);
+        var head = this.stub().readWorldHead(ReadWorldHeadRequest.newBuilder().setNodeId(this.nodeId)
+                .setWorld(world).setEpoch(epoch).build());
+        if (!world.equals(head.getWorld()) || head.getVersion() < 0 || head.getWrittenEpoch() > epoch) {
+            throw new IllegalStateException("invalid world-data world head response");
+        }
+        List<WorldDataNameHead> entries = new ArrayList<>(head.getEntriesCount());
+        String previousName = null;
+        for (WorldDataHeadEntry entry : head.getEntriesList()) {
+            if (entry == null) {
+                throw new IllegalStateException("world-data head contains a null entry");
+            }
+            requireWorldDataName(entry.getName());
+            if (previousName != null && previousName.compareTo(entry.getName()) >= 0) {
+                throw new IllegalStateException("world-data head entries are not strictly sorted by name");
+            }
+            previousName = entry.getName();
+            if (entry.getSequence() <= 0 || entry.getVersion() <= 0 || entry.getVersion() > head.getVersion()
+                    || entry.getWrittenEpoch() <= 0 || entry.getWrittenEpoch() > epoch
+                    || entry.getChecksum().size() != 32 || !NODE_ID.matcher(entry.getWriterNodeId()).matches()) {
+                throw new IllegalStateException("invalid world-data head entry");
+            }
+            entries.add(new WorldDataNameHead(entry.getName(), entry.getSequence(), entry.getVersion(),
+                    entry.getWrittenEpoch(), entry.getWriterNodeId(), entry.getChecksum().toByteArray()));
+        }
+        if (entries.isEmpty()) {
+            if (head.getVersion() != 0 || head.getWrittenEpoch() != 0 || !head.getWriterNodeId().isEmpty()) {
+                throw new IllegalStateException("empty world-data head has a non-empty fence");
+            }
+        } else if (head.getVersion() <= 0 || head.getWrittenEpoch() <= 0
+                || !NODE_ID.matcher(head.getWriterNodeId()).matches()) {
+            throw new IllegalStateException("non-empty world-data head is missing its revision or fence");
+        }
+        return new WorldDataHead(head.getVersion(), head.getWrittenEpoch(), head.getWriterNodeId(), entries);
+    }
+
     @Override
     public void close() {
         this.channel.shutdownNow();
@@ -370,6 +460,62 @@ public final class WorldStoreClient implements AutoCloseable {
         }
     }
 
+    private static void requireWorldDataWorld(String world) {
+        if (world == null || world.isEmpty() || world.length() > MAX_WORLD_NAME_BYTES
+                || world.equals(".") || world.equals("..") || !world.matches("[A-Za-z0-9_.:-]+")) {
+            throw new IllegalArgumentException("invalid world-data world");
+        }
+    }
+
+    private static void requireWorldDataName(String name) {
+        if (name == null || name.isEmpty() || name.length() > MAX_WORLD_DATA_NAME_BYTES) {
+            throw new IllegalArgumentException("invalid world-data name");
+        }
+        for (String segment : name.split("/", -1)) {
+            if (segment.isEmpty() || segment.equals(".") || segment.equals("..")) {
+                throw new IllegalArgumentException("invalid world-data name segment");
+            }
+        }
+        for (int index = 0; index < name.length(); index++) {
+            char character = name.charAt(index);
+            if (character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z'
+                    || character >= '0' && character <= '9' || character == '_' || character == '-'
+                    || character == '.' || character == '/') {
+                continue;
+            }
+            throw new IllegalArgumentException("invalid character in world-data name");
+        }
+    }
+
+    private static void requireWorldDataKey(String world, String name) {
+        requireWorldDataWorld(world);
+        requireWorldDataName(name);
+    }
+
+    private static void requireWorldDataPayload(byte[] payload) {
+        if (payload == null || payload.length == 0 || payload.length > MAX_WORLD_DATA_BYTES) {
+            throw new IllegalArgumentException("invalid world-data payload size");
+        }
+    }
+
+    private static void requireWorldDataReceipt(WorldDataReceipt receipt, String world, String name, long epoch,
+                                                 UUID expectedOperation, ByteString payload, boolean exactEpoch) {
+        if (receipt == null || !world.equals(receipt.getWorld()) || !name.equals(receipt.getName())
+                || receipt.getSequence() <= 0 || receipt.getVersion() <= 0 || receipt.getWrittenEpoch() <= 0
+                || receipt.getWrittenEpoch() > epoch || exactEpoch && receipt.getWrittenEpoch() != epoch
+                || receipt.getOperationId().size() != OPERATION_ID_BYTES
+                || expectedOperation != null && !expectedOperation.equals(uuid(receipt.getOperationId()))
+                || !NODE_ID.matcher(receipt.getWriterNodeId()).matches()
+                || !MessageDigest.isEqual(receipt.getChecksum().toByteArray(), checksum(payload))) {
+            throw new IllegalStateException("invalid world-data receipt");
+        }
+    }
+
+    private static WorldDataCommit worldDataCommit(WorldDataReceipt receipt) {
+        return new WorldDataCommit(receipt.getSequence(), receipt.getVersion(), receipt.getWrittenEpoch(),
+                uuid(receipt.getOperationId()), receipt.getWriterNodeId(), receipt.getChecksum().toByteArray());
+    }
+
     public enum ChunkType {
         CHUNK_DATA,
         ENTITY_DATA,
@@ -410,6 +556,54 @@ public final class WorldStoreClient implements AutoCloseable {
     }
 
     private record BatchChunkKey(int chunkX, int chunkZ, ChunkType type) {
+    }
+
+    public record WorldDataCommit(long sequence, long version, long writtenEpoch, UUID operationId,
+                                   String writerNodeId, byte[] checksum) {
+        public WorldDataCommit {
+            operationId = Objects.requireNonNull(operationId, "operationId");
+            writerNodeId = Objects.requireNonNull(writerNodeId, "writerNodeId");
+            checksum = Objects.requireNonNull(checksum, "checksum").clone();
+        }
+
+        @Override
+        public byte[] checksum() {
+            return this.checksum.clone();
+        }
+    }
+
+    public record WorldDataSnapshot(WorldDataCommit receipt, byte[] payload) {
+        public WorldDataSnapshot {
+            receipt = Objects.requireNonNull(receipt, "receipt");
+            payload = Objects.requireNonNull(payload, "payload").clone();
+        }
+
+        @Override
+        public byte[] payload() {
+            return this.payload.clone();
+        }
+    }
+
+    public record WorldDataNameHead(String name, long sequence, long version, long writtenEpoch,
+                                     String writerNodeId, byte[] checksum) {
+        public WorldDataNameHead {
+            name = Objects.requireNonNull(name, "name");
+            writerNodeId = Objects.requireNonNull(writerNodeId, "writerNodeId");
+            checksum = Objects.requireNonNull(checksum, "checksum").clone();
+        }
+
+        @Override
+        public byte[] checksum() {
+            return this.checksum.clone();
+        }
+    }
+
+    public record WorldDataHead(long version, long writtenEpoch, String writerNodeId,
+                                List<WorldDataNameHead> entries) {
+        public WorldDataHead {
+            writerNodeId = Objects.requireNonNull(writerNodeId, "writerNodeId");
+            entries = List.copyOf(Objects.requireNonNull(entries, "entries"));
+        }
     }
 
     public record StoredChunk(long sequence, long writtenEpoch, byte[] payload) {

@@ -292,7 +292,7 @@ func verifyJournal(tx *bolt.Tx, instance [16]byte) error {
 			return corruptf("journal has orphaned %s records", index.name)
 		}
 	}
-	return nil
+	return verifyWorldData(tx, instance)
 }
 
 func countBucketRecords(bucket *bolt.Bucket) (int, error) {

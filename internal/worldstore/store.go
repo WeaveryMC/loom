@@ -47,14 +47,18 @@ const (
 )
 
 const (
-	bucketMeta               = "meta"
-	bucketRegions            = "regions"
-	bucketChunks             = "chunks"
-	bucketEntries            = "entries"
-	bucketOperations         = "operations"
-	bucketSnapshotEntries    = "snapshot-entries"
-	bucketSnapshotHeads      = "snapshot-heads"
-	bucketSnapshotOperations = "snapshot-operations"
+	bucketMeta                = "meta"
+	bucketRegions             = "regions"
+	bucketChunks              = "chunks"
+	bucketEntries             = "entries"
+	bucketOperations          = "operations"
+	bucketSnapshotEntries     = "snapshot-entries"
+	bucketSnapshotHeads       = "snapshot-heads"
+	bucketSnapshotOperations  = "snapshot-operations"
+	bucketWorldDataEntries    = "world-data-entries"
+	bucketWorldDataHeads      = "world-data-heads"
+	bucketWorldDataOperations = "world-data-operations"
+	bucketWorldDataWorlds     = "world-data-worlds"
 
 	metaSchemaKey   = "schema"
 	metaInstanceKey = "instance"
@@ -72,6 +76,8 @@ const (
 )
 
 var snapshotBuckets = [...]string{bucketSnapshotEntries, bucketSnapshotHeads, bucketSnapshotOperations}
+
+var worldDataBuckets = [...]string{bucketWorldDataEntries, bucketWorldDataHeads, bucketWorldDataOperations, bucketWorldDataWorlds}
 
 var (
 	// ErrInvalid reports a request that violates the worldstore API contract.
@@ -329,6 +335,10 @@ func openStore(dir string, create bool) (*Store, error) {
 		return nil, err
 	}
 	if err := ensureSnapshotBuckets(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := ensureWorldDataBuckets(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -667,6 +677,7 @@ func initializeIfEmpty(db *bolt.DB) (bool, error) {
 		for _, name := range []string{
 			bucketMeta, bucketRegions, bucketChunks, bucketEntries, bucketOperations,
 			bucketSnapshotEntries, bucketSnapshotHeads, bucketSnapshotOperations,
+			bucketWorldDataEntries, bucketWorldDataHeads, bucketWorldDataOperations, bucketWorldDataWorlds,
 		} {
 			if _, err := tx.CreateBucket([]byte(name)); err != nil {
 				return fmt.Errorf("create bucket %q: %w", name, err)
@@ -742,6 +753,42 @@ func ensureSnapshotBuckets(db *bolt.DB) error {
 	return nil
 }
 
+// ensureWorldDataBuckets upgrades a valid journal in place with empty
+// world-data buckets. A database with only some world-data buckets is damaged
+// and is never repaired silently.
+func ensureWorldDataBuckets(db *bolt.DB) error {
+	var missing []string
+	err := db.View(func(tx *bolt.Tx) error {
+		for _, name := range worldDataBuckets {
+			if tx.Bucket([]byte(name)) == nil {
+				missing = append(missing, name)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("inspect world-data buckets: %w", err)
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	if len(missing) != len(worldDataBuckets) {
+		return corruptf("world-data buckets are incomplete")
+	}
+	err = db.Update(func(tx *bolt.Tx) error {
+		for _, name := range missing {
+			if _, err := tx.CreateBucket([]byte(name)); err != nil {
+				return fmt.Errorf("create bucket %q: %w", name, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("prepare world-data buckets: %w", err)
+	}
+	return nil
+}
+
 func validateBaseSchema(tx *bolt.Tx) error {
 	meta := tx.Bucket([]byte(bucketMeta))
 	if meta == nil {
@@ -763,6 +810,11 @@ func validateSchema(tx *bolt.Tx) error {
 		return err
 	}
 	for _, name := range snapshotBuckets {
+		if tx.Bucket([]byte(name)) == nil {
+			return corruptf("bucket %q is missing", name)
+		}
+	}
+	for _, name := range worldDataBuckets {
 		if tx.Bucket([]byte(name)) == nil {
 			return corruptf("bucket %q is missing", name)
 		}

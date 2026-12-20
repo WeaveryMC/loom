@@ -23,6 +23,7 @@ const (
 	WorldStoreChunkMessageLimit = worldstore.MaxPayloadBytes + (64 << 10)
 	WorldStoreBatchMessageLimit = worldstore.MaxBatchPayloadBytes + (256 << 10)
 	WorldStoreMessageLimit      = worldstore.MaxSnapshotBytes + (64 << 10)
+	WorldDataMessageLimit       = worldstore.MaxWorldDataBytes + (64 << 10)
 )
 
 // WorldStoreAuthority serves durable data on a separate authenticated protocol.
@@ -42,6 +43,9 @@ type worldStore interface {
 	LatestSnapshot(context.Context, region.ID, func() error) (worldstore.Snapshot, error)
 	ReadRegionHead(context.Context, region.ID, func() error) (worldstore.RegionHead, error)
 	ListRegionChunkHeads(context.Context, region.ID, func() error) (worldstore.RegionHead, []worldstore.ChunkHead, error)
+	AppendWorldData(context.Context, worldstore.WorldDataWrite, func() error) (worldstore.WorldDataReceipt, error)
+	ReadWorldData(context.Context, string, string, func() error) (worldstore.WorldData, error)
+	ReadWorldHead(context.Context, string, func() error) (worldstore.WorldHead, error)
 }
 
 func NewWorldStoreAuthority(service *authority.Service, members *authority.Membership, store *worldstore.Store) (*WorldStoreAuthority, error) {
