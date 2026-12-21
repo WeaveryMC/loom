@@ -408,7 +408,8 @@ loom-coordinator serve-region-authority \
 - 按 §3.1 停止顺序停掉四节点进程；按 §3.2/§3.3 采集全量归档到持久目录并生成
   `MANIFEST.sha256`；复制到异机并校验；
 - 在 clean staging 目录（先 `umask 077` 或 `chmod -R go-rwx`）解包 coordinator 状态，
-  恢复 `sessions.db` 离线备份对，校验 `verify --store`，然后使用与部署相同的 flags 但
+  并把归档中的 `coordinator/keys` 复制到 `<staging>/keys`，恢复 `sessions.db` 离线备份对，
+  校验 `verify --store`，然后使用与部署相同的 flags 但
   所有存储路径指向 staging/演练目录：`--store`、`--world-store`、`--player-session-store`、
   `--coordinator-metadata`、`--identity` 均指向 `<staging>/...`；
   `--player-session-backup-dir` 指向新的持久演练目录；

@@ -436,7 +436,8 @@ loom-coordinator serve-region-authority \
 - Stop all four nodes in §3.1 order; collect the full-set archive per §3.2/§3.3 into a
   persistent directory with `MANIFEST.sha256`; copy off-host and verify;
 - extract coordinator state into a clean staging directory (`umask 077` or `chmod -R go-rwx`),
-  restore the `sessions.db` offline pair, run `verify --store`, then start the coordinator with
+  copy `coordinator/keys` from the archive to `<staging>/keys`, restore the `sessions.db` offline
+  pair, run `verify --store`, then start the coordinator with
   the same deployment flags but every storage path pointed at the staging/drill directories:
   `--store`, `--world-store`, `--player-session-store`, `--coordinator-metadata`, `--identity`
   under `<staging>/...`; `--player-session-backup-dir` at a new persistent drill directory;
