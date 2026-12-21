@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/WeaveryMC/loom/internal/persist"
 	"github.com/WeaveryMC/loom/internal/session"
 	bolt "go.etcd.io/bbolt"
 )
@@ -226,6 +227,9 @@ func TestOnlineBackupDirectoryRetention(t *testing.T) {
 	if dbCount != 2 || metaCount != 2 {
 		t.Fatalf("retention kept db=%d meta=%d, want 2/2; entries=%v", dbCount, metaCount, entries)
 	}
+	if _, err := store.BackupOnlineToDirectory(ctx, directory, 1001); err == nil {
+		t.Fatal("BackupOnlineToDirectory accepted retention > 1000")
+	}
 }
 
 func TestVerifyBackupRejectsTruncatedCorruptAndInvalid(t *testing.T) {
@@ -382,6 +386,160 @@ func TestRestoreRefusesLiveOrExistingTargetUnlessReplacedOffline(t *testing.T) {
 	defer reopened.Close()
 	if _, err := reopened.Query(ctx, nodeA, testPlayer); err != nil {
 		t.Fatalf("restored target does not contain backup data: %v", err)
+	}
+}
+
+func TestOnlineBackupRejectsLiveStoreAliases(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	store := openTestStore(t, root)
+	acquireForTest(t, store, nodeA, testPlayer)
+	storePath := filepath.Join(root, "sessions.db")
+
+	if _, err := store.BackupOnline(ctx, storePath, "", true); err == nil {
+		t.Fatal("BackupOnline overwrote live store via output path")
+	}
+	if _, err := store.BackupOnline(ctx, filepath.Join(t.TempDir(), "out.db"), storePath, true); err == nil {
+		t.Fatal("BackupOnline overwrote live store via metadata path")
+	}
+	alias := filepath.Join(t.TempDir(), "store-alias.db")
+	if err := os.Symlink(storePath, alias); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := store.BackupOnline(ctx, alias, "", true); err == nil || !strings.Contains(err.Error(), "alias") {
+		t.Fatalf("BackupOnline symlink alias error = %v, want alias rejection", err)
+	}
+	if _, err := store.Query(ctx, nodeA, testPlayer); err != nil {
+		t.Fatalf("live store unreadable after rejected backups: %v", err)
+	}
+	if _, err := session.BackupFile(ctx, storePath, storePath, "", true); err == nil {
+		t.Fatal("BackupFile overwrote source database")
+	}
+}
+
+func TestStorePathLockExcludesSecondOpenAndRestore(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	store := openTestStore(t, root)
+	acquireForTest(t, store, nodeA, testPlayer)
+	if second, err := session.Open(root); err == nil {
+		_ = second.Close()
+		t.Fatal("second session.Open succeeded while the store path lock was held")
+	}
+	_, backupPath, _ := makeBackupFixture(t)
+	target := filepath.Join(root, "sessions.db")
+	if _, err := session.RestoreBackup(ctx, backupPath, "", target, true); err == nil || !strings.Contains(err.Error(), "locked") {
+		t.Fatalf("RestoreBackup while coordinator lock held error = %v, want locked", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := session.RestoreBackup(ctx, backupPath, "", target, true); err != nil {
+		t.Fatalf("RestoreBackup after store close: %v", err)
+	}
+
+	// A target that does not exist yet is also protected by the store path lock:
+	// a coordinator honors .sessions.lock in session.Open, and restore holds it
+	// before staging/installing.
+	absentRoot := t.TempDir()
+	lock, err := persist.LockDirectory(filepath.Join(absentRoot, ".sessions.lock"))
+	if err != nil {
+		t.Fatalf("hold test path lock: %v", err)
+	}
+	absentTarget := filepath.Join(absentRoot, "sessions.db")
+	if _, err := session.RestoreBackup(ctx, backupPath, "", absentTarget, false); err == nil || !strings.Contains(err.Error(), "locked") {
+		_ = lock.Close()
+		t.Fatalf("RestoreBackup to absent target with path lock held error = %v, want locked", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatalf("release test path lock: %v", err)
+	}
+	if _, err := session.RestoreBackup(ctx, backupPath, "", absentTarget, false); err != nil {
+		t.Fatalf("RestoreBackup after path lock release: %v", err)
+	}
+	reopened, err := session.Open(absentRoot)
+	if err != nil {
+		t.Fatalf("Open restored target after lock release: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("Close restored target: %v", err)
+	}
+}
+
+func TestRestoreRejectsBackupPathEqualToTarget(t *testing.T) {
+	ctx := context.Background()
+	_, backupPath, _ := makeBackupFixture(t)
+	before, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatalf("read backup: %v", err)
+	}
+	if _, err := session.RestoreBackup(ctx, backupPath, "", backupPath, true); err == nil || !strings.Contains(err.Error(), "must differ") {
+		t.Fatalf("RestoreBackup backup==target error = %v, want must differ", err)
+	}
+	after, err := os.ReadFile(backupPath)
+	if err != nil || string(after) != string(before) {
+		t.Fatal("rejected backup==target restore modified the backup")
+	}
+	alias := filepath.Join(t.TempDir(), "target-alias.db")
+	if err := os.Symlink(backupPath, alias); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := session.RestoreBackup(ctx, backupPath, "", alias, true); err == nil || !strings.Contains(err.Error(), "must differ") {
+		t.Fatalf("RestoreBackup backup==symlink target error = %v, want must differ", err)
+	}
+	if _, err := session.VerifyBackup(ctx, backupPath, ""); err != nil {
+		t.Fatalf("backup invalid after rejected restores: %v", err)
+	}
+}
+
+func TestOverwriteBackupPairRollbackAndReplacement(t *testing.T) {
+	ctx := context.Background()
+	sourceRoot, backupPath, _ := makeBackupFixture(t)
+	sourceDB := filepath.Join(sourceRoot, "sessions.db")
+	oldBytes, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatalf("read old backup: %v", err)
+	}
+	metadataDir := t.TempDir()
+	// metadataPath is a directory, so staging metadata fails after the old output
+	// was moved aside; the old output must be restored byte-for-byte and the old
+	// sidecar pair must remain valid.
+	if _, err := session.BackupFile(ctx, sourceDB, backupPath, metadataDir, true); err == nil {
+		t.Fatal("BackupFile overwrite with metadata path as directory succeeded")
+	}
+	after, err := os.ReadFile(backupPath)
+	if err != nil || string(after) != string(oldBytes) {
+		t.Fatal("failed overwrite lost or modified the old backup output")
+	}
+	if _, err := session.VerifyBackup(ctx, backupPath, ""); err != nil {
+		t.Fatalf("old backup pair no longer verifies after failed overwrite: %v", err)
+	}
+
+	if _, err := session.BackupFile(ctx, sourceDB, backupPath, "", true); err != nil {
+		t.Fatalf("overwrite backup replacement failed: %v", err)
+	}
+	if _, err := session.VerifyBackup(ctx, backupPath, ""); err != nil {
+		t.Fatalf("replaced backup pair does not verify: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(backupPath))
+	if err != nil {
+		t.Fatalf("read backup dir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".sessions-old-") {
+			t.Fatalf("overwrite left old backup staging file %s", entry.Name())
+		}
+	}
+}
+
+func TestVerifyBackupRejectsMetadataTxIDMismatch(t *testing.T) {
+	ctx := context.Background()
+	_, backupPath, metadata := makeBackupFixture(t)
+	metadata.BoltTxID++
+	tampered := filepath.Join(t.TempDir(), "tampered.meta.json")
+	writeBackupMetadataForTest(t, tampered, metadata)
+	if _, err := session.VerifyBackup(ctx, backupPath, tampered); err == nil || !strings.Contains(err.Error(), "bolt_tx_id") {
+		t.Fatalf("VerifyBackup txid mismatch error = %v, want bolt_tx_id rejection", err)
 	}
 }
 

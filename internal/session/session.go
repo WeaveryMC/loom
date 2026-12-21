@@ -191,6 +191,7 @@ type Store struct {
 	mu   sync.RWMutex
 	db   *bolt.DB
 	path string
+	lock *os.File
 }
 
 // Open opens or creates root/sessions.db and both independent buckets.
@@ -201,8 +202,13 @@ func Open(root string) (*Store, error) {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, fmt.Errorf("create player session store: %w", err)
 	}
+	pathLock, err := lockSessionStore(root)
+	if err != nil {
+		return nil, err
+	}
 	db, err := bolt.Open(filepath.Join(root, "sessions.db"), 0o600, nil)
 	if err != nil {
+		_ = pathLock.Close()
 		return nil, fmt.Errorf("open player session store: %w", err)
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
@@ -215,9 +221,10 @@ func Open(root string) (*Store, error) {
 		return nil
 	}); err != nil {
 		_ = db.Close()
+		_ = pathLock.Close()
 		return nil, fmt.Errorf("initialize player session store: %w", err)
 	}
-	return &Store{db: db, path: filepath.Join(root, "sessions.db")}, nil
+	return &Store{db: db, path: filepath.Join(root, "sessions.db"), lock: pathLock}, nil
 }
 
 // PutPlayerData stores a complete latest player snapshot, fenced by the ACTIVE
@@ -700,6 +707,13 @@ func (store *Store) Close() error {
 	}
 	err := store.db.Close()
 	store.db = nil
+	lock := store.lock
+	store.lock = nil
+	if lock != nil {
+		if lockErr := lock.Close(); err == nil {
+			err = lockErr
+		}
+	}
 	return err
 }
 

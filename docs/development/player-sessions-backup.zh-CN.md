@@ -36,6 +36,10 @@ loom-coordinator serve-region-authority \
 ```
 
 - coordinator 启动后立即备份一次，之后每个 interval 备份一次。
+- coordinator 在生命周期内持有 store 路径锁 `<player-session-root>/.sessions.lock`
+  （`session.Open`）；restore 在 staging/安装前获取同一把锁，因此 coordinator 无法
+  对正在恢复的目标启动（即使目标文件尚不存在）。旧目标文件与 staged 快照 inode 在
+  安装期间也分别持有排他 flock；快照 inode 的锁跟随原子 rename，并保持到 restore 返回。
 - 每次备份在 **一个 bbolt 读事务**（`Tx.WriteTo`）内完成，coordinator 继续服务
   写入；bbolt 会保留该读事务引用的旧页，写入不被停止，但快照期间会额外占用少量
   磁盘空间与备份 I/O。
@@ -46,6 +50,8 @@ loom-coordinator serve-region-authority \
   `.db`+ `.meta.json` 对。异机复制仍需运维执行。
 - 备份失败写 **stderr** 日志并在下个 interval 重试，不会使 coordinator 退出；
   失败的备份不会推进 RPO。
+- 启动时会探测备份目录；不可写/非法目录会写 stderr（`player-session online backup directory check failed`），
+  coordinator 仍启动并按 interval 重试。
 - `--player-session-backup-dir` 必须配合 `--player-session-store`；
   `--player-session-backup-interval` 必须为正数；
   `--player-session-backup-retention` 必须为 1..1000。
@@ -68,6 +74,10 @@ loom-coordinator backup-player-sessions \
   “coordinator must be stopped”，不会留下输出；不存在不安全的裸文件拷贝。
 - 默认拒绝覆盖已有输出/metadata；只有显式 `--overwrite` 才允许。建议使用带时间戳
   的新文件名。
+- online/offline backup 都会拒绝等于 live 源数据库、其相对路径别名、symlink/hard-link
+  别名的 output/metadata 路径（绝对路径 + `os.SameFile` 检查），不受 `--overwrite` 影响。
+- `--overwrite` 替换旧备份对时会先暂存新文件、把旧对移到临时路径；安装/metadata/fsync
+  失败则按字节恢复旧备份对，避免半替换或丢失。
 - 成功时 stdout 输出 metadata JSON、退出码 0；失败写 stderr、退出码 1（CLI 约定）。
 
 ## 校验
@@ -81,16 +91,20 @@ loom-coordinator verify-player-sessions --store <player-session-root-or-sessions
 ```
 
 `verify-player-sessions --backup` 读取 sidecar（默认 `<backup>.meta.json`，或
-`--metadata <file>`），校对文件大小与 SHA-256，只读打开 bbolt，验证六个必需 bucket、
-session 记录、player-data 记录与快照 checksum，并比对 bucket 条目计数与 metadata。
-截断/损坏、缺少或非法 metadata、非 bbolt 文件、未知 schema 版本、记录不一致都会被拒绝。
-成功输出 JSON verification 并退出 0；任何失败退出 1。
+`--metadata <file>`），只读打开 bbolt，验证六个必需 bucket、session 记录、
+player-data 记录与快照 checksum、bucket 条目计数，并比对 metadata `bolt_tx_id` 与快照
+事务 ID。文件大小与 SHA-256 在持有只读共享锁期间计算，避免 schema 校验与 hash 之间
+被并发 writer 修改。`source`/`mode` 为辅助来源字段（不做内容校验）。截断/损坏、缺少或
+非法 metadata、非 bbolt 文件、未知 schema 版本、记录不一致都会被拒绝。成功输出 JSON
+verification 并退出 0；任何失败退出 1。
 
 ## 恢复 Runbook（coordinator 必须已停止）
 
-严禁对运行中的 `sessions.db` 执行恢复。restore 会强制检查：使用 `--replace` 时必须
-能对既有目标文件取得排他 flock；运行中的 coordinator 持有 bbolt 排他锁，因此恢复会
-直接失败且不修改目标。不带 `--replace` 时，已存在的目标会被拒绝覆盖。
+严禁对运行中的 `sessions.db` 执行恢复。restore 会强制检查：先获取 coordinator 同样
+遵守的 `<target-dir>/.sessions.lock` 路径锁（`session.Open` 要求），因此运行中的
+coordinator 或另一个 restore 会使恢复立即失败且不修改目标。使用 `--replace` 时还会在
+移走旧目标前对其文件取得排他 flock。不带 `--replace` 时，已存在的目标会被拒绝覆盖。
+backup 路径不得等于 target 路径及其 symlink/hard-link 别名。
 
 ```sh
 # 1. 停止 coordinator（SIGTERM/控制台 stop），确认进程消失。
@@ -111,7 +125,10 @@ loom-coordinator verify-player-sessions --store <player-session-root>
 ```
 
 不带 `--replace` 的 `restore-player-sessions` 只能恢复到新目标（适合 staging/取证）。
-如果恢复后的最终校验失败，restore 会尝试把 previous target 移回并移除 staging 文件；
+staged 快照在安装前已验证，其 inode 在原子 rename 期间持有排他 flock；该 inode 锁与
+路径锁保持到 restore 返回，因此针对目标启动的 coordinator 会在路径锁（旧版二进制则在
+bbolt/文件锁）上失败，不会与最终安装竞态。若目标开始时不存在但在 staging 期间出现，
+restore 拒绝覆盖。安装后目录 fsync 失败时，restore 尝试删除新目标并移回 previous target；
 `.pre-restore-*` 文件也保留用于人工回滚。旧文件不会被原地覆盖。
 
 退出码：0 成功（stdout 输出 JSON 结果）；1 校验/锁/IO 错误（错误写 stderr）。
@@ -132,13 +149,15 @@ coordinator 的数据库。
   `mode`（`online_read_tx` 或 `offline_read_only`）、`size_bytes`、`sha256`、
   `bolt_tx_id`、`session_record_format_version=1`、
   `player_data_format_version=2`，以及六个 session bucket 的 `bucket_records` 条目计数。
+  `bolt_tx_id` 会与 bbolt 快照事务 ID 交叉校验；`source`/`mode` 为辅助来源信息。
 - checksum 绑定备份文件的精确字节；必须同时保管/校验 `.db` 与 `.meta.json`。
 - 本工具不加密备份；请用 0600/0700 权限保护，并在异机存储加密/限制访问。
 
 ## 演练与监控清单
 
-- 告警：coordinator stderr 出现 `player-session online backup failed`；
-  备份目录最新 `.db` 超过 2 倍 interval 未更新。
+- 告警：coordinator stderr 出现 `player-session online backup failed` 或
+  `player-session online backup directory check failed`；备份目录最新 `.db` 超过 2 倍
+  interval 未更新。
 - 定期把最新一对备份复制到异机并执行 `verify-player-sessions`。
 - 每季度在非生产主机演练：校验备份 → 恢复到临时目录 → 校验 store → 用恢复后的
   store 在隔离环境启动 coordinator 并运行 player-session 测试。

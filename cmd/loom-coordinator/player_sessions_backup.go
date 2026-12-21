@@ -147,7 +147,31 @@ func validatePlayerSessionBackupConfig(playerSessionRoot, backupDir string, inte
 // bbolt read transaction, so a live coordinator does not need to stop writers.
 // Failures are logged to stderr and retried at the next interval; they never
 // terminate the coordinator.
+func probeBackupDirectory(directory string) error {
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return err
+	}
+	probe, err := os.CreateTemp(directory, ".sessions-backup-probe-*")
+	if err != nil {
+		return err
+	}
+	probePath := probe.Name()
+	if err := probe.Chmod(0o600); err != nil {
+		_ = probe.Close()
+		_ = os.Remove(probePath)
+		return err
+	}
+	if err := probe.Close(); err != nil {
+		_ = os.Remove(probePath)
+		return err
+	}
+	return os.Remove(probePath)
+}
+
 func runPlayerSessionBackups(ctx context.Context, store *session.Store, directory string, interval time.Duration, retention int) {
+	if err := probeBackupDirectory(directory); err != nil {
+		log.Printf("player-session online backup directory check failed: %v", err)
+	}
 	log.Printf("player-session online backup enabled dir=%s interval=%s retention=%d", directory, interval, retention)
 	backup := func() {
 		metadata, err := store.BackupOnlineToDirectory(ctx, directory, retention)

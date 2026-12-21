@@ -119,6 +119,24 @@ func TestPlayerSessionBackupVerifyRestoreCLI(t *testing.T) {
 	}
 }
 
+func TestProbeBackupDirectory(t *testing.T) {
+	directory := t.TempDir()
+	if err := probeBackupDirectory(directory); err != nil {
+		t.Fatalf("probe writable directory: %v", err)
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("probe left files: entries=%v err=%v", entries, err)
+	}
+	file := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := probeBackupDirectory(file); err == nil {
+		t.Fatal("probeBackupDirectory accepted a regular file as directory")
+	}
+}
+
 func TestPlayerSessionOnlineBackupLoopWritesInitialBackup(t *testing.T) {
 	root := t.TempDir()
 	store, err := session.Open(root)

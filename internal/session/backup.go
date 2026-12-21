@@ -177,7 +177,7 @@ func (store *Store) BackupOnline(ctx context.Context, outputPath, metadataPath s
 		metadataPath = DefaultBackupMetadataPath(outputPath)
 	}
 	outputPath, metadataPath = filepath.Clean(outputPath), filepath.Clean(metadataPath)
-	if err := validateBackupDestinations("", outputPath, metadataPath, overwrite); err != nil {
+	if err := validateBackupDestinations(store.path, outputPath, metadataPath, overwrite); err != nil {
 		return BackupMetadata{}, err
 	}
 	temp, err := newBackupTemp(filepath.Dir(outputPath))
@@ -216,8 +216,8 @@ func (store *Store) BackupOnlineToDirectory(ctx context.Context, directory strin
 	if strings.TrimSpace(directory) == "" {
 		return BackupMetadata{}, errors.New("backup directory is required")
 	}
-	if retention < 1 {
-		return BackupMetadata{}, errors.New("backup retention must be positive")
+	if retention < 1 || retention > 1000 {
+		return BackupMetadata{}, errors.New("backup retention must be between 1 and 1000")
 	}
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return BackupMetadata{}, fmt.Errorf("create player session backup directory: %w", err)
@@ -251,24 +251,45 @@ func VerifyBackup(ctx context.Context, backupPath, metadataPath string) (BackupV
 	if err != nil {
 		return BackupVerification{}, err
 	}
-	info, err := os.Stat(backupPath)
+	// Open with bbolt's read-only shared lock first, then validate and hash while
+	// that lock is still held. A concurrent writer cannot mutate the snapshot
+	// in place between the schema check and the checksum check.
+	db, err := bolt.Open(backupPath, 0o400, &bolt.Options{ReadOnly: true, Timeout: backupLockTimeout})
 	if err != nil {
-		return BackupVerification{}, fmt.Errorf("stat player session backup: %w", err)
+		return BackupVerification{}, fmt.Errorf("open backup as bbolt database: %w", err)
 	}
-	if info.Size() != metadata.SizeBytes {
-		return BackupVerification{}, fmt.Errorf("backup size mismatch: file=%d metadata=%d", info.Size(), metadata.SizeBytes)
+	var counts map[string]int
+	viewErr := db.View(func(tx *bolt.Tx) error {
+		txID := tx.ID()
+		var validateErr error
+		counts, validateErr = validateAndCountDatabaseTx(tx)
+		if validateErr != nil {
+			return fmt.Errorf("validate backup database: %w", validateErr)
+		}
+		if txID != metadata.BoltTxID {
+			return fmt.Errorf("validate backup database: bbolt tx id %d does not match metadata bolt_tx_id %d",
+				txID, metadata.BoltTxID)
+		}
+		if !equalBucketCounts(counts, metadata.Buckets) {
+			return errors.New("validate backup database: bucket counts do not match metadata")
+		}
+		return nil
+	})
+	if viewErr != nil {
+		_ = db.Close()
+		return BackupVerification{}, viewErr
 	}
-	size, sha, err := hashFile(ctx, backupPath)
-	if err != nil {
-		return BackupVerification{}, err
+	size, sha, hashErr := hashFile(ctx, backupPath)
+	closeErr := db.Close()
+	if hashErr != nil {
+		return BackupVerification{}, hashErr
+	}
+	if closeErr != nil {
+		return BackupVerification{}, fmt.Errorf("close backup database after verification: %w", closeErr)
 	}
 	if size != metadata.SizeBytes || sha != metadata.SHA256 {
 		return BackupVerification{}, fmt.Errorf("backup checksum mismatch: file size=%d sha256=%s metadata size=%d sha256=%s",
 			size, sha, metadata.SizeBytes, metadata.SHA256)
-	}
-	counts, err := verifyDatabaseFile(backupPath, metadata)
-	if err != nil {
-		return BackupVerification{}, err
 	}
 	return BackupVerification{
 		Valid: true, BackupPath: backupPath, MetadataPath: metadataPath,
@@ -278,7 +299,7 @@ func VerifyBackup(ctx context.Context, backupPath, metadataPath string) (BackupV
 
 // VerifyStore validates an offline player-session store without modifying it.
 // It uses the bbolt read-only shared lock, so a live coordinator makes it fail
-// instead of racing with writes.
+// instead of racing with writes; hashing happens while that lock is held.
 func VerifyStore(ctx context.Context, databasePath string) (BackupVerification, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -292,7 +313,7 @@ func VerifyStore(ctx context.Context, databasePath string) (BackupVerification, 
 		return BackupVerification{}, fmt.Errorf("open player session database read-only (stop the coordinator first): %w", err)
 	}
 	var counts map[string]int
-	err = db.View(func(tx *bolt.Tx) error {
+	viewErr := db.View(func(tx *bolt.Tx) error {
 		var validateErr error
 		counts, validateErr = validateAndCountDatabaseTx(tx)
 		if validateErr != nil {
@@ -300,31 +321,39 @@ func VerifyStore(ctx context.Context, databasePath string) (BackupVerification, 
 		}
 		return nil
 	})
+	if viewErr != nil {
+		_ = db.Close()
+		return BackupVerification{}, viewErr
+	}
+	size, sha, hashErr := hashFile(ctx, databasePath)
 	closeErr := db.Close()
-	if err != nil {
-		return BackupVerification{}, err
+	if hashErr != nil {
+		return BackupVerification{}, hashErr
 	}
 	if closeErr != nil {
 		return BackupVerification{}, fmt.Errorf("close player session database after verification: %w", closeErr)
-	}
-	size, sha, err := hashFile(ctx, databasePath)
-	if err != nil {
-		return BackupVerification{}, err
 	}
 	return BackupVerification{Valid: true, StorePath: databasePath, SizeBytes: size, SHA256: sha, BucketRecords: counts}, nil
 }
 
 // RestoreBackup validates backup, then installs it at targetPath without ever
-// overwriting a live store. If targetPath exists, replace must be true and an
-// exclusive flock must succeed (proving the coordinator is not running);
-// the old file is moved aside to a .pre-restore-<timestamp> path before the
-// verified snapshot is atomically renamed into place.
+// overwriting a live store. It holds the coordinator-honored .sessions.lock path
+// lock for the target store and an exclusive flock on the staged snapshot inode
+// (which follows that inode through rename). A running coordinator, a restore
+// in progress, and a coordinator started concurrently against the target are
+// therefore excluded by the path lock; the existing target is additionally
+// locked before it is moved aside, and the newly installed target remains
+// locked until this function returns.
 func RestoreBackup(ctx context.Context, backupPath, metadataPath, targetPath string, replace bool) (RestoreResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if backupPath == "" || targetPath == "" {
 		return RestoreResult{}, errors.New("backup path and target store path are required")
+	}
+	backupPath, targetPath = filepath.Clean(backupPath), filepath.Clean(targetPath)
+	if pathsReferToSameFile(backupPath, targetPath) {
+		return RestoreResult{}, fmt.Errorf("backup path %s and restore target %s must differ", backupPath, targetPath)
 	}
 	verification, err := VerifyBackup(ctx, backupPath, metadataPath)
 	if err != nil {
@@ -334,11 +363,18 @@ func RestoreBackup(ctx context.Context, backupPath, metadataPath, targetPath str
 		metadataPath = verification.MetadataPath
 	}
 	backupPath = verification.BackupPath
-	targetPath = filepath.Clean(targetPath)
+	if pathsReferToSameFile(backupPath, targetPath) {
+		return RestoreResult{}, fmt.Errorf("backup path %s and restore target %s must differ", backupPath, targetPath)
+	}
 	parent := filepath.Dir(targetPath)
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return RestoreResult{}, fmt.Errorf("create restore target directory: %w", err)
 	}
+	storeLock, err := lockSessionStore(parent)
+	if err != nil {
+		return RestoreResult{}, fmt.Errorf("restore target store %s is locked (stop the coordinator before restore): %w", parent, err)
+	}
+	defer storeLock.Close()
 	targetExists := false
 	if info, statErr := os.Stat(targetPath); statErr == nil {
 		if info.IsDir() {
@@ -351,14 +387,14 @@ func RestoreBackup(ctx context.Context, backupPath, metadataPath, targetPath str
 	if targetExists && !replace {
 		return RestoreResult{}, fmt.Errorf("restore target %s already exists; refusing to overwrite it (stop the coordinator and pass --replace to move it aside first)", targetPath)
 	}
-	var lock *os.File
+	var targetLock *os.File
 	if targetExists {
 		locked, lockErr := persist.LockDirectory(targetPath)
 		if lockErr != nil {
 			return RestoreResult{}, fmt.Errorf("restore target %s is locked by another process (stop the coordinator before restore): %w", targetPath, lockErr)
 		}
-		lock = locked
-		defer lock.Close()
+		targetLock = locked
+		defer targetLock.Close()
 	}
 	temp, err := newBackupTemp(parent)
 	if err != nil {
@@ -383,6 +419,21 @@ func RestoreBackup(ctx context.Context, backupPath, metadataPath, targetPath str
 	} else if !equalBucketCounts(counts, verification.BucketRecords) {
 		return RestoreResult{}, errors.New("staged restore bucket counts changed unexpectedly")
 	}
+	// Lock the staged inode BEFORE rename. The exclusive flock follows the inode
+	// to targetPath, so the installed database cannot be opened for writing by
+	// another process while this restore is completing.
+	newFileLock, err := persist.LockDirectory(tempPath)
+	if err != nil {
+		return RestoreResult{}, fmt.Errorf("lock staged restore target: %w", err)
+	}
+	defer newFileLock.Close()
+	if !targetExists {
+		if _, statErr := os.Stat(targetPath); statErr == nil {
+			return RestoreResult{}, fmt.Errorf("restore target %s appeared during restore; refusing to overwrite it", targetPath)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return RestoreResult{}, fmt.Errorf("stat restore target before install: %w", statErr)
+		}
+	}
 	previous := ""
 	if targetExists {
 		previous = uniquePreRestorePath(targetPath)
@@ -397,15 +448,16 @@ func RestoreBackup(ctx context.Context, backupPath, metadataPath, targetPath str
 		return RestoreResult{}, fmt.Errorf("install restored store: %w", err)
 	}
 	if err := syncDirectory(parent); err != nil {
-		return RestoreResult{}, fmt.Errorf("sync restore target directory: %w", err)
-	}
-	if _, err := verifyDatabaseFile(targetPath, metadata); err != nil {
 		_ = os.Remove(targetPath)
 		if previous != "" {
 			_ = os.Rename(previous, targetPath)
 		}
-		return RestoreResult{}, fmt.Errorf("verify installed restore: %w", err)
+		return RestoreResult{}, fmt.Errorf("sync restore target directory (restore rolled back): %w", err)
 	}
+	// The staged snapshot was fully validated before rename and the installed
+	// inode is still exclusively locked by newFileLock (plus the path lock);
+	// re-opening it read-only here would conflict with that lock, so the lock
+	// protocol itself is the final guarantee that no writer raced the install.
 	return RestoreResult{
 		Restored: true, TargetPath: targetPath, BackupPath: backupPath,
 		SizeBytes: verification.SizeBytes, SHA256: verification.SHA256,
@@ -413,12 +465,45 @@ func RestoreBackup(ctx context.Context, backupPath, metadataPath, targetPath str
 	}, nil
 }
 
+const sessionStoreLockName = ".sessions.lock"
+
+func sessionStoreLockPath(root string) string {
+	return filepath.Join(root, sessionStoreLockName)
+}
+
+// lockSessionStore takes the coordinator-honored path lock for a player-session
+// store. session.Open holds this lock for the Store lifetime and RestoreBackup
+// holds it while staging/installing, so a coordinator cannot start against a
+// target that is being restored (including a target that does not yet exist).
+func lockSessionStore(root string) (*os.File, error) {
+	lock, err := persist.LockDirectory(sessionStoreLockPath(root))
+	if err != nil {
+		return nil, fmt.Errorf("lock player session store (another coordinator or restore may be using it): %w", err)
+	}
+	return lock, nil
+}
+
+// pathsReferToSameFile compares absolute paths and existing inodes (including
+// symlinks and hard links), so overwrite/restore cannot target a live database
+// or the backup being restored through an alias.
+func pathsReferToSameFile(left, right string) bool {
+	leftAbs, leftErr := filepath.Abs(left)
+	rightAbs, rightErr := filepath.Abs(right)
+	if leftErr == nil && rightErr == nil && leftAbs == rightAbs {
+		return true
+	}
+	leftInfo, leftStatErr := os.Stat(left)
+	rightInfo, rightStatErr := os.Stat(right)
+	return leftStatErr == nil && rightStatErr == nil && os.SameFile(leftInfo, rightInfo)
+}
+
 func validateBackupDestinations(databasePath, outputPath, metadataPath string, overwrite bool) error {
-	if outputPath == metadataPath {
+	if pathsReferToSameFile(outputPath, metadataPath) {
 		return errors.New("backup output and metadata paths must differ")
 	}
-	if databasePath != "" && (outputPath == databasePath || metadataPath == databasePath) {
-		return errors.New("backup output paths must not equal the source database path")
+	if databasePath != "" &&
+		(pathsReferToSameFile(outputPath, databasePath) || pathsReferToSameFile(metadataPath, databasePath)) {
+		return fmt.Errorf("backup output/metadata paths must not equal or alias the source database path %s", databasePath)
 	}
 	if overwrite {
 		return nil
@@ -504,22 +589,88 @@ func finalizeBackup(temp *os.File, metadata BackupMetadata, outputPath, metadata
 			}
 		}
 	}
+	var oldOutput, oldMetadata string
+	if overwrite {
+		oldOutput, err = stashExistingFile(outputPath)
+		if err != nil {
+			return fmt.Errorf("stage existing backup snapshot: %w", err)
+		}
+		oldMetadata, err = stashExistingFile(metadataPath)
+		if err != nil {
+			if oldOutput != "" {
+				_ = os.Rename(oldOutput, outputPath)
+			}
+			return fmt.Errorf("stage existing backup metadata: %w", err)
+		}
+	}
+	restoreOld := func() {
+		_ = os.Remove(outputPath)
+		_ = os.Remove(metadataPath)
+		if oldOutput != "" {
+			_ = os.Rename(oldOutput, outputPath)
+		}
+		if oldMetadata != "" {
+			_ = os.Rename(oldMetadata, metadataPath)
+		}
+	}
 	if err := os.Rename(tempPath, outputPath); err != nil {
+		restoreOld()
 		return fmt.Errorf("install backup snapshot: %w", err)
 	}
 	if err := os.Rename(metaTempPath, metadataPath); err != nil {
-		_ = os.Remove(outputPath)
+		restoreOld()
 		return fmt.Errorf("install backup metadata: %w", err)
 	}
 	if err := syncDirectory(filepath.Dir(outputPath)); err != nil {
-		return fmt.Errorf("sync backup directory: %w", err)
+		restoreOld()
+		return fmt.Errorf("sync backup directory (previous backup pair restored): %w", err)
 	}
 	if filepath.Dir(metadataPath) != filepath.Dir(outputPath) {
 		if err := syncDirectory(filepath.Dir(metadataPath)); err != nil {
-			return fmt.Errorf("sync backup metadata directory: %w", err)
+			restoreOld()
+			return fmt.Errorf("sync backup metadata directory (previous backup pair restored): %w", err)
 		}
 	}
+	if oldOutput != "" {
+		_ = os.Remove(oldOutput)
+	}
+	if oldMetadata != "" {
+		_ = os.Remove(oldMetadata)
+	}
 	return nil
+}
+
+// stashExistingFile moves an existing regular file to a unique hidden path in
+// the same directory so an overwrite can be rolled back as a pair. Directories
+// are rejected rather than moved aside.
+func stashExistingFile(path string) (string, error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("backup path %s is a directory", path)
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".sessions-old-*")
+	if err != nil {
+		return "", err
+	}
+	oldPath := file.Name()
+	if err := file.Close(); err != nil {
+		_ = os.Remove(oldPath)
+		return "", err
+	}
+	if err := os.Remove(oldPath); err != nil {
+		_ = os.Remove(oldPath)
+		return "", err
+	}
+	if err := os.Rename(path, oldPath); err != nil {
+		return "", err
+	}
+	return oldPath, nil
 }
 
 func readBackupMetadata(path string) (BackupMetadata, error) {
@@ -758,17 +909,35 @@ func pruneBackups(directory string, retention int, keep string) error {
 		backups = append(backups, name)
 	}
 	sort.Strings(backups)
-	remove := len(backups) - retention
-	for i := 0; i < remove; i++ {
-		if backups[i] == keep {
-			continue
+	candidates := make([]string, 0, len(backups))
+	for _, name := range backups {
+		if name != keep {
+			candidates = append(candidates, name)
 		}
-		path := filepath.Join(directory, backups[i])
+	}
+	remove := len(backups) - retention
+	if remove > len(candidates) {
+		remove = len(candidates)
+	}
+	for i := 0; i < remove; i++ {
+		path := filepath.Join(directory, candidates[i])
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		if err := os.Remove(DefaultBackupMetadataPath(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
+		}
+	}
+	// Remove sidecars whose .db file no longer exists (for example after an
+	// interrupted manual cleanup) without touching unrelated files.
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, backupDirPrefix) || !strings.HasSuffix(name, BackupMetadataSuffix) {
+			continue
+		}
+		dbPath := filepath.Join(directory, strings.TrimSuffix(name, BackupMetadataSuffix))
+		if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
+			_ = os.Remove(filepath.Join(directory, name))
 		}
 	}
 	return nil
