@@ -11,8 +11,11 @@ import (
 
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/peerstore"
+	swarm "github.com/libp2p/go-libp2p/p2p/net/swarm"
 	relayv2 "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
 	ma "github.com/multiformats/go-multiaddr"
+	manet "github.com/multiformats/go-multiaddr/net"
 )
 
 // flakyRelayACL rejects the first rejectReserve reservation attempts for
@@ -245,6 +248,192 @@ func TestStaticRelayProbeWithdrawsAndRecovers(t *testing.T) {
 	}
 	if status := restarted.(*libp2pTransport).RelayStatus(); status.ActiveReservations < 1 {
 		t.Fatalf("restarted relay has no active reservations: %+v", status)
+	}
+}
+
+// TestStaticRelayDualStackCircuitAddresses verifies that multiple --relay
+// addresses for the same relay peer (TCP and UDP/QUIC) are merged into one
+// reservation loop and that both circuit addresses are published and usable.
+func TestStaticRelayDualStackCircuitAddresses(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping local relay integration test in short mode")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	directory := t.TempDir()
+	clientKey := filepath.Join(directory, "client.key")
+	proberKey := filepath.Join(directory, "prober.key")
+	clientID := identityID(t, clientKey)
+	proberID := identityID(t, proberKey)
+	relay, err := NewLibp2p(ctx, Config{
+		IdentityPath:    filepath.Join(directory, "relay.key"),
+		ListenAddresses: []string{"/ip4/127.0.0.1/udp/0/quic-v1", "/ip4/127.0.0.1/tcp/0"},
+		ForcePublic:     true,
+		RelayService:    true,
+		AllowedPeers:    []string{clientID, proberID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	var relayAddresses []string
+	for _, address := range relay.ListenAddresses() {
+		if strings.HasPrefix(address, "/ip4/127.0.0.1/") {
+			relayAddresses = append(relayAddresses, address)
+		}
+	}
+	if len(relayAddresses) != 2 {
+		t.Fatalf("relay listen addresses = %v, want one TCP and one UDP/QUIC address", relay.ListenAddresses())
+	}
+	var hasTCP, hasUDP bool
+	for _, address := range relayAddresses {
+		hasTCP = hasTCP || strings.Contains(address, "/tcp/")
+		hasUDP = hasUDP || strings.Contains(address, "/udp/")
+	}
+	if !hasTCP || !hasUDP {
+		t.Fatalf("relay listen addresses = %v, want both TCP and UDP/QUIC", relayAddresses)
+	}
+	client, err := NewLibp2p(ctx, Config{
+		IdentityPath:    clientKey,
+		ListenAddresses: []string{"/ip4/127.0.0.1/udp/0/quic-v1"},
+		StaticRelays:    relayAddresses,
+		ForcePrivate:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	wantCircuit := make([]string, 0, len(relayAddresses))
+	for _, address := range relayAddresses {
+		wantCircuit = append(wantCircuit, address+"/p2p-circuit/p2p/"+clientID)
+	}
+	waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+	got, err := client.WaitForRelayAddress(waitCtx)
+	waitCancel()
+	if err != nil {
+		t.Fatalf("WaitForRelayAddress: %v", err)
+	}
+	if got != wantCircuit[0] && got != wantCircuit[1] {
+		t.Fatalf("relay address = %q, want one of %v", got, wantCircuit)
+	}
+	waitForCondition(t, 5*time.Second, "both TCP and UDP circuit addresses published", func() bool {
+		addresses := client.ListenAddresses()
+		return containsString(addresses, wantCircuit[0]) && containsString(addresses, wantCircuit[1])
+	})
+	status := relay.(*libp2pTransport).RelayStatus()
+	if status.ActiveReservations != 1 || status.ReservationsOpenedTotal != 1 {
+		t.Fatalf("relay status with two addresses for one peer = %+v, want a single reservation", status)
+	}
+	prober, err := NewLibp2p(ctx, Config{
+		IdentityPath:    proberKey,
+		ListenAddresses: []string{"/ip4/127.0.0.1/udp/0/quic-v1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prober.Close()
+	for _, circuitAddress := range wantCircuit {
+		pingCtx, pingCancel := context.WithTimeout(ctx, 5*time.Second)
+		_, err := prober.Ping(pingCtx, circuitAddress)
+		pingCancel()
+		if err != nil {
+			t.Fatalf("ping via circuit address %q: %v", circuitAddress, err)
+		}
+	}
+}
+
+// TestClearDialBackoff verifies that the swarm dial backoff for a relay peer is
+// cleared before retries so recovery is not delayed by the quadratic backoff.
+func TestClearDialBackoff(t *testing.T) {
+	directory := t.TempDir()
+	node, err := NewLibp2p(context.Background(), Config{
+		IdentityPath:    filepath.Join(directory, "node.key"),
+		ListenAddresses: []string{"/ip4/127.0.0.1/udp/0/quic-v1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	transport := node.(*libp2pTransport)
+	concrete, ok := transport.host.Network().(*swarm.Swarm)
+	if !ok {
+		t.Fatal("host network is not a swarm")
+	}
+	peerID, err := peer.Decode(identityID(t, filepath.Join(directory, "relay.key")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := ma.StringCast("/ip4/127.0.0.1/udp/40001/quic-v1")
+	concrete.Backoff().AddBackoff(peerID, address)
+	if !concrete.Backoff().Backoff(peerID, address) {
+		t.Fatal("expected a dial backoff entry before clearing")
+	}
+	transport.clearDialBackoff(peerID)
+	if concrete.Backoff().Backoff(peerID, address) {
+		t.Fatal("clearDialBackoff did not clear the relay peer dial backoff")
+	}
+}
+
+// TestStaticRelayPublishesLearnedPublicAddresses verifies that publicly
+// routable addresses learned for the relay (as identify does in production)
+// are added to the published circuit addresses on refresh/probe, while
+// configured private/loopback addresses remain published.
+func TestStaticRelayPublishesLearnedPublicAddresses(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping local relay integration test in short mode")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	directory := t.TempDir()
+	clientKey := filepath.Join(directory, "client.key")
+	clientID := identityID(t, clientKey)
+	proberID := identityID(t, filepath.Join(directory, "prober.key"))
+	relay, err := NewLibp2p(ctx, Config{
+		IdentityPath:    filepath.Join(directory, "relay.key"),
+		ListenAddresses: []string{"/ip4/127.0.0.1/udp/0/quic-v1"},
+		ForcePublic:     true,
+		RelayService:    true,
+		AllowedPeers:    []string{clientID, proberID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	relayAddress := relay.ListenAddresses()[0]
+	relayInfo, err := peer.AddrInfoFromString(relayAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewLibp2p(ctx, Config{
+		IdentityPath:       clientKey,
+		ListenAddresses:    []string{"/ip4/127.0.0.1/udp/0/quic-v1"},
+		StaticRelays:       []string{relayAddress},
+		ForcePrivate:       true,
+		RelayProbeInterval: 100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	configuredCircuit := relayAddress + "/p2p-circuit/p2p/" + clientID
+	waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+	if got, err := client.WaitForRelayAddress(waitCtx); err != nil || got != configuredCircuit {
+		waitCancel()
+		t.Fatalf("initial WaitForRelayAddress = %q, %v; want %q", got, err, configuredCircuit)
+	}
+	waitCancel()
+	learned := ma.StringCast("/ip4/1.1.1.1/udp/44001/quic-v1")
+	if !manet.IsPublicAddr(learned) {
+		t.Fatalf("test address %s is not classified as public", learned)
+	}
+	transport := client.(*libp2pTransport)
+	transport.host.Peerstore().AddAddr(relayInfo.ID, learned, peerstore.PermanentAddrTTL)
+	learnedCircuit := learned.Encapsulate(ma.StringCast("/p2p/"+relayInfo.ID.String()+"/p2p-circuit")).String() + "/p2p/" + clientID
+	waitForCondition(t, 5*time.Second, "learned public relay address published as a circuit address", func() bool {
+		return containsString(client.ListenAddresses(), learnedCircuit)
+	})
+	if !containsString(client.ListenAddresses(), configuredCircuit) {
+		t.Fatalf("configured relay address %q was dropped after adding the learned address", configuredCircuit)
 	}
 }
 

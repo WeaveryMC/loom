@@ -21,6 +21,7 @@ import (
 	relayv2 "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
 	libp2pping "github.com/libp2p/go-libp2p/p2p/protocol/ping"
 	ma "github.com/multiformats/go-multiaddr"
+	manet "github.com/multiformats/go-multiaddr/net"
 )
 
 const (
@@ -107,7 +108,12 @@ func NewLibp2p(ctx context.Context, config Config) (Transport, error) {
 	if config.NATService {
 		options = append(options, libp2p.EnableNATService())
 	}
+	// Static relay entries that share a peer ID (for example the same relay's
+	// TCP and UDP addresses) are merged into one relay with all configured
+	// addresses, so every transport is published as a circuit address while a
+	// single reservation is maintained for that peer.
 	var staticRelays []peer.AddrInfo
+	staticRelayIndex := make(map[peer.ID]int)
 	for _, address := range config.StaticRelays {
 		info, err := peer.AddrInfoFromString(address)
 		if err != nil {
@@ -128,6 +134,11 @@ func NewLibp2p(ctx context.Context, config Config) (Transport, error) {
 		// The explicit loop retries every second, logs address-free failure
 		// categories, probes reservation health, and publishes the same
 		// `<relay>/p2p/<id>/p2p-circuit` addresses through AddrsFactory.
+		if index, ok := staticRelayIndex[info.ID]; ok {
+			staticRelays[index].Addrs = appendUniqueAddrs(staticRelays[index].Addrs, info.Addrs...)
+			continue
+		}
+		staticRelayIndex[info.ID] = len(staticRelays)
 		staticRelays = append(staticRelays, *info)
 	}
 	if config.RelayHealthInterval < 0 {
@@ -266,8 +277,11 @@ func (transport *libp2pTransport) maintainStaticRelay(ctx context.Context, relay
 		}
 		attempts = 0
 		transport.recordRelayFailure("")
+		// Recompute published addresses on every successful attempt/probe so
+		// public relay addresses learned via identify (for example an additional
+		// UDP/QUIC listener next to the configured TCP address) are included.
+		transport.setStaticRelay(relay, true)
 		if !published {
-			transport.setStaticRelay(relay, true)
 			published = true
 			// Never log relay.Addrs or the full circuit multiaddr here: static
 			// relays can be loopback/private LAN addresses, so the log must not
@@ -367,10 +381,40 @@ func sleepContext(ctx context.Context, duration time.Duration) bool {
 	}
 }
 
+// appendUniqueAddrs appends addresses that are not already present.
+func appendUniqueAddrs(existing []ma.Multiaddr, additions ...ma.Multiaddr) []ma.Multiaddr {
+	seen := make(map[string]struct{}, len(existing)+len(additions))
+	for _, addr := range existing {
+		seen[addr.String()] = struct{}{}
+	}
+	for _, addr := range additions {
+		key := addr.String()
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		existing = append(existing, addr)
+	}
+	return existing
+}
+
 func (transport *libp2pTransport) setStaticRelay(relay peer.AddrInfo, active bool) {
 	circuit := ma.StringCast(fmt.Sprintf("/p2p/%s/p2p-circuit", relay.ID))
-	addrs := make([]ma.Multiaddr, 0, len(relay.Addrs))
-	for _, addr := range relay.Addrs {
+	baseAddrs := append([]ma.Multiaddr(nil), relay.Addrs...)
+	if active {
+		// Keep the relay's publicly advertised addresses learned via identify
+		// (for example both TCP and UDP listeners) alongside the configured
+		// relay addresses. Private/loopback learned addresses are not added;
+		// configured private addresses are always kept.
+		for _, addr := range transport.host.Peerstore().Addrs(relay.ID) {
+			if strings.Contains(addr.String(), "/p2p-circuit") || !manet.IsPublicAddr(addr) {
+				continue
+			}
+			baseAddrs = appendUniqueAddrs(baseAddrs, addr)
+		}
+	}
+	addrs := make([]ma.Multiaddr, 0, len(baseAddrs))
+	for _, addr := range baseAddrs {
 		addrs = append(addrs, addr.Encapsulate(circuit))
 	}
 	transport.relayM.Lock()

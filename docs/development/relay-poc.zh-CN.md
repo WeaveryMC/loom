@@ -42,7 +42,7 @@ loom-transport listen \
 
 `--listen` 控制本地绑定，`--advertise` 覆盖向 peer 发布的地址。当公网地址与绑定地址不同时，例如 DNS、NAT 映射或 EasyTier 主机名，应使用 `--advertise`。如果已有稳定的发现名称，不要写死会变化的 overlay IP。
 
-每个配置的 `--relay` 地址（公网、loopback 或私网 LAN）都由 Loom 显式 Circuit Relay v2 预约循环维护：连接并预约成功后，仅在持有预约期间通过地址工厂发布 `<relay>/p2p/<relay-id>/p2p-circuit` 地址，到期前刷新，每 `RelayProbeInterval`（默认 30s）探测一次，失败后每秒重试（输出不含地址的失败类别日志），并在 relay 连接断开时立即撤销地址。Loom 不再把静态 relay 交给 go-libp2p AutoRelay：loopback POC 无需外部 relay 即可工作，公网 VPS relay 也不再受 AutoRelay 不透明的 per-candidate backoff 影响；这不等同于 NAT 场景可用的公网 VPS relay。公网部署必须使用可达的公网 DNS/IP 或合适的发现名称，relay 的 peer 白名单必须包含所有需要预约或通过它连接的 coordinator/sidecar peer（relay 同时校验 source 与 destination）。
+每个配置的 `--relay` 地址（公网、loopback 或私网 LAN）都由 Loom 显式 Circuit Relay v2 预约循环维护：连接并预约成功后，仅在持有预约期间通过地址工厂发布 `<relay>/p2p/<relay-id>/p2p-circuit` 地址，到期前刷新，每 `RelayProbeInterval`（默认 30s）探测一次，失败后每秒重试（输出不含地址的失败类别日志），并在 relay 连接断开时立即撤销地址。解析到同一 relay peer ID 的多个条目（例如其 TCP 与 UDP/QUIC 地址）会合并为一个预约循环，所有配置地址都会发布为 circuit 地址；relay 广播的公网可达地址（通过 identify 学习）会在下一次刷新/探测时加入，未配置的私网/loopback 地址必须显式传入。Loom 不再把静态 relay 交给 go-libp2p AutoRelay：loopback POC 无需外部 relay 即可工作，公网 VPS relay 也不再受 AutoRelay 不透明的 per-candidate backoff 影响；这不等同于 NAT 场景可用的公网 VPS relay。公网部署必须使用可达的公网 DNS/IP 或合适的发现名称，relay 的 peer 白名单必须包含所有需要预约或通过它连接的 coordinator/sidecar peer（relay 同时校验 source 与 destination）。
 
 ## 安全与当前限制
 
