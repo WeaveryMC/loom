@@ -26,14 +26,14 @@
 - ingress 代码已预留 PlacementSource 接口；P1 注入 FilePlacementSource；P2 注入 resident source。--resident-peer/地址/心跳等 flags 与协议细节待与 runtime 常驻角色迁移设计对齐后实现；P1 文件源不会被生产部署当作真实来源。
 - 与 runtime 迁移设计一致：node-b 本地 metadata/co-located prototype 属于旧拓扑证据；新拓扑 P2 必须是常驻机认证只读投影（libp2p stream/签名快照或认证只读查询），通过 VPS relay/自有 p2p 通信，不走 EasyTier。
 
-### 0.2.1 P2 resident placement 推送协议（captain 2026-12-22 确认，待与 runtime emitter 对齐）
+### 0.2.1 P2 resident placement 推送协议（captain 已确认；runtime publisher + 本 PR receiver 实现）
 
-- 通道：resident 常驻机 -> VPS ingress，protocol /loom/ingress-placement/0.1.0；resident 主动出站建立 libp2p stream（优先复用 VPS relay 443/allowlist 让 resident 拨 ingress 的 circuit；本机无公网 IP，不得暴露公网入站；若需独立 ingress libp2p 监听端口如 VPS 44002，先报 captain 窗口/防火墙）。ingress 只接受 --resident-peer allowlist 中的 libp2p 对端身份。
-- Framing：periodic newline-delimited JSON PlacementSnapshot；要求字段（待 runtime 对齐后冻结）：schema_version=1、sequence（单调递增，每 resident/stream 会话）、issued_at_ms、ttl_ms、resident_peer_id、placement（现有 PlacementView JSON）、可选 signature。resident 每心跳/变化推送；流断/超时/缺失即无 placement。
-- 校验：RemotePeerID 必须等于 resident_peer_id 且在 allowlist；sequence 严格递增（防回放/乱序）；由 ingress 收到时间与 issued_at_ms/ttl_ms 判 freshness（未来时间/过期拒绝）；placement 使用现有 ValidatePlacementView（schema、freshness、9 main region owner/active 后由 route selection 检查）；任何 schema/结构/签名/序列/新鲜度错误 fail-closed，缓存不得回退到旧快照。
-- 签名（captain 确认可选但推荐）：resident 用 coordinator Ed25519 key 对 canonical snapshot 签名；ingress 以 allowlist 内 resident 的公钥验证；字段/规范串与 runtime 对齐后冻结；P1 不实现签名 emitter。即使未签名，也必须 sequence+TTL+libp2p 对端身份绑定。
-- VPS 不暴露 authority 写 API；ingress 只读快照 + 节点注册，不写 placement/lease/authority。P1 仍用 FilePlacementSource fixture；P2 在 ingress 注入 resident snapshot cache source，route selection 语义不变；node-b 本地文件/co-located 旧 prototype 不用于新拓扑。
-- 与 runtime 对齐项：事件/心跳频率、字段名（issued_at_ms/ttl_ms/sequence/resident_peer_id/schema_version）、signature canonicalization、谁在常驻机提供 emitter（coordinator 或只读 emitter）、relay allowlist 是否加入 ingress/resident peer。
+- 通道：resident 常驻机 -> VPS ingress，protocol /loom/ingress-placement/0.1.0；resident 主动出站建立 libp2p stream（优先复用现有 VPS relay 443/allowlist，让 resident 拨 ingress 的 circuit；不暴露常驻机入站；不新增 VPS 端口；若需专用 ingress p2p 监听端口先报 captain）。ingress 只接受 --resident-peer allowlist 中的 libp2p 对端身份。
+- 线上格式：newline-delimited placementpublish.Snapshot（max 1MiB），字段为扁平 PlacementView + envelope：protocol_version=1、sequence、resident_peer、issued_at_ms、ttl_ms、schema_version、revision、observed_at_ms、stale_ms、units、placements、可选 key_id/signature。字段名使用 resident_peer（不是 resident_peer_id）；不是 nested placement。共享包 internal/placementpublish 提供 ReadSnapshot/WriteSnapshot/Validate/Verify/Sign。
+- 签名：可选 Ed25519（生产启用），publisher 使用独立 --signing-key/--signing-key-id（不是 coordinator 私钥）；签名规范按 docs/development/loom-placement-publisher.md（domain loom-ingress-placement-v1、字段行、units_sha256/placements_sha256）。ingress 以 --resident-key key_id=base64-32B-pubkey 配置 trust key；--resident-require-signature 默认 true，启用时 snapshot 必须带已配置 key_id 的有效签名；未配置 key 时 fail closed。
+- 接收语义（本 PR 实现）：--placement-state-dir 持久保存 per-resident-peer last sequence（状态文件 resident-last-sequence.json，0600 + 原子 rename，启动加载；新流/断流不重置；sequence<=last 拒绝；验签/TTL/placement 校验通过后才持久化并更新缓存）。TTL = issued_at_ms+ttl_ms 且 embedded PlacementView 必须通过 ValidatePlacementView（observed_at_ms/stale_ms/9 region owner）；流断/缺失/畸形/签名失败/过期一律 fail-closed；断流立即清空当前可路由快照；新流先清空快照直到收到新有效 snapshot。ingress 只读，不写 authority/lease；VPS 不暴露 authority 写 API。
+- 参数（已实现，与 runtime 同步）：--resident-peer <peerid>（P2 MVP 单一常驻 peer；状态按 peer ID 校验，HA 多 peer 后续扩展）、--resident-key <key_id>=<base64 Ed25519 pub>（可重复）、--resident-require-signature（默认 true）、--placement-state-dir（resident 模式必填；状态文件 resident-last-sequence.json）、--placement-view-file 与 --resident-peer 互斥（P1 用文件，P2 用 resident）。
+- P1 继续 FilePlacementSource fixture；P2 接收实现就在本 PR；真实部署/迁移窗口由 captain 决定。node-b 本地文件/旧 co-located prototype 不用于新拓扑；常驻机可为 coordinator/route 来源（当前默认不跑游戏 worker）。与 runtime 迁移设计对齐，publisher 无 authority 写 API、不暴露入站。
 
 ## 1. 组件与数据流
 
@@ -117,6 +117,7 @@
 ### P1 实现状态（2026-12-22）
 
 - 分支 m4/game-ingress（worktree .worktrees/m4-game-ingress，base origin/main 8239f5d）：
+  - runtime：internal/placementpublish + cmd/loom-placement-publisher（常驻机 placement emitter，本 PR 一并提交）；network 实现 ingress receiver/resident PlacementSource。
   - network：cmd/loom-ingress、internal/gameingress（route/target、control registration、limits、raw TCP proxy、PlacementSource 文件/可注入接口）。
   - runtime：internal/gametunnel（protocol 由 network 起草 + runtime node handler/register client/readiness file/registry）、cmd/loom-game-tunnel。
 - 本地测试：go test ./internal/gameingress ./internal/gametunnel ./cmd/loom-ingress ./cmd/loom-game-tunnel（含 -race）通过；覆盖 forward、B switch、fail-closed、TTL/heartbeat、allowlist/node mismatch、half-close、limits、new-control-stream reset、protocol bounds、CLI parsing。

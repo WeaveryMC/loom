@@ -5,6 +5,8 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -36,22 +38,26 @@ func (values *stringList) Set(value string) error {
 }
 
 type options struct {
-	identity               string
-	listen                 stringList
-	advertise              stringList
-	relays                 stringList
-	holePunch              bool
-	waitForRelay           time.Duration
-	routes                 []gameingress.Route
-	nodes                  map[string]string
-	placementViewFile      string
-	readyTTL               time.Duration
-	clockSkew              time.Duration
-	streamOpenTimeout      time.Duration
-	maxConnections         int
-	maxConnectionsPerIP    int
-	maxConnectionsPerRoute int
-	maxConnectionsPerNode  int
+	identity                 string
+	listen                   stringList
+	advertise                stringList
+	relays                   stringList
+	holePunch                bool
+	waitForRelay             time.Duration
+	routes                   []gameingress.Route
+	nodes                    map[string]string
+	placementViewFile        string
+	residentPeer             string
+	residentKeys             map[string]ed25519.PublicKey
+	residentRequireSignature bool
+	placementStateDir        string
+	readyTTL                 time.Duration
+	clockSkew                time.Duration
+	streamOpenTimeout        time.Duration
+	maxConnections           int
+	maxConnectionsPerIP      int
+	maxConnectionsPerRoute   int
+	maxConnectionsPerNode    int
 }
 
 func parseRoute(value string) (gameingress.Route, error) {
@@ -87,9 +93,27 @@ func parseNode(value string) (string, string, error) {
 	return nodeID, decoded.String(), nil
 }
 
+func parseResidentKey(value string) (string, ed25519.PublicKey, error) {
+	keyID, encoded, found := strings.Cut(value, "=")
+	if !found {
+		return "", nil, fmt.Errorf("resident key %q must be key_id=base64-public-key", value)
+	}
+	keyID = strings.TrimSpace(keyID)
+	encoded = strings.TrimSpace(encoded)
+	if keyID == "" || strings.ContainsAny(keyID, " \t\r\n") {
+		return "", nil, errors.New("resident key id must be non-empty and contain no whitespace")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(decoded) != ed25519.PublicKeySize {
+		return "", nil, fmt.Errorf("resident key %q must be a base64-encoded 32-byte Ed25519 public key", keyID)
+	}
+	return keyID, ed25519.PublicKey(decoded), nil
+}
+
 func parseOptions(arguments []string) (options, error) {
 	var parsed options
 	parsed.nodes = make(map[string]string)
+	parsed.residentKeys = make(map[string]ed25519.PublicKey)
 	flags := flag.NewFlagSet("loom-ingress", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	flags.StringVar(&parsed.identity, "identity", "", "game-tunnel ingress libp2p identity key path (required; use a dedicated key)")
@@ -102,7 +126,12 @@ func parseOptions(arguments []string) (options, error) {
 	var nodeFlags stringList
 	flags.Var(&routeFlags, "route", "public game route route_id=listen_address (route_id must equal the placement unit id); repeat for multiple")
 	flags.Var(&nodeFlags, "node", "allowlisted node node_id=peer_id; repeat for every authorized node")
-	flags.StringVar(&parsed.placementViewFile, "placement-view-file", "", "read-only PlacementView JSON projection file (required; read per new player connection)")
+	flags.StringVar(&parsed.placementViewFile, "placement-view-file", "", "read-only PlacementView JSON projection file (P1; read per new player connection; mutually exclusive with --resident-peer)")
+	flags.StringVar(&parsed.residentPeer, "resident-peer", "", "allowlisted resident coordinator peer ID; receive authenticated placement snapshots over /loom/ingress-placement/0.1.0 (P2)")
+	var residentKeyFlags stringList
+	flags.Var(&residentKeyFlags, "resident-key", "resident snapshot signing key key_id=base64(ed25519 public key); repeatable")
+	flags.BoolVar(&parsed.residentRequireSignature, "resident-require-signature", true, "require resident placement snapshots to carry a configured Ed25519 signature")
+	flags.StringVar(&parsed.placementStateDir, "placement-state-dir", "", "persistent directory for resident last-sequence state (required with --resident-peer; file resident-last-sequence.json)")
 	flags.DurationVar(&parsed.readyTTL, "ready-ttl", gameingress.DefaultReadyTTL, "maximum age of a node registration/heartbeat before it is not routable")
 	flags.DurationVar(&parsed.clockSkew, "clock-skew", gameingress.DefaultClockSkew, "maximum future observed_at_ms accepted from a node")
 	flags.DurationVar(&parsed.streamOpenTimeout, "stream-open-timeout", gameingress.DefaultStreamOpenTimeout, "timeout for opening one data stream to a node")
@@ -121,6 +150,16 @@ func parseOptions(arguments []string) (options, error) {
 	}
 	if len(parsed.listen) == 0 {
 		parsed.listen = stringList{"/ip4/127.0.0.1/tcp/0"}
+	}
+	for _, value := range residentKeyFlags {
+		keyID, key, err := parseResidentKey(value)
+		if err != nil {
+			return options{}, err
+		}
+		if _, duplicate := parsed.residentKeys[keyID]; duplicate {
+			return options{}, fmt.Errorf("duplicate --resident-key id %q", keyID)
+		}
+		parsed.residentKeys[keyID] = key
 	}
 	for _, value := range routeFlags {
 		route, err := parseRoute(value)
@@ -150,14 +189,36 @@ func parseOptions(arguments []string) (options, error) {
 	if len(parsed.nodes) == 0 {
 		return options{}, errors.New("at least one --node is required")
 	}
-	if strings.TrimSpace(parsed.placementViewFile) == "" {
-		return options{}, errors.New("--placement-view-file is required")
+	residentMode := strings.TrimSpace(parsed.residentPeer) != ""
+	if residentMode {
+		if strings.TrimSpace(parsed.placementViewFile) != "" {
+			return options{}, errors.New("--resident-peer and --placement-view-file are mutually exclusive")
+		}
+		if strings.TrimSpace(parsed.placementStateDir) == "" {
+			return options{}, errors.New("--placement-state-dir is required with --resident-peer")
+		}
+		if parsed.residentRequireSignature && len(parsed.residentKeys) == 0 {
+			return options{}, errors.New("--resident-require-signature requires at least one --resident-key")
+		}
+		decodedPeer, err := peer.Decode(strings.TrimSpace(parsed.residentPeer))
+		if err != nil {
+			return options{}, fmt.Errorf("invalid --resident-peer: %w", err)
+		}
+		parsed.residentPeer = decodedPeer.String()
+	} else {
+		if strings.TrimSpace(parsed.placementViewFile) == "" {
+			return options{}, errors.New("--placement-view-file is required unless --resident-peer is set")
+		}
+		if len(parsed.residentKeys) > 0 || strings.TrimSpace(parsed.placementStateDir) != "" {
+			return options{}, errors.New("--resident-key/--placement-state-dir require --resident-peer")
+		}
 	}
 	if parsed.waitForRelay < 0 {
 		return options{}, errors.New("--wait-for-relay cannot be negative")
 	}
 	if err := gameingress.Validate(gameingress.Options{
 		Routes: parsed.routes, Nodes: parsed.nodes, PlacementViewFile: parsed.placementViewFile,
+		ResidentPeer: parsed.residentPeer, ResidentKeys: parsed.residentKeys, ResidentRequireSignature: parsed.residentRequireSignature, ResidentStateDir: parsed.placementStateDir,
 		ReadyTTL: parsed.readyTTL, ClockSkew: parsed.clockSkew, StreamOpenTimeout: parsed.streamOpenTimeout,
 		MaxConnections: parsed.maxConnections, MaxConnectionsPerIP: parsed.maxConnectionsPerIP,
 		MaxConnectionsPerRoute: parsed.maxConnectionsPerRoute, MaxConnectionsPerNode: parsed.maxConnectionsPerNode,
@@ -181,6 +242,7 @@ func (parsed options) transportConfig() transport.Config {
 func (parsed options) ingressOptions(logger *log.Logger) gameingress.Options {
 	return gameingress.Options{
 		Routes: parsed.routes, Nodes: parsed.nodes, PlacementViewFile: parsed.placementViewFile,
+		ResidentPeer: parsed.residentPeer, ResidentKeys: parsed.residentKeys, ResidentRequireSignature: parsed.residentRequireSignature, ResidentStateDir: parsed.placementStateDir,
 		ReadyTTL: parsed.readyTTL, ClockSkew: parsed.clockSkew, StreamOpenTimeout: parsed.streamOpenTimeout,
 		MaxConnections: parsed.maxConnections, MaxConnectionsPerIP: parsed.maxConnectionsPerIP,
 		MaxConnectionsPerRoute: parsed.maxConnectionsPerRoute, MaxConnectionsPerNode: parsed.maxConnectionsPerNode,

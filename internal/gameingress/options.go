@@ -2,6 +2,7 @@ package gameingress
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -72,18 +73,22 @@ type RouteStatus struct {
 // read-only t37/t42 PlacementView JSON projection; it is read for every new
 // player connection and must be fresh. Zero Max* fields disable that cap.
 type Options struct {
-	Routes                 []Route
-	Nodes                  map[string]string
-	PlacementViewFile      string
-	PlacementSource        PlacementSource
-	ReadyTTL               time.Duration
-	ClockSkew              time.Duration
-	StreamOpenTimeout      time.Duration
-	MaxConnections         int
-	MaxConnectionsPerIP    int
-	MaxConnectionsPerRoute int
-	MaxConnectionsPerNode  int
-	Logger                 *log.Logger
+	Routes                   []Route
+	Nodes                    map[string]string
+	PlacementViewFile        string
+	PlacementSource          PlacementSource
+	ResidentPeer             string
+	ResidentKeys             map[string]ed25519.PublicKey
+	ResidentRequireSignature bool
+	ResidentStateDir         string
+	ReadyTTL                 time.Duration
+	ClockSkew                time.Duration
+	StreamOpenTimeout        time.Duration
+	MaxConnections           int
+	MaxConnectionsPerIP      int
+	MaxConnectionsPerRoute   int
+	MaxConnectionsPerNode    int
+	Logger                   *log.Logger
 }
 
 func (options Options) normalized() (Options, map[string]string, map[string]string, error) {
@@ -93,8 +98,40 @@ func (options Options) normalized() (Options, map[string]string, map[string]stri
 	if len(options.Nodes) == 0 {
 		return options, nil, nil, errors.New("at least one allowlisted --node is required")
 	}
-	if options.PlacementSource == nil && strings.TrimSpace(options.PlacementViewFile) == "" {
-		return options, nil, nil, errors.New("placement view file or placement source is required")
+	if strings.TrimSpace(options.ResidentPeer) != "" {
+		if options.PlacementSource != nil || strings.TrimSpace(options.PlacementViewFile) != "" {
+			return options, nil, nil, errors.New("resident placement mode is mutually exclusive with placement file/source")
+		}
+		residentPeer, err := peer.Decode(strings.TrimSpace(options.ResidentPeer))
+		if err != nil {
+			return options, nil, nil, fmt.Errorf("invalid resident peer id: %w", err)
+		}
+		options.ResidentPeer = residentPeer.String()
+		if strings.TrimSpace(options.ResidentStateDir) == "" {
+			return options, nil, nil, errors.New("resident placement requires --placement-state-dir")
+		}
+		if options.ResidentRequireSignature && len(options.ResidentKeys) == 0 {
+			return options, nil, nil, errors.New("resident signature verification requires at least one --resident-key")
+		}
+		keys := make(map[string]ed25519.PublicKey, len(options.ResidentKeys))
+		for keyID, key := range options.ResidentKeys {
+			keyID = strings.TrimSpace(keyID)
+			if keyID == "" || strings.ContainsAny(keyID, " \t\r\n") {
+				return options, nil, nil, errors.New("resident key id must be non-empty and contain no whitespace")
+			}
+			if len(key) != ed25519.PublicKeySize {
+				return options, nil, nil, fmt.Errorf("resident key %q must be an Ed25519 public key", keyID)
+			}
+			keys[keyID] = append(ed25519.PublicKey(nil), key...)
+		}
+		options.ResidentKeys = keys
+	} else {
+		if len(options.ResidentKeys) > 0 || strings.TrimSpace(options.ResidentStateDir) != "" {
+			return options, nil, nil, errors.New("resident keys/state dir require --resident-peer")
+		}
+		if options.PlacementSource == nil && strings.TrimSpace(options.PlacementViewFile) == "" {
+			return options, nil, nil, errors.New("placement view file or placement source is required")
+		}
 	}
 	if options.ReadyTTL < 0 {
 		return options, nil, nil, errors.New("ready TTL cannot be negative")

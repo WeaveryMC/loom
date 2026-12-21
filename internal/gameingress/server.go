@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/WeaveryMC/loom/internal/gametunnel"
+	"github.com/WeaveryMC/loom/internal/placementpublish"
 	"github.com/WeaveryMC/loom/internal/transport"
 )
 
@@ -27,6 +28,7 @@ type Server struct {
 	nodes      map[string]string
 	peerToNode map[string]string
 	placement  PlacementSource
+	resident   *residentPlacement
 	now        func() time.Time
 
 	ctx    context.Context
@@ -71,15 +73,25 @@ func NewServer(node transport.Transport, options Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	placement := normalized.PlacementSource
-	if placement == nil {
-		placement = FilePlacementSource{Path: normalized.PlacementViewFile}
+	var placement PlacementSource
+	var resident *residentPlacement
+	if normalized.ResidentPeer != "" {
+		resident, err = newResidentPlacement(normalized.ResidentPeer, normalized.ResidentKeys, normalized.ResidentRequireSignature, normalized.ResidentStateDir, normalized.Logger)
+		if err != nil {
+			return nil, err
+		}
+		placement = resident
+	} else {
+		placement = normalized.PlacementSource
+		if placement == nil {
+			placement = FilePlacementSource{Path: normalized.PlacementViewFile}
+		}
 	}
 	routeByID := make(map[string]Route, len(normalized.Routes))
 	for _, route := range normalized.Routes {
 		routeByID[route.ID] = route
 	}
-	return &Server{
+	server := &Server{
 		node:           node,
 		options:        normalized,
 		logger:         normalized.Logger,
@@ -88,6 +100,7 @@ func NewServer(node transport.Transport, options Options) (*Server, error) {
 		nodes:          nodes,
 		peerToNode:     peerToNode,
 		placement:      placement,
+		resident:       resident,
 		now:            time.Now,
 		listeners:      make(map[string]net.Listener),
 		routeAddresses: make(map[string]string),
@@ -96,7 +109,11 @@ func NewServer(node transport.Transport, options Options) (*Server, error) {
 		activeByIP:     make(map[string]int),
 		activeByRoute:  make(map[string]int),
 		activeByNode:   make(map[string]int),
-	}, nil
+	}
+	if resident != nil {
+		resident.now = func() time.Time { return server.now() }
+	}
+	return server, nil
 }
 
 func (server *Server) logf(format string, arguments ...any) {
@@ -143,6 +160,9 @@ func (server *Server) Start(ctx context.Context) error {
 	}
 	server.ctx, server.cancel = context.WithCancel(ctx)
 	server.node.SetStreamHandler(gametunnel.ControlProtocol, server.handleControlStream)
+	if server.resident != nil {
+		server.node.SetStreamHandler(placementpublish.Protocol, server.resident.handleStream)
+	}
 	for _, route := range server.routes {
 		listener, err := net.Listen("tcp", route.ListenAddr)
 		if err != nil {
