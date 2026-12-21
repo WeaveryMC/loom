@@ -50,6 +50,29 @@ the Loom WorldData anchor footprint at `(0, 0)`. Requirements:
   what was already moved; the failed footprint itself is untouched because `MoveFootprint` is
   atomic per footprint.
 
+## Timing and health-check logs
+
+Each supervisor log line carries the standard timestamp with microseconds. Failover-stage lines
+also carry explicit millisecond durations so product-side takeover can be measured without
+parsing wall-clock timestamps:
+
+- `owner <id> unhealthy (n/threshold) check_ms=<ms> since_first_ms=<ms>`: health-check latency and
+  time since the first failed check on the supervisor monotonic clock (not a cross-host wall
+  clock). Detection latency must be derived from these lines and a failure anchor (for example a
+  heartbeat or sidecar last-seen timestamp), never from a test-orchestration SSH kill timestamp.
+- `move_unit_started target=<node> footprints=<n>`, `move_footprint_completed world=<w>
+  footprint=<x>,<z> target=<node> duration_ms=<ms>`, `move_unit_completed ... duration_ms=<ms>`:
+  placement migration latency; each footprint is still one atomic `MoveFootprint`.
+- `start_issued node=<id>`, `start_returned node=<id> ok=true|false duration_ms=<ms>`: standby
+  start command latency.
+- `ready_observed node=<id> ok=true|false duration_ms=<ms>`: readiness polling duration.
+- `failed over from <old> to <new> total_ms=<ms> move_ms=<ms> start_ms=<ms> ready_ms=<ms>`:
+  failover-stage summary. `total_ms` starts when the failure threshold is reached and failover is
+  decided; it does not include failure detection or the health-check interval.
+
+These fields are observational only; they do not change health checks, placement transactions,
+rollback, or readiness semantics.
+
 ## WorldData anchor prerequisite
 
 Before enabling `extra_footprints: [{"x": 0, "z": 0}]` on an existing deployment, initialise the

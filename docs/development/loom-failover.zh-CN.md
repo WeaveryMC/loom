@@ -20,6 +20,17 @@
 - 多 footprint 迁移不是单个 coordinator 事务；回滚只能恢复已迁移项，失败的那一项因
   `MoveFootprint` 本身原子而未改变。
 
+## 计时与健康检查日志
+
+监督进程日志时间戳带微秒；failover 各阶段带显式毫秒耗时，便于不改用跨机 wall-clock 也能量测
+产品侧接管。`unhealthy (n/threshold) check_ms=... since_first_ms=...` 给出健康检查耗时与自首次失败
+检查起的单调时钟时长（检测时延须由这些行与失败锚点（如心跳/sidecar last-seen）单独推导，不能用
+测试编排的 SSH kill 时间）；`move_unit_started`/`move_footprint_completed`/`move_unit_completed` 给出
+placement 迁移耗时（每个 footprint 仍是原子 `MoveFootprint`）；`start_issued`/`start_returned` 给出
+standby 启动命令耗时；`ready_observed` 给出就绪轮询耗时；`failed over ... total_ms/move_ms/start_ms/
+ready_ms` 从“达到失败门限、决定 failover”起算，不含故障发现本身。这些字段只做观测，不改变健康
+检查、placement 事务、回滚或就绪语义。
+
 ## WorldData 锚点前置步骤
 
 在已有部署上启用 `extra_footprints: [{"x": 0, "z": 0}]` 前，必须先在 coordinator metadata 中

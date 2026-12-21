@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/WeaveryMC/loom/internal/coordinator"
@@ -521,5 +522,43 @@ func TestValidateConfigRequiresCheckCommand(t *testing.T) {
 	}
 	if err := validateConfig(config); err == nil {
 		t.Fatal("expected missing check command to be rejected")
+	}
+}
+
+func TestSupervisorLogsPhase0TimingFields(t *testing.T) {
+	directory := t.TempDir()
+	metadataPath := setupTestMetadata(t, directory, "node-a")
+	bFile := filepath.Join(directory, "node-b.up")
+	config := testConfig(metadataPath, directory, 1, NodeConfig{
+		ID: "node-b", Check: checkFile(bFile), Start: touchFile(bFile),
+	})
+	config.Units[0].ExtraFootprints = []ExtraFootprint{{X: 0, Z: 0}}
+	supervisor, err := newSupervisor(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs []string
+	supervisor.logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	if err := supervisor.tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(logs, "\n")
+	for _, want := range []string{
+		"owner node-a unhealthy (1/1); starting failover check_ms=",
+		"since_first_ms=",
+		"move_unit_started target=node-b footprints=6",
+		"move_footprint_completed world=minecraft:overworld footprint=100,100 target=node-b duration_ms=",
+		"move_unit_completed target=node-b footprints=6 duration_ms=",
+		"start_issued node=node-b",
+		"start_returned node=node-b ok=true duration_ms=",
+		"ready_observed node=node-b ok=true duration_ms=",
+		"failed over from node-a to node-b total_ms=",
+		"move_ms=",
+		"start_ms=",
+		"ready_ms=",
+	} {
+		if !strings.Contains(all, want) {
+			t.Fatalf("missing timing log %q in:\n%s", want, all)
+		}
 	}
 }

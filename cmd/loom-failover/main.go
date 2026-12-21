@@ -67,6 +67,7 @@ type Supervisor struct {
 	sleep         func(context.Context, time.Duration) error
 	logf          func(string, ...any)
 	failures      map[string]int
+	firstFailure  map[string]time.Time
 }
 
 func loadConfig(path string) (Config, error) {
@@ -234,6 +235,7 @@ func newSupervisor(ctx context.Context, config Config) (*Supervisor, error) {
 		sleep:         sleepContext,
 		logf:          log.Printf,
 		failures:      make(map[string]int),
+		firstFailure:  make(map[string]time.Time),
 	}, nil
 }
 
@@ -323,6 +325,8 @@ func (supervisor *Supervisor) rollbackMoved(ctx context.Context, unit UnitConfig
 func (supervisor *Supervisor) moveUnit(ctx context.Context, unit UnitConfig, targetOwner,
 	previousOwner string) ([]movedPlacement, error) {
 	footprints := configuredFootprints(unit)
+	started := time.Now()
+	supervisor.logf("unit %s: move_unit_started target=%s footprints=%d", unit.Name, targetOwner, len(unit.Worlds)*len(footprints))
 	previousStates := make(map[string]coordinator.PlacementState)
 	if metadata, err := coordinator.LoadMetadata(supervisor.config.MetadataPath); err == nil {
 		for _, world := range unit.Worlds {
@@ -345,8 +349,11 @@ func (supervisor *Supervisor) moveUnit(ctx context.Context, unit UnitConfig, tar
 			if previousState == "" {
 				previousState = coordinator.PlacementActive
 			}
+			footprintStarted := time.Now()
 			if _, err := supervisor.coordinator.MoveFootprint(ctx, world, current.X, current.Z, targetOwner,
 				coordinator.PlacementActive); err != nil {
+				supervisor.logf("unit %s: move_footprint_failed world=%s footprint=%d,%d target=%s duration_ms=%d: %v",
+					unit.Name, world, current.X, current.Z, targetOwner, time.Since(footprintStarted).Milliseconds(), err)
 				if rollbackErr := supervisor.rollbackMoved(ctx, unit, previousOwner, moved); rollbackErr != nil {
 					supervisor.logf("unit %s: %v", unit.Name, rollbackErr)
 				}
@@ -354,8 +361,11 @@ func (supervisor *Supervisor) moveUnit(ctx context.Context, unit UnitConfig, tar
 					current.X, current.Z, targetOwner, err)
 			}
 			moved = append(moved, movedPlacement{world: world, footprint: current, state: previousState})
+			supervisor.logf("unit %s: move_footprint_completed world=%s footprint=%d,%d target=%s duration_ms=%d",
+				unit.Name, world, current.X, current.Z, targetOwner, time.Since(footprintStarted).Milliseconds())
 		}
 	}
+	supervisor.logf("unit %s: move_unit_completed target=%s footprints=%d duration_ms=%d", unit.Name, targetOwner, len(moved), time.Since(started).Milliseconds())
 	return moved, nil
 }
 
@@ -388,32 +398,47 @@ func (supervisor *Supervisor) waitReady(ctx context.Context, node NodeConfig) er
 }
 
 func (supervisor *Supervisor) failover(ctx context.Context, unit UnitConfig, currentIndex int, currentID string) error {
+	failoverStarted := time.Now()
 	for step := 1; step < len(unit.Nodes); step++ {
 		candidate := unit.Nodes[(currentIndex+step)%len(unit.Nodes)]
 		supervisor.logf("unit %s: trying standby %s (current %s)", unit.Name, candidate.ID, currentID)
+		moveStarted := time.Now()
 		moved, err := supervisor.moveUnit(ctx, unit, candidate.ID, currentID)
+		moveDuration := time.Since(moveStarted).Milliseconds()
 		if err != nil {
-			supervisor.logf("unit %s: placement move to %s failed: %v", unit.Name, candidate.ID, err)
+			supervisor.logf("unit %s: placement move to %s failed duration_ms=%d: %v", unit.Name, candidate.ID, moveDuration, err)
 			continue
 		}
 		timeout := time.Duration(supervisor.config.CommandTimeoutMillis) * time.Millisecond
+		startDuration := int64(0)
 		if len(candidate.Start) > 0 {
-			if err := supervisor.commandRunner(ctx, candidate.Start, timeout); err != nil {
+			startStarted := time.Now()
+			supervisor.logf("unit %s: start_issued node=%s", unit.Name, candidate.ID)
+			err := supervisor.commandRunner(ctx, candidate.Start, timeout)
+			startDuration = time.Since(startStarted).Milliseconds()
+			if err != nil {
+				supervisor.logf("unit %s: start_returned node=%s ok=false duration_ms=%d", unit.Name, candidate.ID, startDuration)
 				supervisor.logf("unit %s: start command for %s failed: %v", unit.Name, candidate.ID, err)
 				if rollbackErr := supervisor.rollbackMoved(ctx, unit, currentID, moved); rollbackErr != nil {
 					supervisor.logf("unit %s: rollback to %s failed: %v", unit.Name, currentID, rollbackErr)
 				}
 				continue
 			}
+			supervisor.logf("unit %s: start_returned node=%s ok=true duration_ms=%d", unit.Name, candidate.ID, startDuration)
 		}
+		readyStarted := time.Now()
 		if err := supervisor.waitReady(ctx, candidate); err != nil {
+			supervisor.logf("unit %s: ready_observed node=%s ok=false duration_ms=%d", unit.Name, candidate.ID, time.Since(readyStarted).Milliseconds())
 			supervisor.logf("unit %s: standby %s not ready: %v", unit.Name, candidate.ID, err)
 			if rollbackErr := supervisor.rollbackMoved(ctx, unit, currentID, moved); rollbackErr != nil {
 				supervisor.logf("unit %s: rollback to %s failed: %v", unit.Name, currentID, rollbackErr)
 			}
 			continue
 		}
-		supervisor.logf("unit %s: failed over from %s to %s", unit.Name, currentID, candidate.ID)
+		readyDuration := time.Since(readyStarted).Milliseconds()
+		supervisor.logf("unit %s: ready_observed node=%s ok=true duration_ms=%d", unit.Name, candidate.ID, readyDuration)
+		supervisor.logf("unit %s: failed over from %s to %s total_ms=%d move_ms=%d start_ms=%d ready_ms=%d",
+			unit.Name, currentID, candidate.ID, time.Since(failoverStarted).Milliseconds(), moveDuration, startDuration, readyDuration)
 		return nil
 	}
 	return fmt.Errorf("unit %s: no standby became ready", unit.Name)
@@ -430,24 +455,42 @@ func (supervisor *Supervisor) tick(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := supervisor.checkNode(ctx, node); err == nil {
+		// Measure the health-check latency separately from the failure window. A
+		// healthy check has no failure onset to report; failures record how long
+		// the check took and how long it has been since the first failed check, so
+		// detection latency is not confused with the fixed check interval.
+		checkStarted := time.Now()
+		checkErr := supervisor.checkNode(ctx, node)
+		checkDuration := time.Since(checkStarted).Milliseconds()
+		if checkErr == nil {
 			supervisor.failures[unit.Name] = 0
+			delete(supervisor.firstFailure, unit.Name)
 			continue
-		} else {
-			supervisor.failures[unit.Name]++
-			threshold := supervisor.config.FailureThreshold
-			if supervisor.failures[unit.Name] < threshold {
-				supervisor.logf("unit %s: owner %s unhealthy (%d/%d): %v", unit.Name, currentID,
-					supervisor.failures[unit.Name], threshold, err)
-				continue
-			}
-			supervisor.logf("unit %s: owner %s unhealthy (%d/%d); starting failover: %v", unit.Name,
-				currentID, supervisor.failures[unit.Name], threshold, err)
-			if err := supervisor.failover(ctx, unit, currentIndex, currentID); err != nil {
-				supervisor.logf("unit %s: failover failed: %v", unit.Name, err)
-			}
-			supervisor.failures[unit.Name] = 0
 		}
+		supervisor.failures[unit.Name]++
+		if supervisor.firstFailure == nil {
+			supervisor.firstFailure = make(map[string]time.Time)
+		}
+		first, seen := supervisor.firstFailure[unit.Name]
+		if !seen {
+			first = checkStarted
+			supervisor.firstFailure[unit.Name] = first
+		}
+		sinceFirst := time.Since(first).Milliseconds()
+		threshold := supervisor.config.FailureThreshold
+		if supervisor.failures[unit.Name] < threshold {
+			supervisor.logf("unit %s: owner %s unhealthy (%d/%d) check_ms=%d since_first_ms=%d: %v",
+				unit.Name, currentID, supervisor.failures[unit.Name], threshold, checkDuration, sinceFirst, checkErr)
+			continue
+		}
+		supervisor.logf("unit %s: owner %s unhealthy (%d/%d); starting failover check_ms=%d since_first_ms=%d: %v",
+			unit.Name, currentID, supervisor.failures[unit.Name], threshold, checkDuration, sinceFirst, checkErr)
+		failoverStarted := time.Now()
+		if err := supervisor.failover(ctx, unit, currentIndex, currentID); err != nil {
+			supervisor.logf("unit %s: failover failed total_ms=%d: %v", unit.Name, time.Since(failoverStarted).Milliseconds(), err)
+		}
+		supervisor.failures[unit.Name] = 0
+		delete(supervisor.firstFailure, unit.Name)
 	}
 	return nil
 }
@@ -511,6 +554,7 @@ func sleepContext(ctx context.Context, duration time.Duration) error {
 }
 
 func main() {
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	configPath := flag.String("config", "", "failover supervisor JSON config")
 	once := flag.Bool("once", false, "run one monitoring pass and exit")
 	flag.Parse()
