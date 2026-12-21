@@ -32,12 +32,18 @@ type NodeConfig struct {
 	Start []string `json:"start,omitempty"`
 }
 
+type ExtraFootprint struct {
+	X int `json:"x"`
+	Z int `json:"z"`
+}
+
 type UnitConfig struct {
-	Name   string       `json:"name"`
-	Worlds []string     `json:"worlds"`
-	X      int          `json:"x"`
-	Z      int          `json:"z"`
-	Nodes  []NodeConfig `json:"nodes"`
+	Name            string           `json:"name"`
+	Worlds          []string         `json:"worlds"`
+	X               int              `json:"x"`
+	Z               int              `json:"z"`
+	ExtraFootprints []ExtraFootprint `json:"extra_footprints,omitempty"`
+	Nodes           []NodeConfig     `json:"nodes"`
 }
 
 // Config describes one standby-managed Region footprint across worlds. Check
@@ -118,6 +124,13 @@ func validateConfig(config Config) error {
 		if len(unit.Worlds) == 0 {
 			return fmt.Errorf("unit %s requires at least one world", unit.Name)
 		}
+		seenFootprints := map[ExtraFootprint]struct{}{{X: unit.X, Z: unit.Z}: {}}
+		for _, extra := range unit.ExtraFootprints {
+			if _, exists := seenFootprints[extra]; exists {
+				return fmt.Errorf("unit %s has duplicate footprint %d,%d", unit.Name, extra.X, extra.Z)
+			}
+			seenFootprints[extra] = struct{}{}
+		}
 		if len(unit.Nodes) == 0 {
 			return fmt.Errorf("unit %s requires at least one node", unit.Name)
 		}
@@ -188,6 +201,17 @@ func (supervisor *Supervisor) placementOwners(ctx context.Context) (map[string]s
 			} else if owner != worldOwner {
 				return nil, fmt.Errorf("unit %s has inconsistent owners across worlds", unit.Name)
 			}
+			for _, extra := range unit.ExtraFootprints {
+				extraOwner, ok := coordinator.FootprintOwner(metadata.Placements, world, extra.X, extra.Z)
+				if !ok {
+					return nil, fmt.Errorf("unit %s world %s extra footprint %d,%d is not fully assigned",
+						unit.Name, world, extra.X, extra.Z)
+				}
+				if extraOwner != worldOwner {
+					return nil, fmt.Errorf("unit %s world %s extra footprint %d,%d is owned by %s, not %s",
+						unit.Name, world, extra.X, extra.Z, extraOwner, worldOwner)
+				}
+			}
 		}
 		if _, _, err := unitNode(unit, owner); err != nil {
 			return nil, err
@@ -207,20 +231,36 @@ func unitNode(unit UnitConfig, nodeID string) (NodeConfig, int, error) {
 }
 
 func (supervisor *Supervisor) moveUnit(ctx context.Context, unit UnitConfig, targetOwner, previousOwner string) error {
-	moved := make([]string, 0, len(unit.Worlds))
+	type footprint struct {
+		x int
+		z int
+	}
+	footprints := make([]footprint, 0, 1+len(unit.ExtraFootprints))
+	footprints = append(footprints, footprint{x: unit.X, z: unit.Z})
+	for _, extra := range unit.ExtraFootprints {
+		footprints = append(footprints, footprint{x: extra.X, z: extra.Z})
+	}
+	type movedFootprint struct {
+		world string
+		footprint
+	}
+	moved := make([]movedFootprint, 0, len(unit.Worlds)*len(footprints))
 	for _, world := range unit.Worlds {
-		if _, err := supervisor.coordinator.MoveFootprint(ctx, world, unit.X, unit.Z, targetOwner,
-			coordinator.PlacementActive); err != nil {
-			for index := len(moved) - 1; index >= 0; index-- {
-				if _, rollbackErr := supervisor.coordinator.MoveFootprint(ctx, moved[index], unit.X, unit.Z,
-					previousOwner, coordinator.PlacementActive); rollbackErr != nil {
-					supervisor.logf("rollback of unit %s world %s to %s failed: %v", unit.Name, moved[index],
-						previousOwner, rollbackErr)
+		for _, current := range footprints {
+			if _, err := supervisor.coordinator.MoveFootprint(ctx, world, current.x, current.z, targetOwner,
+				coordinator.PlacementActive); err != nil {
+				for index := len(moved) - 1; index >= 0; index-- {
+					if _, rollbackErr := supervisor.coordinator.MoveFootprint(ctx, moved[index].world,
+						moved[index].x, moved[index].z, previousOwner, coordinator.PlacementActive); rollbackErr != nil {
+						supervisor.logf("rollback of unit %s world %s footprint %d,%d to %s failed: %v", unit.Name,
+							moved[index].world, moved[index].x, moved[index].z, previousOwner, rollbackErr)
+					}
 				}
+				return fmt.Errorf("move unit %s world %s footprint %d,%d to %s: %w", unit.Name, world,
+					current.x, current.z, targetOwner, err)
 			}
-			return fmt.Errorf("move unit %s world %s to %s: %w", unit.Name, world, targetOwner, err)
+			moved = append(moved, movedFootprint{world: world, footprint: current})
 		}
-		moved = append(moved, world)
 	}
 	return nil
 }

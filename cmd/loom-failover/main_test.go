@@ -35,19 +35,27 @@ func setupTestMetadata(t *testing.T, directory string, owner string) string {
 		if _, err := node.MoveFootprint(context.Background(), world, 100, 100, owner, coordinator.PlacementActive); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := node.MoveFootprint(context.Background(), world, 0, 0, owner, coordinator.PlacementActive); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return metadataPath
 }
 
 func unitOwner(t *testing.T, metadataPath, world string) string {
 	t.Helper()
+	return footprintOwnerAt(t, metadataPath, world, 100, 100)
+}
+
+func footprintOwnerAt(t *testing.T, metadataPath, world string, x, z int) string {
+	t.Helper()
 	metadata, err := coordinator.LoadMetadata(metadataPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	owner, ok := coordinator.FootprintOwner(metadata.Placements, world, 100, 100)
+	owner, ok := coordinator.FootprintOwner(metadata.Placements, world, x, z)
 	if !ok {
-		t.Fatalf("world %s footprint has no single owner", world)
+		t.Fatalf("world %s footprint %d,%d has no single owner", world, x, z)
 	}
 	return owner
 }
@@ -148,6 +156,106 @@ func TestSupervisorRollsBackPlacementWhenStandbyStartFails(t *testing.T) {
 		if owner := unitOwner(t, metadataPath, world); owner != "node-a" {
 			t.Fatalf("world %s was not rolled back to node-a: owner=%s", world, owner)
 		}
+	}
+}
+
+func TestSupervisorFailsOverExtraFootprints(t *testing.T) {
+	directory := t.TempDir()
+	metadataPath := setupTestMetadata(t, directory, "node-a")
+	aFile := filepath.Join(directory, "node-a.up")
+	if err := os.WriteFile(aFile, []byte("up"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config := testConfig(metadataPath, directory, 1, NodeConfig{
+		ID:    "node-b",
+		Check: checkFile(filepath.Join(directory, "node-b.up")),
+		Start: touchFile(filepath.Join(directory, "node-b.up")),
+	})
+	config.Units[0].ExtraFootprints = []ExtraFootprint{{X: 0, Z: 0}}
+	supervisor, err := newSupervisor(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.logf = func(format string, args ...any) { t.Logf(format, args...) }
+	if err := os.Remove(aFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := supervisor.tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, world := range testWorlds {
+		if owner := unitOwner(t, metadataPath, world); owner != "node-b" {
+			t.Fatalf("world %s main owner after failover = %s", world, owner)
+		}
+		if owner := footprintOwnerAt(t, metadataPath, world, 0, 0); owner != "node-b" {
+			t.Fatalf("world %s anchor footprint owner after failover = %s", world, owner)
+		}
+	}
+}
+
+func TestSupervisorRollsBackExtraFootprintsWhenStandbyStartFails(t *testing.T) {
+	directory := t.TempDir()
+	metadataPath := setupTestMetadata(t, directory, "node-a")
+	aFile := filepath.Join(directory, "node-a.up")
+	if err := os.WriteFile(aFile, []byte("up"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(aFile); err != nil {
+		t.Fatal(err)
+	}
+	config := testConfig(metadataPath, directory, 1, NodeConfig{
+		ID:    "node-b",
+		Check: checkFile(filepath.Join(directory, "node-b.up")),
+		Start: []string{"sh", "-c", "exit 1"},
+	})
+	config.Units[0].ExtraFootprints = []ExtraFootprint{{X: 0, Z: 0}}
+	supervisor, err := newSupervisor(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.logf = func(format string, args ...any) { t.Logf(format, args...) }
+	if err := supervisor.tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, world := range testWorlds {
+		if owner := unitOwner(t, metadataPath, world); owner != "node-a" {
+			t.Fatalf("world %s main owner was not rolled back: %s", world, owner)
+		}
+		if owner := footprintOwnerAt(t, metadataPath, world, 0, 0); owner != "node-a" {
+			t.Fatalf("world %s anchor footprint was not rolled back: %s", world, owner)
+		}
+	}
+}
+
+func TestSupervisorRejectsExtraFootprintWithDifferentOwner(t *testing.T) {
+	directory := t.TempDir()
+	metadataPath := setupTestMetadata(t, directory, "node-a")
+	store, err := coordinator.NewFileStore(metadataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := coordinator.Open("coordinator", store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, world := range testWorlds {
+		if _, err := node.MoveFootprint(context.Background(), world, 0, 0, "node-b", coordinator.PlacementActive); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := testConfig(metadataPath, directory, 1, NodeConfig{
+		ID:    "node-b",
+		Check: checkFile(filepath.Join(directory, "node-b.up")),
+		Start: touchFile(filepath.Join(directory, "node-b.up")),
+	})
+	config.Units[0].ExtraFootprints = []ExtraFootprint{{X: 0, Z: 0}}
+	supervisor, err := newSupervisor(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.logf = func(format string, args ...any) { t.Logf(format, args...) }
+	if err := supervisor.tick(context.Background()); err == nil {
+		t.Fatal("expected mismatched extra footprint owner to be rejected")
 	}
 }
 
