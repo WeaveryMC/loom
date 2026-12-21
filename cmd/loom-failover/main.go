@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -24,12 +25,14 @@ const (
 	defaultFailureThreshold     = 2
 	defaultReadyTimeoutMillis   = 180000
 	defaultCommandTimeoutMillis = 5000
+	defaultActivationTtlMillis  = 30000
 )
 
 type NodeConfig struct {
-	ID    string   `json:"id"`
-	Check []string `json:"check"`
-	Start []string `json:"start,omitempty"`
+	ID             string   `json:"id"`
+	Check          []string `json:"check"`
+	Start          []string `json:"start,omitempty"`
+	ActivationFile string   `json:"activation_file,omitempty"`
 }
 
 type ExtraFootprint struct {
@@ -57,6 +60,7 @@ type Config struct {
 	FailureThreshold     int          `json:"failure_threshold"`
 	ReadyTimeoutMillis   int          `json:"ready_timeout_millis"`
 	CommandTimeoutMillis int          `json:"command_timeout_millis"`
+	ActivationTtlMillis  int          `json:"activation_ttl_millis,omitempty"`
 	Units                []UnitConfig `json:"units"`
 }
 
@@ -100,6 +104,9 @@ func applyDefaults(config *Config) {
 	}
 	if config.CommandTimeoutMillis <= 0 {
 		config.CommandTimeoutMillis = defaultCommandTimeoutMillis
+	}
+	if config.ActivationTtlMillis == 0 {
+		config.ActivationTtlMillis = defaultActivationTtlMillis
 	}
 }
 
@@ -426,8 +433,28 @@ func (supervisor *Supervisor) failover(ctx context.Context, unit UnitConfig, cur
 			}
 			supervisor.logf("unit %s: start_returned node=%s ok=true duration_ms=%d", unit.Name, candidate.ID, startDuration)
 		}
+		activationFile := ""
+		if candidate.ActivationFile != "" {
+			written, writeErr := supervisor.writeActivationToken(unit, candidate)
+			if writeErr != nil {
+				supervisor.logf("unit %s: activation_token_failed node=%s: %v", unit.Name, candidate.ID, writeErr)
+				if rollbackErr := supervisor.rollbackMoved(ctx, unit, currentID, moved); rollbackErr != nil {
+					supervisor.logf("unit %s: rollback to %s failed: %v", unit.Name, currentID, rollbackErr)
+				}
+				continue
+			}
+			activationFile = written
+			supervisor.logf("unit %s: activation_token_written node=%s file=%s", unit.Name, candidate.ID, activationFile)
+		}
 		readyStarted := time.Now()
 		if err := supervisor.waitReady(ctx, candidate); err != nil {
+			if activationFile != "" {
+				if removeErr := os.Remove(activationFile); removeErr == nil {
+					supervisor.logf("unit %s: activation_token_removed node=%s file=%s", unit.Name, candidate.ID, activationFile)
+				} else if !os.IsNotExist(removeErr) {
+					supervisor.logf("unit %s: activation_token_remove_failed node=%s file=%s: %v", unit.Name, candidate.ID, activationFile, removeErr)
+				}
+			}
 			supervisor.logf("unit %s: ready_observed node=%s ok=false duration_ms=%d", unit.Name, candidate.ID, time.Since(readyStarted).Milliseconds())
 			supervisor.logf("unit %s: standby %s not ready: %v", unit.Name, candidate.ID, err)
 			if rollbackErr := supervisor.rollbackMoved(ctx, unit, currentID, moved); rollbackErr != nil {
@@ -442,6 +469,88 @@ func (supervisor *Supervisor) failover(ctx context.Context, unit UnitConfig, cur
 		return nil
 	}
 	return fmt.Errorf("unit %s: no standby became ready", unit.Name)
+}
+
+// writeActivationToken publishes a one-time standby activation token after placement has been
+// moved to the candidate and its start command (if any) succeeded. It is written atomically
+// next to the path configured on the standby node and is consumed by LoomStandbyGate. The
+// token binds the candidate node ID, unit, the current maximum placement generation of the
+// unit main/extra footprints, a random nonce and a short TTL; placement/lease authority is
+// still enforced by the standby restore path after activation (expected_lease_epoch is left
+// to the authority). On readiness failure the token is removed before rollback.
+func (supervisor *Supervisor) writeActivationToken(unit UnitConfig, candidate NodeConfig) (string, error) {
+	metadata, err := coordinator.LoadMetadata(supervisor.config.MetadataPath)
+	if err != nil {
+		return "", fmt.Errorf("load metadata for activation token: %w", err)
+	}
+	var generation uint64
+	for _, world := range unit.Worlds {
+		for _, center := range configuredFootprints(unit) {
+			for dx := -1; dx <= 1; dx++ {
+				for dz := -1; dz <= 1; dz++ {
+					found := false
+					for _, placement := range metadata.Placements {
+						if placement.World == world && placement.X == center.X+dx && placement.Z == center.Z+dz {
+							if placement.OwnerNodeID != candidate.ID {
+								return "", fmt.Errorf("activation placement %s/%d/%d owner=%s, want %s",
+									world, placement.X, placement.Z, placement.OwnerNodeID, candidate.ID)
+							}
+							if placement.Generation > generation {
+								generation = placement.Generation
+							}
+							found = true
+							break
+						}
+					}
+					if !found {
+						return "", fmt.Errorf("activation placement %s/%d/%d missing", world, center.X+dx, center.Z+dz)
+					}
+				}
+			}
+		}
+	}
+	if generation == 0 {
+		return "", errors.New("activation token requires a moved placement generation")
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", fmt.Errorf("activation nonce: %w", err)
+	}
+	ttl := supervisor.config.ActivationTtlMillis
+	if ttl <= 0 {
+		ttl = defaultActivationTtlMillis
+	}
+	content := fmt.Sprintf("protocol_version=1\nnode_id=%s\nowner_node_id=%s\nunit=%s\nplacement_generation=%d\nexpected_lease_epoch=0\nactivation_nonce=%x\nissued_at_ms=%d\nttl_ms=%d\n",
+		candidate.ID, candidate.ID, unit.Name, generation, nonce, time.Now().UnixMilli(), ttl)
+	directory := filepath.Dir(candidate.ActivationFile)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return "", fmt.Errorf("create activation token directory: %w", err)
+	}
+	temporary, err := os.CreateTemp(directory, ".loom-activation-*")
+	if err != nil {
+		return "", fmt.Errorf("create activation token: %w", err)
+	}
+	temporaryName := temporary.Name()
+	defer os.Remove(temporaryName)
+	if err := temporary.Chmod(0o600); err != nil {
+		_ = temporary.Close()
+		return "", fmt.Errorf("chmod activation token: %w", err)
+	}
+	if _, err := temporary.WriteString(content); err != nil {
+		_ = temporary.Close()
+		return "", fmt.Errorf("write activation token: %w", err)
+	}
+	if err := temporary.Sync(); err != nil {
+		_ = temporary.Close()
+		return "", fmt.Errorf("sync activation token: %w", err)
+	}
+	if err := temporary.Close(); err != nil {
+		return "", fmt.Errorf("close activation token: %w", err)
+	}
+	if err := os.Rename(temporaryName, candidate.ActivationFile); err != nil {
+		return "", fmt.Errorf("publish activation token: %w", err)
+	}
+	return candidate.ActivationFile, nil
 }
 
 func (supervisor *Supervisor) tick(ctx context.Context) error {
