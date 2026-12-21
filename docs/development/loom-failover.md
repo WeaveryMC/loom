@@ -33,12 +33,15 @@ Each footprint center `(x, z)` addresses a 3x3 Region footprint in every listed 
 the Loom WorldData anchor footprint at `(0, 0)`. Requirements:
 
 - Every extra footprint must already exist in the coordinator metadata and all nine Regions must be
-  owned by the same node as the unit's main footprint and use the `active` state. Otherwise
-  `placementOwners` fails closed and no unit is failed over; there is no automatic initialisation.
-- Footprint centers of separately movable pieces (the unit footprint, its extra footprints and
-  footprints of other units) must be at Chebyshev distance 5 or more. Coordinator placement
-  validation forbids different owners inside a 3x3 footprint plus a two-Region halo, so closer
-  footprints would fail on the first `MoveFootprint` and roll back. `validateConfig` enforces this.
+  owned by the same node as the unit's main footprint. Otherwise `placementOwners` fails closed and
+  no unit is failed over; there is no automatic initialisation. Placement state is not restricted;
+  the pre-failover state (assumed uniform across the nine Regions of a footprint) is captured and
+  restored on rollback.
+- Footprint centers of separately movable pieces must be at Chebyshev distance 5 or more whenever
+  they belong to the same unit or to units that share at least one world (units with disjoint world
+  sets cannot collide). Coordinator placement validation forbids different owners inside a 3x3
+  footprint plus a two-Region halo, so closer footprints would fail on the first `MoveFootprint` and
+  roll back. `validateConfig` enforces this.
 - On failover the supervisor moves the unit footprint and then every extra footprint, world by
   world, before it runs the standby `start` command. A failed move, failed start or readiness
   timeout rolls back everything already moved to the previous owner, including each footprint's

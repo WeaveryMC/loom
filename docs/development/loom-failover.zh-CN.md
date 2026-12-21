@@ -8,11 +8,12 @@
 `extra_footprints` 是与主 footprint 一起迁移的额外 3x3 footprint（例如 Loom WorldData 的锚点
 `(0, 0)`）。要求：
 
-- extra footprint 必须已存在于 coordinator metadata，9 个 Region 都必须与主 footprint 同 owner
-  且状态为 `active`；否则 `placementOwners` fail-closed，所有 unit 都不会 failover（不会自动初始化）。
-- 可独立迁移的 footprint 中心（主 footprint、extra、其他 unit）之间 Chebyshev 距离必须 ≥ 5。
-  coordinator 校验禁止不同 owner 出现在 3x3 footprint 加 2 格 halo 内，距离过近会在迁移时失败并回滚；
-  `validateConfig` 会在启动时拒绝这类配置。
+- extra footprint 必须已存在于 coordinator metadata，9 个 Region 都必须与主 footprint 同 owner；
+  否则 `placementOwners` fail-closed，所有 unit 都不会 failover（不会自动初始化）。placement state
+  不限制；迁移前状态（假定该 footprint 9 个 Region 一致）会被记录并在回滚时恢复。
+- 同一 unit 内或共享至少一个 world 的 unit 之间，可独立迁移的 footprint 中心 Chebyshev 距离必须 ≥ 5
+  （world 集合不相交的 unit 不会冲突）。coordinator 校验禁止不同 owner 出现在 3x3 footprint 加 2 格
+  halo 内，距离过近会在迁移时失败并回滚；`validateConfig` 会在启动时拒绝这类配置。
 - failover 时监督进程先逐个 world 迁移主 footprint 与全部 extra footprint，再执行 standby 的
   `start` 命令。迁移失败、start 失败或 readiness 超时会把已迁移项按逆序恢复为原 owner 与原
   placement 状态（planned/active/draining）。

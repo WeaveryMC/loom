@@ -311,9 +311,14 @@ func TestValidateConfigRejectsOverlappingOrDuplicateFootprints(t *testing.T) {
 		}
 	}
 	valid := base()
-	valid.Units[0].ExtraFootprints = []ExtraFootprint{{X: 0, Z: 0}}
+	valid.Units[0].ExtraFootprints = []ExtraFootprint{{X: 0, Z: 0}, {X: 105, Z: 100}}
 	if err := validateConfig(valid); err != nil {
-		t.Fatalf("far extra footprint was rejected: %v", err)
+		t.Fatalf("far extra footprints (distance >= 5) were rejected: %v", err)
+	}
+	closeExtras := base()
+	closeExtras.Units[0].ExtraFootprints = []ExtraFootprint{{X: 0, Z: 0}, {X: 4, Z: 0}}
+	if err := validateConfig(closeExtras); err == nil {
+		t.Fatal("extra footprints within distance 4 of each other were accepted")
 	}
 	duplicateAcrossUnits := base()
 	duplicateAcrossUnits.Units = append(duplicateAcrossUnits.Units, UnitConfig{
@@ -322,7 +327,31 @@ func TestValidateConfigRejectsOverlappingOrDuplicateFootprints(t *testing.T) {
 		Nodes:           []NodeConfig{{ID: "node-c", Check: []string{"true"}}},
 	})
 	if err := validateConfig(duplicateAcrossUnits); err == nil {
-		t.Fatal("footprints shared between units were accepted")
+		t.Fatal("footprints shared between same-world units were accepted")
+	}
+	disjointWorlds := base()
+	disjointWorlds.Units = append(disjointWorlds.Units, UnitConfig{
+		Name: "nether-only", Worlds: []string{"minecraft:the_nether"}, X: 100, Z: 100,
+		Nodes: []NodeConfig{{ID: "node-c", Check: []string{"true"}}},
+	})
+	if err := validateConfig(disjointWorlds); err != nil {
+		t.Fatalf("units that never share a world were rejected: %v", err)
+	}
+	sharedWorldFiveApart := base()
+	sharedWorldFiveApart.Units = append(sharedWorldFiveApart.Units, UnitConfig{
+		Name: "overworld-other", Worlds: []string{"minecraft:overworld"}, X: 105, Z: 100,
+		Nodes: []NodeConfig{{ID: "node-c", Check: []string{"true"}}},
+	})
+	if err := validateConfig(sharedWorldFiveApart); err != nil {
+		t.Fatalf("same-world footprints at distance 5 were rejected: %v", err)
+	}
+	sharedWorldFourApart := base()
+	sharedWorldFourApart.Units = append(sharedWorldFourApart.Units, UnitConfig{
+		Name: "overworld-other", Worlds: []string{"minecraft:overworld"}, X: 104, Z: 100,
+		Nodes: []NodeConfig{{ID: "node-c", Check: []string{"true"}}},
+	})
+	if err := validateConfig(sharedWorldFourApart); err == nil {
+		t.Fatal("same-world footprints at distance 4 were accepted")
 	}
 }
 

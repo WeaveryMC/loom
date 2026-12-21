@@ -129,6 +129,15 @@ func chebyshev(first, second ExtraFootprint) int {
 	return dz
 }
 
+func worldsOverlap(first, second map[string]struct{}) bool {
+	for world := range first {
+		if _, exists := second[world]; exists {
+			return true
+		}
+	}
+	return false
+}
+
 func validateConfig(config Config) error {
 	if strings.TrimSpace(config.MetadataPath) == "" {
 		return errors.New("metadata_path is required")
@@ -143,6 +152,7 @@ func validateConfig(config Config) error {
 	var configurations []struct {
 		unit      string
 		footprint ExtraFootprint
+		worlds    map[string]struct{}
 	}
 	for _, unit := range config.Units {
 		if strings.TrimSpace(unit.Name) == "" {
@@ -155,8 +165,17 @@ func validateConfig(config Config) error {
 		if len(unit.Worlds) == 0 {
 			return fmt.Errorf("unit %s requires at least one world", unit.Name)
 		}
+		worldSet := make(map[string]struct{}, len(unit.Worlds))
+		for _, world := range unit.Worlds {
+			worldSet[world] = struct{}{}
+		}
 		for _, footprint := range configuredFootprints(unit) {
 			for _, existing := range configurations {
+				// Placements are validated per world: units that never share a world cannot
+				// collide even when they use the same footprint coordinates.
+				if existing.unit != unit.Name && !worldsOverlap(existing.worlds, worldSet) {
+					continue
+				}
 				if chebyshev(footprint, existing.footprint) < 5 {
 					return fmt.Errorf("unit %s footprint %d,%d overlaps unit %s footprint %d,%d: "+
 						"footprints of separately moving pieces must be at least five Regions apart",
@@ -166,7 +185,8 @@ func validateConfig(config Config) error {
 			configurations = append(configurations, struct {
 				unit      string
 				footprint ExtraFootprint
-			}{unit: unit.Name, footprint: footprint})
+				worlds    map[string]struct{}
+			}{unit: unit.Name, footprint: footprint, worlds: worldSet})
 		}
 		if len(unit.Nodes) == 0 {
 			return fmt.Errorf("unit %s requires at least one node", unit.Name)
