@@ -27,7 +27,7 @@ Loom 保留 go-libp2p 的预约默认值（per-IP 8、per-ASN 32、per-peer 1、
 - 预约以 peer ID 为键。同一 peer 刷新预约会替换旧条目；当该 peer 与 relay 不再有连接（`disconnected` notifiee）或预约到期时释放。过期条目由每分钟 GC 及下一次预约时的惰性清理移除，因此过期预约占用的 per-IP 槽位会在下一次预约尝试时被回收。
 - relay 状态完全在进程内。重启 relay 会立即清空所有预约。
 - 公网静态 relay 使用 go-libp2p AutoRelay。AutoRelay 仅在预约剩余寿命不超过 2 分钟时才刷新，且每分钟检查一次，因此 AutoRelay 客户端的 TTL 需明显高于 3 分钟（默认 1h 安全）。预约失败后 AutoRelay 会把该 relay 候选放入 per-candidate backoff，库默认 1 小时；Loom 对静态 relay 覆盖为 30s，避免一次瞬时拒绝或 relay 重启让节点一小时无法注册。
-- 非公网静态 relay 使用 Loom 显式维护循环：失败每 1s 重试，在 `remaining - min(30s, remaining/3)` 时刷新（长 TTL 即 `TTL - 30s`，TTL 低于 90s 时约 `2*TTL/3`）。
+- 非公网静态 relay 使用 Loom 显式维护循环：失败后每 1s 重试，在 `remaining - min(30s, remaining/3)` 时刷新（长 TTL 即 `TTL - 30s`，TTL 低于 90s 时约 `2*TTL/3`）。本次改动中该循环不监听 relay 断连：成功预约后的下一个动作是刷新/到期检查，因此 relay 重启或断网只会在该刷新点才被发现（默认 1h TTL 下最长约 59m30s），期间已发布的 circuit 地址仍保持发布，即使 relay 已不再持有该预约（假可达）。请使用更短的 `--relay-reservation-ttl`（推荐 30m；共享 relay 可用 10m），并在 relay 重启后重启私有静态 relay 客户端；主动健康探测/撤销发布是后续工作。
 
 为什么多次验收会失败：一次运行结束时可能留下未干净断连的 peer 或跨轮重启进程的预约；它们会保留到 TTL 到期或 relay 重启。按库默认 per-IP 8，同一 NAT/CGNAT 后的多个已授权节点（或单主机上重复本地测试）即使总数上限更大也会先撞 per-IP。被拒后，AutoRelay 的 1 小时 backoff 与 30s `--wait-for-relay` 启动等待叠加，就表现为 `logs/m2-jvm-worlddata-nas-run3`、`logs/m3-nas-4p-fullrelay-soak300-20261221-run7`、`logs/m3-nas-player-fencing-relay-evidence-20261220` 中的通用错误 `wait for relay address: context deadline exceeded`。仅凭这个客户端错误不能证明耗尽的是 per-IP 上限；直接证据是本次新增的 relay 侧拒绝计数/日志，以及本地复现 `TestRelayDefaultReservationLimitMatchesGoLibp2p`（第 8 个 loopback peer 成功、第 9 个以 `RESERVATION_REFUSED` 被拒）和 `TestRelayRaisedPerIPLimitAdmitsSharedNAT`（`--relay-reservations-per-ip 64` 时 9 个 peer 全部成功）。
 
@@ -69,8 +69,8 @@ Loom 保留 go-libp2p 的预约默认值（per-IP 8、per-ASN 32、per-peer 1、
 处置：
 
 1. **扩容：** 调大 `--relay-reservations`，并显式设置 `--relay-reservations-per-ip`，按共享同一出口 IP 的已授权 peer 数加陈旧预约余量评估（4 节点验收拓扑：coordinator + 4 sidecar = 每轮 5 个预约进程；64 是安全值）。只调总数不会提高 per-IP。修改后重启 relay。
-2. **清空陈旧预约：** 重启 relay。预约在内存中，重启立即清空；已有 relayed stream 会断开并由应用重连，客户端会自动重新预约（私有循环每 1s 重试；AutoRelay 在拒绝后 30s backoff 内重试）。确认新进程在运行且健康日志显示预期上限。
-3. **更快回收失联 peer：** 若 peer 经常未干净断连就消失，可缩短 `--relay-reservation-ttl`（如 10m）。使用 AutoRelay 客户端时保持 >=3m；私有循环客户端可适配到 1s TTL（仅测试用）。
+2. **清空陈旧预约：** 重启 relay。预约在内存中，重启立即清空；已有 relayed stream 会断开并由应用重连。公网 AutoRelay 客户端会在 relay 恢复后、30s backoff 内重试失败候选。私有静态 relay 客户端在本次改动中不做主动探测：它只会在下一个刷新点（最长 `TTL - min(30s, TTL/3)`；默认 1h TTL 约 59m30s）或刷新失败后（随后每 1s）重新预约，期间继续发布旧的 circuit 地址。重启被私有静态 relay 客户端使用的 relay 后，请同时重启这些客户端（或使用较短的 `--relay-reservation-ttl`，推荐 30m）。重启后的 relay 健康计数从零开始；确认新进程在运行并查看启动 limits 日志。
+3. **缩短陈旧窗口 / 更快回收失联 peer：** 若 peer 经常未干净断连就消失，可缩短 `--relay-reservation-ttl`（推荐 30m，共享 relay 可用 10m）。使用 AutoRelay 客户端时保持 >=3m；私有循环客户端可适配到 1s TTL（仅测试用）。对私有静态 relay，TTL 也决定了失联 relay 的 circuit 地址最长还能被发布多久（见第 2 步）。
 4. **修复 ACL 拒绝：** 将缺失的 peer ID 加入 `--allow-peer`（relay 同时校验 source 与 destination）并重启；ACL 不支持热更新。
 5. **验收卫生：** 每轮运行前重启共享 relay（或使用足够大的上限与 TTL），确认各节点没有遗留的旧 sidecar/coordinator 进程仍持有预约，并在证据中记录 `relay_limits` 与周期健康采样。`max_reservations` 应大于已授权 peer 数并留出陈旧条目余量。
 
@@ -87,6 +87,8 @@ loom-transport relay --identity /var/lib/loom-relay/relay.key \
   --relay-health-interval 30s
 ```
 
+推荐的 `--relay-reservation-ttl 30m`（AutoRelay 客户端至少 3m）把私有静态 relay 的陈旧地址窗口限制在每个刷新周期约 29m30s，`--relay-health-interval 30s` 提供较频繁的健康日志。本次改动未实现私有静态 relay 的主动预约探测（后续工作，见 §7）；relay 重启后请重启私有 relay 客户端。
+
 生产环境请用 systemd 或等价 supervisor 运行 relay（自动重启 + journald/轮转日志）。由于没有内置管理接口，受支持的清理手段就是重启进程；不要在多个 relay 进程前放置 active-active 的 TCP/UDP 负载均衡器，因为预约状态只存在于单个进程内。
 
 ## 4. Relay HA 与重连：设计与验证计划
@@ -95,7 +97,7 @@ loom-transport relay --identity /var/lib/loom-relay/relay.key \
 
 - 客户端（`loom-transport`、coordinator、sidecar、region-sync）支持可重复的 `--relay`。公网条目成为 AutoRelay 静态 relay 候选（每个 relay peer 一个预约；已预约 relay 的 circuit 地址都会发布）。非公网条目独立维护，其 circuit 地址全部发布。`WaitForRelayAddress` 与启动 `relay_address` 只返回第一个 circuit 地址。
 - coordinator 的协议（Region authority、player-session、WorldStore）共享同一个 libp2p 节点，因此该节点上的每个 relay 预约都能承载它们。但 sidecar `--authority` 是单个 multiaddr，打印的 `relay_address` 只选一个 relay。若该 relay 故障，sidecar 无法在不改配置的情况下经另一个 relay 访问 coordinator：应用层 authority failover 尚未实现。
-- 因此单个 relay 仍是单点故障；即使为预约配置了第二个 relay，relay 重启仍会造成 relayed 路径的短暂中断。
+- 因此单个 relay 仍是单点故障；即使为预约配置了第二个 relay，relay 重启仍会造成 relayed 路径中断。对私有静态 relay 客户端，旧的 circuit 地址还可能一直发布到下一次刷新（见重连矩阵）。
 
 建议的 HA 设计（本次未实现）：
 
@@ -108,11 +110,12 @@ loom-transport relay --identity /var/lib/loom-relay/relay.key \
 
 | 事件 | 预期行为 |
 | --- | --- |
-| 客户端运行时 relay 重启 | 已有 relayed stream 断开；私有静态循环每 1s 重预约，AutoRelay 失败后 30s 内重试；预约与发布的 circuit 地址恢复；relay 健康 `reservations_closed_total`/`reservations_opened_total` 增加 |
+| 客户端运行时 relay 重启（AutoRelay / 公网路径） | 已有 relayed stream 断开；客户端感知断连、删除该 relay 的预约，并在 relay 恢复后重新预约（静态候选间隔 30s + 失败 backoff 30s，通常 30–60s 内）。重启后 relay 的健康计数从零开始。 |
+| 客户端运行时 relay 重启（私有静态 relay 路径） | 在下一个刷新点前不会发现：最长 `TTL - min(30s, TTL/3)`（默认 1h TTL 约 59m30s，推荐 30m TTL 约 29m30s），或刷新失败后（随后每 1s 重试）。期间旧 circuit 地址仍保持发布。请重启客户端或使用短 TTL；主动探测是后续工作。 |
 | 客户端重启 | 同一 peer ID 的下一次预约替换旧预约；若旧进程未断连，则旧预约在 TTL 后过期；新进程等待新的 `relay_address` |
-| 客户端断网 | 最后一条连接关闭或 TTL 到期时 relay 释放预约；客户端重连后重新预约 |
+| 客户端断网 | AutoRelay 处理断连并在重连后重新预约。私有静态 relay 客户端只会在下一个刷新点发现（刷新失败后每 1s 重试），期间 circuit 地址可能仍保持发布；请使用短 TTL，必要时重启客户端。 |
 | 多个 relay 之一故障 | 其他 relay 上的预约保留；coordinator/sidecar 仍需多地址 `--authority` 才能数据面 failover；各 relay 健康计数互相独立 |
-| 因上限被拒 | 借助 30s AutoRelay backoff，客户端会在槽位释放后 30s 内重试；已启动等待失败的进程必须重启 |
+| 因上限被拒 | AutoRelay 在槽位释放后 30s backoff 内重试；私有静态循环在预约失败后每 1s 重试；已启动等待失败的进程必须重启 |
 
 验证计划（未来验收，本次未在真实节点执行）：
 
@@ -145,7 +148,7 @@ loom-transport relay --identity /var/lib/loom-relay/relay.key \
 2. **仅 TCP 客户端：** 只配置 relay TCP 地址；确认预约、`relay_address` 为 TCP、ping 成功且 `active_reservations` 增加。
 3. **仅 UDP 客户端：** 用 relay UDP/QUIC 地址重复。
 4. **双栈客户端：** 配置一个 `--relay` 地址，确认其 `listen_addresses` 含两种 relay 传输的 circuit 地址；在测试主机/VPS 上封禁 UDP（或 TCP），确认剩余传输仍可用且 `connection_paths` 仍为相应的 `relay`/`direct`。
-5. **Relay 重启：** 重启双栈 relay；确认客户端重新预约、两个 circuit 地址消失后恢复、健康计数反映关闭与重开。
+5. **Relay 重启：** 重启双栈 relay；公网 AutoRelay 客户端会在 relay 恢复后重新预约。私有静态 relay 客户端只会在下一个刷新点重新预约，因此请使用较短的 `--relay-reservation-ttl`（例如 loopback 测试用 3s）或重启客户端；确认两个 circuit 地址消失后恢复，且重启后的 relay 健康计数反映关闭与重开。
 6. **容量/soak：** 运行多个 peer（最好共享一个出口 IP），按配置间隔采样健康日志；确认在文档给出的上限下 `reservation_rejections_constraint` 保持为 0，且不再出现 `wait for relay address` 超时。
 
 通过标准：封禁另一传输前后，各自传输上的 ping 均成功；两种 relay 传输均被发布并观察到；重启后健康计数回到预期基线；日志不含私网地址。在验收 summary 中记录 relay 启动 JSON、健康日志采样、客户端启动 JSON/地址与 ping 结果。
@@ -154,6 +157,7 @@ loom-transport relay --identity /var/lib/loom-relay/relay.key \
 
 - 观测目前是 stderr 计数加 Go 快照，尚无 Prometheus/HTTP 端点。`relayMetrics` tracer 已隔离，后续可加 exporter 而不改变 relay 行为。
 - 预约拒绝只按状态类别计数与记录；go-libp2p v0.52 把总数、per-IP 与 per-ASN 拒绝合并为 `RESERVATION_REFUSED`，因此不改库就无法从日志区分具体命中哪条上限。
+- 本次改动中私有静态 relay 客户端不做主动预约探测：relay 重启或断网只会在下一个刷新/到期检查时被发现（最长 `TTL - min(30s, TTL/3)`，默认 1h TTL 约 59m30s），期间 circuit 地址仍保持发布。当前缓解措施：`--relay-reservation-ttl 30m`（或更短），并在 relay 重启后重启私有 relay 客户端。后续工作：周期性探测，在 relay 不可达时撤销 circuit 地址（并每 1s 重试），恢复后重新发布。
 - 多预约/多地址发布之外的 relay HA 尚未实现；多地址 authority 拨号是数据面 failover 的前提。
 - 真实 NAT/DCUtR 矩阵与双栈防火墙矩阵仍是验证计划；本次只新增本地 loopback 的上限/观测/双栈绑定测试，双监听依赖既有 VPS 观察。
 - 每个 relay 进程各自执行上限并占用内存；每个 relay 实例都需要单独做容量规划。
