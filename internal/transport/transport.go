@@ -54,16 +54,26 @@ type Config struct {
 	MaxRelayReservationsPerPeer int
 	// RelayReservationTTL is the lifetime of a reservation before it expires
 	// unless refreshed. Zero uses one hour. Values below one second are
-	// rejected; values below three minutes log a warning because AutoRelay
-	// clients refresh at most once per minute and only within two minutes of
-	// expiry.
+	// rejected; values below three minutes log a warning because clients that
+	// refresh reservations on their own schedule may only refresh within two
+	// minutes of expiry.
 	RelayReservationTTL time.Duration
 	// RelayMaxCircuits limits simultaneous relayed connections per peer. Zero
 	// uses 16.
 	RelayMaxCircuits int
 	// RelayHealthInterval enables periodic address-free relay health logs on
-	// stderr. Zero disables them; negative is invalid.
-	RelayHealthInterval      time.Duration
+	// stderr for a hosted relay service. Zero disables those logs; negative is
+	// invalid. When RelayProbeInterval is zero, a positive value is also used
+	// as the static relay reservation probe interval.
+	RelayHealthInterval time.Duration
+	// RelayProbeInterval is the interval for the static relay reservation
+	// health probe. Every static relay (public or private) is maintained by an
+	// explicit Connect+Reserve loop; each probe refreshes the reservation. A
+	// failed probe withdraws the advertised circuit address immediately and
+	// retries every second until the relay recovers. Zero uses
+	// RelayHealthInterval when positive, otherwise the default of 30s; negative
+	// is invalid.
+	RelayProbeInterval       time.Duration
 	reservationAddressFilter func(ma.Multiaddr) bool
 }
 

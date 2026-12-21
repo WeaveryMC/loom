@@ -2,7 +2,7 @@
 
 **English** | [简体中文](relay-poc.zh-CN.md)
 
-The transport now supports a Circuit Relay v2 service, static AutoRelay clients, explicit advertised addresses, Peer ID ACLs, and DCUtR as an independent option.
+The transport now supports a Circuit Relay v2 service, static relay clients with an explicit reservation maintenance loop, explicit advertised addresses, Peer ID ACLs, and DCUtR as an independent option.
 
 ## Start a relay
 
@@ -42,7 +42,7 @@ Use `--wait-for-relay 75s` to wait for the first `/p2p-circuit` address instead 
 
 `--listen` controls local binding. `--advertise` replaces addresses announced to peers. Use it when the public address differs from the bind address, such as DNS names, NAT mappings, or an EasyTier hostname. Never hardcode a changing overlay IP when a stable discovery name is available.
 
-AutoRelay filters private addresses from relay advertisements. Loom's transport therefore performs an explicit Circuit Relay v2 reservation and advertises the circuit address itself for static `--relay` addresses that are not publicly routable (loopback/private LAN): this makes local loopback POCs work without an external relay and is not a replacement for a public VPS relay in NAT deployments. Static relays with public IP/DNS addresses continue to use AutoRelay. Public-node deployments must use a reachable public DNS/IP or an appropriate discovery name, and the relay's peer allowlist must include every coordinator/sidecar peer that will reserve or connect through it (both source and destination are checked).
+Every configured `--relay` address (public, loopback or private LAN) is maintained by Loom's explicit Circuit Relay v2 reservation loop: it connects, reserves, publishes the `<relay>/p2p/<relay-id>/p2p-circuit` address through the address factory only while a reservation is held, refreshes before expiry, probes every `RelayProbeInterval` (default 30s), retries every second after a failure (with address-free failure-category logs) and withdraws the address as soon as the relay connection is lost. Entries that resolve to the same relay peer ID (e.g. its TCP and UDP/QUIC addresses) are merged into one reservation loop and every configured address is published as a circuit address; publicly routable addresses advertised by the relay (learned via identify) are added on the next refresh/probe, while unconfigured private/loopback addresses must be passed explicitly. Loom no longer delegates static relays to go-libp2p AutoRelay: loopback POCs work without an external relay, and public VPS relays avoid AutoRelay's opaque per-candidate backoff; this is not a replacement for a public VPS relay in NAT deployments. Public-node deployments must use a reachable public DNS/IP or an appropriate discovery name, and the relay's peer allowlist must include every coordinator/sidecar peer that will reserve or connect through it (both source and destination are checked).
 
 ## Security and current limits
 

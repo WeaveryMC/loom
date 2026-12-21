@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -263,13 +264,38 @@ func TestStaticPrivateRelayReservationRequiresACL(t *testing.T) {
 	}
 }
 
-func captureStandardLog(t *testing.T) *bytes.Buffer {
+// syncLogBuffer is a goroutine-safe writer for capturing standard log output
+// in tests: background relay goroutines log while the test reads the buffer.
+type syncLogBuffer struct {
+	mutex  sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (logBuffer *syncLogBuffer) Write(p []byte) (int, error) {
+	logBuffer.mutex.Lock()
+	defer logBuffer.mutex.Unlock()
+	return logBuffer.buffer.Write(p)
+}
+
+func (logBuffer *syncLogBuffer) String() string {
+	logBuffer.mutex.Lock()
+	defer logBuffer.mutex.Unlock()
+	return logBuffer.buffer.String()
+}
+
+func (logBuffer *syncLogBuffer) Reset() {
+	logBuffer.mutex.Lock()
+	defer logBuffer.mutex.Unlock()
+	logBuffer.buffer.Reset()
+}
+
+func captureStandardLog(t *testing.T) *syncLogBuffer {
 	t.Helper()
-	var buffer bytes.Buffer
+	buffer := &syncLogBuffer{}
 	previous := log.Writer()
-	log.SetOutput(&buffer)
+	log.SetOutput(buffer)
 	t.Cleanup(func() { log.SetOutput(previous) })
-	return &buffer
+	return buffer
 }
 
 func requireNoPrivateAddressInLog(t *testing.T, label, text string) {

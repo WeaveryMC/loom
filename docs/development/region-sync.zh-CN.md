@@ -53,7 +53,7 @@ go run ./cmd/loom-region-sync restore \
 
 ## Relay 与打洞
 
-`serve` 和 `fetch` 都支持重复的 `--relay` 参数和 `--hole-punch`，行为与现有 AutoRelay/DCUtR 传输一致。
+`serve` 和 `fetch` 都支持重复的 `--relay` 参数和 `--hole-punch`，行为与现有静态 relay 预约循环/DCUtR 传输一致。
 
 ## 当前限制
 
