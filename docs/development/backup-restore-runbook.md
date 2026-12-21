@@ -46,7 +46,7 @@ criteria.
 | player-session store + player-data snapshots | node-b `<root>/player-sessions/sessions.db` (`.sessions.lock` while live) | player-session state machine, latest/previous player-data snapshots | online periodic (`--player-session-backup-dir`); offline `backup-player-sessions` in a maintenance window | open only through the tool; never raw-copy a live file |
 | coordinator metadata | node-b `<root>/metadata.json` | Region placements (owner/generation/state); authority authorizes from it | full-set archive; `loom-coordinator backup --node-id <id> --store <metadata.json> --out <file>` | `restore` leaves it `standby`; `promote` returns it to `leader`; backups older than the current term are rejected |
 | Region authority store | node-b `<root>/leases/` (`<world>/<x>_<z>/authority.json`, `.authority.lock`, `.world-store-binding.json`) | Region lease, epoch, write-fence authority | offline tar/`cp -a` in the full-set archive | must be restored paired with `journal/` from the same archive |
-| WorldStore journal | node-b `<root>/journal/worldstore.db` (bbolt) + `.world-store-binding.json` | shared chunk/entity/POI and WorldData records | offline tar/`cp -a` in the full-set archive | copy only while the coordinator is stopped; paired with `leases/` |
+| WorldStore journal | node-b `<root>/journal/worldstore.db` (bbolt) | shared chunk/entity/POI and WorldData records; paired with `<root>/leases/.world-store-binding.json` (the binding file lives in the authority store root, not in `journal/`) | offline tar/`cp -a` in the full-set archive | copy only while the coordinator is stopped; restore paired with `leases/` from the same archive |
 | node local world directories | each node `<root>/server-a..d/world/` (`level.dat`, `data/*.dat`, `region/`, `entities/`, `poi/`, `players/`, ...) | local world files and the player three-file set; with WorldData/online WorldStore some content is a local cache of the journal, but `level.dat`/SavedData/player files still need protection | tar after a graceful stop in the full-set archive | same window as coordinator state; never tar while the JVM is running |
 | configuration | `<root>/server-*/{server.properties,shreddedpaper.yml,bukkit.yml}`, `config/paper-global.yml`, `start-*.sh` | startup/behavior config (WorldData, io-threads, batch commit) | full-set archive; record flags/sha256 separately | take a fresh full-set archive after config changes |
 | keys/identities | node-b `<root>/keys/` (`coordinator.key`, `node-b-supervisor`, ...), relay/identity directories | libp2p identity, relay ACL, worker allowlist, SSH supervision | full-set archive; store encrypted separately | sensitive; losing `coordinator.key` changes the peer id and breaks relay ACL/allowlist entries |
@@ -144,7 +144,11 @@ BACKUP=/var/backups/loom/fullset-$STAMP   # persistent volume, 0700
 ROOT=/path/to/root                          # deployment runtime root
 
 # --- node-b ---
+umask 077                                   # backup tree contains player data and world files
 mkdir -p "$BACKUP/coordinator" "$BACKUP/player-sessions"
+# Per-file list of coordinator state (baseline for the extracted staging check in D3):
+( cd "$ROOT" && { find leases journal metadata.json -type f 2>/dev/null || true; } | sort \
+    | while IFS= read -r f; do sha256sum "$f"; done ) > "$BACKUP/coordinator-state.files.sha256"
 tar -C "$ROOT" -czf "$BACKUP/coordinator/coordinator-state.tar.gz" leases journal metadata.json
 [ -d "$ROOT/keys" ] && cp -a "$ROOT/keys" "$BACKUP/coordinator/keys"
 loom-coordinator backup-player-sessions \
@@ -152,7 +156,12 @@ loom-coordinator backup-player-sessions \
   --output "$BACKUP/player-sessions/sessions.db"   # writes sessions.db + sessions.db.meta.json
 
 # --- node-a .. node-d (run on each node; <x> is a/b/c/d) ---
+umask 077
 mkdir -p "$BACKUP"
+# Per-file list of the node world/config files (baseline for the extracted staging check in D3):
+( cd "$ROOT" && { find server-<x>/world server-<x>/server.properties server-<x>/shreddedpaper.yml \
+    server-<x>/bukkit.yml server-<x>/config -type f 2>/dev/null || true; } | sort \
+    | while IFS= read -r f; do sha256sum "$f"; done ) > "$BACKUP/world-node-<x>.files.sha256"
 tar -C "$ROOT" -czf "$BACKUP/world-node-<x>.tar.gz" \
   server-<x>/world server-<x>/server.properties server-<x>/shreddedpaper.yml \
   server-<x>/bukkit.yml server-<x>/config
@@ -163,6 +172,12 @@ Notes:
   the coordinator is still running it fails on the lock and writes no output.
 - `tar` preserves 0600 file modes; `keys/` is sensitive and must be encrypted in transit and
   at rest.
+- `umask 077` (and `chmod -R go-rwx` at the archive root, §3.3) keeps the backup tree private:
+  directories 0700 and files 0600. Apply `umask 077` (or `chmod -R go-rwx`) to staging/restore-room
+  directories before extracting too, because they hold the same world/player data.
+- `coordinator-state.files.sha256` and `world-node-<x>.files.sha256` list per-file checksums
+  relative to `<root>`; they live inside `$BACKUP`, so `MANIFEST.sha256` covers them, and they
+  are the baseline for verifying extracted staging files in the drill (D3-3).
 - `loom-coordinator backup --node-id <id> --store <root>/metadata.json --out <file>` is an
   equivalent alternative to including `metadata.json` directly in `coordinator/`.
 
@@ -171,8 +186,11 @@ Notes:
 ```sh
 # VERSIONS.txt: UTC time, Loom commit, ShreddedPaper jar sha256, binary sha256,
 # deployment flags, operator, and the matching run summary/evidence path.
-# MANIFEST.sha256 at the archive root:
-find . -type f ! -name MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256
+# MANIFEST.sha256 at the archive root: run inside the final archive root after gathering
+# every node's $BACKUP files. It covers archives, keys, the sessions pair, VERSIONS.txt and the
+# per-file lists (not the extracted contents inside tarballs).
+find . -type f ! -name MANIFEST.sha256 | sort | while IFS= read -r f; do sha256sum "$f"; done > MANIFEST.sha256
+chmod -R go-rwx "$BACKUP"                    # private tree: directories 0700, files 0600
 chmod 700 "$BACKUP"; chmod 600 "$BACKUP"/MANIFEST.sha256 "$BACKUP"/VERSIONS.txt
 ```
 
@@ -186,6 +204,9 @@ loom-coordinator verify-player-sessions --backup player-sessions/sessions.db
 
 - All `MANIFEST.sha256` entries must print `OK`; `verify-player-sessions --backup` must exit 0
   with `valid=true`.
+- `MANIFEST.sha256` verifies the archive files themselves; the drill's extracted-file checks use
+  `coordinator-state.files.sha256` and `world-node-<x>.files.sha256` (which are themselves
+  covered by `MANIFEST.sha256`).
 - `leases/` and `journal/` must come from the same archive/time and be restored together; the
   coordinator validates the pair via `.world-store-binding.json` (mismatch or missing journal
   refuses to start; verified locally).
@@ -288,7 +309,8 @@ loom-coordinator verify-player-sessions --store <root-or-staging>/player-session
 ### 5.4 Node world directory and configuration restore
 
 1. Confirm relevant node processes are stopped; extract `world-node-<x>.tar.gz` into `<root>/`
-   (restores `server-<x>/world` and configs) and verify against the manifest with `sha256sum -c`;
+   (restores `server-<x>/world` and configs) and verify the extracted files against
+   `world-node-<x>.files.sha256` with `sha256sum -c` (the list is covered by `MANIFEST.sha256`);
 2. do not restore/overwrite binaries or jars; rebuild them via the deployment procedure and
    check sha256 against `VERSIONS.txt`;
 3. start in §3.5 order; check JVM logs for WorldData restore markers (when enabled),
@@ -413,12 +435,21 @@ loom-coordinator serve-region-authority \
 
 - Stop all four nodes in §3.1 order; collect the full-set archive per §3.2/§3.3 into a
   persistent directory with `MANIFEST.sha256`; copy off-host and verify;
-- extract coordinator state into a clean staging directory, restore the `sessions.db` offline
-  pair, run `verify --store`, start the coordinator with the original flags: confirm binding
-  check passes, `listen_addresses` appears, and online backup works on the restored store;
-- extract `world-node-*.tar.gz` into per-node staging directories and verify file bytes against
-  `MANIFEST.sha256`; if the window allows, start all services in §3.5 order and confirm
-  placements/leases/logs are healthy;
+- extract coordinator state into a clean staging directory (`umask 077` or `chmod -R go-rwx`),
+  restore the `sessions.db` offline pair, run `verify --store`, then start the coordinator with
+  the same deployment flags but every storage path pointed at the staging/drill directories:
+  `--store`, `--world-store`, `--player-session-store`, `--coordinator-metadata`, `--identity`
+  under `<staging>/...`; `--player-session-backup-dir` at a new persistent drill directory;
+  `--listen /ip4/127.0.0.1/udp/0/quic-v1` (`--allow-worker` as in the deployment; add
+  `--relay`/`--hole-punch` only if the window needs them). Never point these flags at the live
+  `<root>`. Confirm the binding check passes, `listen_addresses` appears, and online backup works
+  on the restored store;
+- verify the extracted coordinator files with `( cd <staging> && sha256sum -c
+  coordinator-state.files.sha256 )`; extract `world-node-*.tar.gz` into per-node staging
+  directories (`umask 077`) and verify the extracted files against each node's
+  `world-node-<x>.files.sha256` (`( cd <node-staging> && sha256sum -c world-node-<x>.files.sha256 )`;
+  those lists are themselves covered by the archive `MANIFEST.sha256`); if the window allows,
+  start all services in §3.5 order and confirm placements/leases/logs are healthy;
 - negative: start with a mismatched `journal/worldstore.db` paired with `leases/` — must fail
   (`WorldStore does not match the Region authority's persisted binding`);
 - record RPO/RTO (§5.5) in the drill report and `logs/`.
@@ -446,9 +477,9 @@ loom-coordinator serve-region-authority \
 | D2-2 | retention=3 | exactly 3 `.db` + `.meta.json` pairs (no orphans) | `ls -l` |
 | D2-3 | live lock semantics | live `verify --store` / offline backup / `restore --replace` all exit 1; target sha256 unchanged | command output + sha256 |
 | D2-4 | off-host copy verification | copied off-host, `verify --backup` exit 0, `valid=true` | JSON + file sha256 |
-| D3-1 | full-set archive completeness | contains `coordinator-state.tar.gz`, `keys`, `player-sessions` backup pair, four `world-node-*.tar.gz`, `MANIFEST.sha256`; `sha256sum -c` all OK | manifest + check output |
-| D3-2 | staging restore + coordinator start | binding passes; stdout has `listen_addresses`; `verify --store` passes; online backup produces `online_read_tx` on the restored store | logs + JSON |
-| D3-3 | world directory restore | extracted file sha256 matches manifest (`level.dat`, `data/*.dat`, `world/players/...`) | check output |
+| D3-1 | full-set archive completeness | contains `coordinator-state.tar.gz` + `coordinator-state.files.sha256`, `keys`, `player-sessions` backup pair, four `world-node-*.tar.gz` + `world-node-*.files.sha256`, `MANIFEST.sha256`; `sha256sum -c MANIFEST.sha256` all OK | manifest + check output |
+| D3-2 | staging restore + coordinator start | binding passes; stdout has `listen_addresses`; `verify --store` passes; online backup produces `online_read_tx` on the restored store; all storage flags point at staging/restore-room, not the live `<root>` | logs + JSON |
+| D3-3 | world directory restore | extracted files match `world-node-<x>.files.sha256` (covered by `MANIFEST.sha256`), including `level.dat`, `data/*.dat`, `world/players/...`; extracted coordinator state matches `coordinator-state.files.sha256` | `sha256sum -c` output |
 | D3-4 | mismatched pair refused | mismatched `journal/worldstore.db` + `leases/` exits 1 with the binding-mismatch error | stderr |
 | D4-1 | cleanup and records | no residual processes/listeners on four nodes; RPO/RTO recorded; evidence archived to `logs/` | `pgrep` output + report |
 

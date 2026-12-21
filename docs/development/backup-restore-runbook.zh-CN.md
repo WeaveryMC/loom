@@ -42,7 +42,7 @@
 | player-session store + 玩家数据快照 | node-b `<root>/player-sessions/sessions.db`（运行中带 `.sessions.lock`） | 玩家会话状态机、latest/previous player-data 快照 | 在线周期（`--player-session-backup-dir`）；维护窗口离线 `backup-player-sessions` | 只能经工具打开；停服前禁止裸拷贝 live 文件 |
 | coordinator 元数据 | node-b `<root>/metadata.json` | Region placement（owner/generation/state）；authority 据此授权 | 全量归档；`loom-coordinator backup --node-id <id> --store <metadata.json> --out <file>` | `restore` 后为 `standby`，需要 `promote` 才回 `leader`；旧于当前 term 的备份会被拒绝 |
 | Region authority store | node-b `<root>/leases/`（`<world>/<x>_<z>/authority.json`、`.authority.lock`、`.world-store-binding.json`） | Region lease、epoch、写栅栏授权 | 停机后随全量归档 tar/`cp -a` | 必须与 `journal/` 同一归档成对恢复 |
-| WorldStore journal | node-b `<root>/journal/worldstore.db`（bbolt）+ `.world-store-binding.json` | 共享 chunk/entity/POI 及 WorldData 记录 | 停机后随全量归档 tar/`cp -a` | 仅 coordinator 停止后可复制；与 `leases/` 成对 |
+| WorldStore journal | node-b `<root>/journal/worldstore.db`（bbolt） | 共享 chunk/entity/POI 及 WorldData 记录；与 `<root>/leases/.world-store-binding.json` 配对（该文件位于 authority store 根，不在 `journal/`） | 停机后随全量归档 tar/`cp -a` | 仅 coordinator 停止后可复制；恢复时与 `leases/` 同档成对 |
 | 节点本地世界目录 | 各节点 `<root>/server-a..d/world/`（`level.dat`、`data/*.dat`、`region/`、`entities/`、`poi/`、`players/` …） | 本地世界文件与玩家三文件；启用 WorldData/在线 WorldStore 时部分内容是 journal 的本地缓存，但 `level.dat`/SavedData/玩家文件仍需保护 | 优雅停服后随全量归档 tar | 与 coordinator 状态同窗口；不要在 JVM 运行时打包 |
 | 配置 | `<root>/server-*/{server.properties,shreddedpaper.yml,bukkit.yml}`、`config/paper-global.yml`、`start-*.sh` | 启动与行为配置（如 WorldData、io-threads、批量提交） | 随全量归档；另记录 flags/sha256 | 配置变更后新增一次全量归档 |
 | 密钥/身份 | node-b `<root>/keys/`（`coordinator.key`、`node-b-supervisor` 等）、relay/identity 目录 | libp2p 身份、relay ACL、worker allowlist、SSH 监督 | 随全量归档；单独加密保管 | 属敏感材料；丢失 `coordinator.key` 会改变 peer id，relay ACL/allowlist 失效 |
@@ -135,7 +135,11 @@ BACKUP=/var/backups/loom/fullset-$STAMP   # 持久卷、0700
 ROOT=/path/to/root                          # 部署运行根目录
 
 # --- node-b ---
+umask 077                                   # 备份树含玩家数据/世界文件，必须私有
 mkdir -p "$BACKUP/coordinator" "$BACKUP/player-sessions"
+# coordinator 状态逐文件清单（供 D3 解包 staging 后逐文件比对）：
+( cd "$ROOT" && { find leases journal metadata.json -type f 2>/dev/null || true; } | sort \
+    | while IFS= read -r f; do sha256sum "$f"; done ) > "$BACKUP/coordinator-state.files.sha256"
 tar -C "$ROOT" -czf "$BACKUP/coordinator/coordinator-state.tar.gz" leases journal metadata.json
 [ -d "$ROOT/keys" ] && cp -a "$ROOT/keys" "$BACKUP/coordinator/keys"
 loom-coordinator backup-player-sessions \
@@ -143,7 +147,12 @@ loom-coordinator backup-player-sessions \
   --output "$BACKUP/player-sessions/sessions.db"   # 生成 sessions.db + sessions.db.meta.json
 
 # --- node-a .. node-d（每台执行；<x> 为该节点角色 a/b/c/d）---
+umask 077
 mkdir -p "$BACKUP"
+# 节点世界/配置逐文件清单（供 D3 解包 staging 后逐文件比对）：
+( cd "$ROOT" && { find server-<x>/world server-<x>/server.properties server-<x>/shreddedpaper.yml \
+    server-<x>/bukkit.yml server-<x>/config -type f 2>/dev/null || true; } | sort \
+    | while IFS= read -r f; do sha256sum "$f"; done ) > "$BACKUP/world-node-<x>.files.sha256"
 tar -C "$ROOT" -czf "$BACKUP/world-node-<x>.tar.gz" \
   server-<x>/world server-<x>/server.properties server-<x>/shreddedpaper.yml \
   server-<x>/bukkit.yml server-<x>/config
@@ -153,6 +162,12 @@ tar -C "$ROOT" -czf "$BACKUP/world-node-<x>.tar.gz" \
 - `backup-player-sessions` 会再次以只读模式打开 store 并生成带 sidecar 的快照；若
   coordinator 未停会因锁失败且不产生输出。
 - `tar` 内保持 0600 文件权限；`keys/` 属敏感数据，打包/传输需加密。
+- 采集前 `umask 077`（并在归档根执行 §3.3 的 `chmod -R go-rwx`）使备份树私有：目录 0700、
+  文件 0600；解包到 staging/restore-room 时同样先 `umask 077`（或 `chmod -R go-rwx`），因为其中
+  同样是世界/玩家数据。
+- `coordinator-state.files.sha256` 与 `world-node-<x>.files.sha256` 记录相对 `<root>` 的逐文件
+  checksum；它们放在 `$BACKUP` 内（因此被 `MANIFEST.sha256` 覆盖），是演练 D3-3 校验解包后
+  staging 文件的基线。
 - 若使用 `loom-coordinator backup --node-id <id> --store <root>/metadata.json --out ...`
   生成元数据备份，也可放入 `coordinator/`（与直接归档 `metadata.json` 等价）。
 
@@ -161,8 +176,10 @@ tar -C "$ROOT" -czf "$BACKUP/world-node-<x>.tar.gz" \
 ```sh
 # VERSIONS.txt：记录 UTC 时间、Loom commit、ShreddedPaper jar sha256、二进制 sha256、
 # 部署 flags、操作者、对应运行 summary/证据路径。
-# MANIFEST.sha256（在归档根目录）：
-find . -type f ! -name MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256
+# MANIFEST.sha256（在归档根目录；聚合所有节点 $BACKUP 文件后执行）：
+# 覆盖归档文件、keys、sessions 备份对、VERSIONS.txt 与逐文件清单（不覆盖 tar 内解包内容）。
+find . -type f ! -name MANIFEST.sha256 | sort | while IFS= read -r f; do sha256sum "$f"; done > MANIFEST.sha256
+chmod -R go-rwx "$BACKUP"                    # 私有树：目录 0700 / 文件 0600（属主保持 rw）
 chmod 700 "$BACKUP"; chmod 600 "$BACKUP"/MANIFEST.sha256 "$BACKUP"/VERSIONS.txt
 ```
 
@@ -175,6 +192,9 @@ loom-coordinator verify-player-sessions --backup player-sessions/sessions.db
 ```
 
 - `MANIFEST.sha256` 全部 `OK`；`verify-player-sessions --backup` 退出 0 且 `valid=true`。
+- `MANIFEST.sha256` 校验归档文件本身；演练中“解包文件”的比对基线是逐文件清单
+  `coordinator-state.files.sha256` 与 `world-node-<x>.files.sha256`（它们本身已被
+  `MANIFEST.sha256` 覆盖）。
 - `leases/` 与 `journal/` 必须来自同一时刻且放在一起；coordinator 启动时会用
   `.world-store-binding.json` 校验这对存储（不匹配或 journal 缺失会拒绝启动，已本地验证）。
 - 异机副本加密、访问控制，并记录校验结果与时间。
@@ -271,7 +291,8 @@ loom-coordinator verify-player-sessions --store <root-or-staging>/player-session
 ### 5.4 节点世界目录与配置恢复
 
 1. 确认节点上相关进程已停止；解包 `world-node-<x>.tar.gz` 到 `<root>/`（恢复
-   `server-<x>/world` 与配置），`sha256sum -c` 对齐全量清单；
+   `server-<x>/world` 与配置），用 `world-node-<x>.files.sha256` 对解包文件执行 `sha256sum -c`
+   （该清单被 `MANIFEST.sha256` 覆盖）；
 2. 不恢复/不覆盖二进制与 jar；由部署流程重建并按 `VERSIONS.txt` 校验 sha256；
 3. 按 §3.5 启动顺序启动；检查 JVM 日志中 WorldData 恢复标记（如启用）、placement/租约、
    玩家登录；若只恢复某节点 `world/` 而 coordinator 状态不同步，注意 journal 中的
@@ -386,11 +407,19 @@ loom-coordinator serve-region-authority \
 
 - 按 §3.1 停止顺序停掉四节点进程；按 §3.2/§3.3 采集全量归档到持久目录并生成
   `MANIFEST.sha256`；复制到异机并校验；
-- 在 clean staging 目录解包 coordinator 状态，恢复 `sessions.db` 离线备份对，校验
-  `verify --store` 后用原 flags 启动 coordinator：确认 binding 校验通过、有
-  `listen_addresses`、在线备份在恢复库上工作；
-- 把 `world-node-*.tar.gz` 解包到各节点 staging 目录，对 `MANIFEST.sha256` 校验文件
-  字节一致；若窗口允许，按 §3.5 启动全部服务确认 placement/租约/日志正常；
+- 在 clean staging 目录（先 `umask 077` 或 `chmod -R go-rwx`）解包 coordinator 状态，
+  恢复 `sessions.db` 离线备份对，校验 `verify --store`，然后使用与部署相同的 flags 但
+  所有存储路径指向 staging/演练目录：`--store`、`--world-store`、`--player-session-store`、
+  `--coordinator-metadata`、`--identity` 均指向 `<staging>/...`；
+  `--player-session-backup-dir` 指向新的持久演练目录；
+  `--listen /ip4/127.0.0.1/udp/0/quic-v1`（`--allow-worker` 同部署；仅在窗口需要时加
+  `--relay`/`--hole-punch`）。**不得**把这些 flags 指向真实 `<root>`。确认 binding 校验通过、
+  有 `listen_addresses`、在线备份在恢复库上工作；
+- 用 `( cd <staging> && sha256sum -c coordinator-state.files.sha256 )` 校验解包出的 coordinator
+  文件；把 `world-node-*.tar.gz` 解包到各节点 staging 目录（先 `umask 077`），用各节点的
+  `world-node-<x>.files.sha256` 校验解包文件（`( cd <node-staging> && sha256sum -c
+  world-node-<x>.files.sha256 )`；这些清单本身已被归档 `MANIFEST.sha256` 覆盖）；若窗口
+  允许，按 §3.5 启动全部服务确认 placement/租约/日志正常；
 - 负向：把不匹配的 `journal/worldstore.db` 与 `leases/` 放一起启动，应失败
   （`WorldStore does not match the Region authority's persisted binding`）；
 - 记录 RPO/RTO（§5.5）到演练报告与 `logs/`。
@@ -418,9 +447,9 @@ loom-coordinator serve-region-authority \
 | D2-2 | retention=3 | 目录恰有 3 对 `.db` + `.meta.json`（无 orphan） | `ls -l` |
 | D2-3 | live 锁语义 | live 时 `verify --store` / 离线 backup / `restore --replace` 全部 exit 1；目标 sha 不变 | 命令输出 + sha256 |
 | D2-4 | 异机副本校验 | 复制到异机后 `verify --backup` exit 0、`valid=true` | JSON + 文件 sha256 |
-| D3-1 | 全量归档完整且可校验 | 含 `coordinator-state.tar.gz`、`keys`、`player-sessions` 备份对、四个节点 `world-node-*.tar.gz`、`MANIFEST.sha256`；`sha256sum -c` 全 OK | 清单 + 校验输出 |
-| D3-2 | staging 恢复 + coordinator 启动 | binding 校验通过；stdout 含 `listen_addresses`；`verify --store` 通过；在线备份在恢复库上产生 `online_read_tx` | 日志 + JSON |
-| D3-3 | 世界目录恢复 | 解包后文件 sha256 与清单一致（含 `level.dat`、`data/*.dat`、`world/players/...`） | 校验输出 |
+| D3-1 | 全量归档完整且可校验 | 含 `coordinator-state.tar.gz` + `coordinator-state.files.sha256`、`keys`、`player-sessions` 备份对、四个节点 `world-node-*.tar.gz` + `world-node-*.files.sha256`、`MANIFEST.sha256`；`sha256sum -c MANIFEST.sha256` 全 OK | 清单 + 校验输出 |
+| D3-2 | staging 恢复 + coordinator 启动 | binding 校验通过；stdout 含 `listen_addresses`；`verify --store` 通过；在线备份在恢复库上产生 `online_read_tx`；全部存储 flags 指向 staging/restore-room（非真实 `<root>`） | 日志 + JSON |
+| D3-3 | 世界目录恢复 | 解包文件与 `world-node-<x>.files.sha256`（被 `MANIFEST.sha256` 覆盖）逐一一致（含 `level.dat`、`data/*.dat`、`world/players/...`）；解包 coordinator 状态与 `coordinator-state.files.sha256` 一致 | `sha256sum -c` 输出 |
 | D3-4 | 错误成对拒绝 | 不匹配 `journal/worldstore.db` + `leases/` 启动 exit 1 且错误为 binding mismatch | stderr |
 | D4-1 | 清理与记录 | 四节点无残留进程/临时监听；RPO/RTO 记录完整；证据归档到 `logs/` | `pgrep` 输出 + 报告 |
 
