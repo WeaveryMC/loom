@@ -21,11 +21,18 @@ func main() {
 
 func run(arguments []string) error {
 	if len(arguments) == 0 {
-		return errors.New("usage: loom-coordinator <init|status|update|set-placement|move-footprint|backup|restore|promote|prepare|join|activate|complete|abort|serve-region-authority> [options]")
+		return errors.New("usage: loom-coordinator <init|status|update|set-placement|move-footprint|backup|restore|promote|prepare|join|activate|complete|abort|serve-region-authority|backup-player-sessions|verify-player-sessions|restore-player-sessions> [options]")
 	}
 	command := arguments[0]
-	if command == "serve-region-authority" {
+	switch command {
+	case "serve-region-authority":
 		return runRegionAuthority(arguments[1:])
+	case "backup-player-sessions":
+		return runBackupPlayerSessions(arguments[1:])
+	case "verify-player-sessions":
+		return runVerifyPlayerSessions(arguments[1:])
+	case "restore-player-sessions":
+		return runRestorePlayerSessions(arguments[1:])
 	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	nodeID := flags.String("node-id", "", "stable node ID")

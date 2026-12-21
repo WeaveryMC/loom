@@ -188,8 +188,9 @@ func (e *PlayerDataVersionConflictError) Unwrap() error { return ErrPlayerDataVe
 
 // Store owns one bbolt file. mu excludes Close from every transaction.
 type Store struct {
-	mu sync.RWMutex
-	db *bolt.DB
+	mu   sync.RWMutex
+	db   *bolt.DB
+	path string
 }
 
 // Open opens or creates root/sessions.db and both independent buckets.
@@ -216,7 +217,7 @@ func Open(root string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("initialize player session store: %w", err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, path: filepath.Join(root, "sessions.db")}, nil
 }
 
 // PutPlayerData stores a complete latest player snapshot, fenced by the ACTIVE

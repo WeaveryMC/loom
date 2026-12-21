@@ -87,6 +87,9 @@ func runRegionAuthority(arguments []string) error {
 	flags := flag.NewFlagSet("serve-region-authority", flag.ContinueOnError)
 	root := flags.String("store", "", "dedicated local directory for Region lease records")
 	playerSessionRoot := flags.String("player-session-store", "", "experimental independent player session bbolt directory")
+	playerSessionBackupDir := flags.String("player-session-backup-dir", "", "directory for periodic online backups of the player-session store (requires --player-session-store)")
+	playerSessionBackupInterval := flags.Duration("player-session-backup-interval", defaultPlayerSessionBackupInterval, "interval between periodic online player-session backups")
+	playerSessionBackupRetention := flags.Int("player-session-backup-retention", defaultPlayerSessionBackupRetention, "number of recent online player-session backups to retain (1..1000)")
 	journalRoot := flags.String("world-store", "", "separate local directory for the experimental chunk journal")
 	worldDataRetention := flags.Int("world-data-retention", worldstore.DefaultWorldDataRetentionEntries, "retained WorldData metadata entries per (world,name), 1..1024")
 	coordinatorMetadata := flags.String("coordinator-metadata", "", "coordinator metadata path used to enforce Region placements (required with --player-session-store)")
@@ -110,6 +113,10 @@ func runRegionAuthority(arguments []string) error {
 	}
 	if *waitForRelay < 0 {
 		return errors.New("--wait-for-relay cannot be negative")
+	}
+	if err := validatePlayerSessionBackupConfig(*playerSessionRoot, *playerSessionBackupDir,
+		*playerSessionBackupInterval, *playerSessionBackupRetention); err != nil {
+		return err
 	}
 	if err := worldstore.ValidateWorldDataRetention(*worldDataRetention); err != nil {
 		return err
@@ -175,6 +182,19 @@ func runRegionAuthority(arguments []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if playerSessions != nil && *playerSessionBackupDir != "" {
+		backupCtx, cancelBackups := context.WithCancel(ctx)
+		backupDone := make(chan struct{})
+		go func() {
+			defer close(backupDone)
+			runPlayerSessionBackups(backupCtx, playerSessions, *playerSessionBackupDir,
+				*playerSessionBackupInterval, *playerSessionBackupRetention)
+		}()
+		defer func() {
+			cancelBackups()
+			<-backupDone
+		}()
+	}
 	node, err := transport.NewLibp2p(ctx, transport.Config{
 		IdentityPath: *identity, ListenAddresses: listen, AdvertiseAddresses: advertise,
 		StaticRelays: relays, ForcePrivate: len(relays) > 0, EnableHolePunching: *holePunch,
