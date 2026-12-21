@@ -23,7 +23,7 @@
 
 - P1 只用 --placement-view-file 的本地静态/fake 文件（测试 fixture），不读取 node-b metadata，也不代表生产数据来源；任何节点本地文件都不是生产 route 来源。
 - P2 必须来自 resident coordinator 的认证只读投影，ingress 不写 authority，VPS 不暴露 authority 写 API。建议协议 /loom/ingress-placement/0.1.0：常驻机（无公网 IP）通过自身 libp2p/relay 出站连接到 VPS ingress 并维护一条只读快照流，发送 newline-delimited PlacementView JSON（schema_version=1、revision、observed_at_ms、stale_ms、units、placements）；ingress 以 resident peer allowlist 认证、ValidatePlacementView 校验新鲜度/结构并只缓存最新快照；流断开、过期、缺失一律 fail closed。NAT 下优先由 resident 出站；如用 ingress 向 allowlisted resident peer 只读查询，也需同一语义。节点注册 /loom/game-node/0.1.0 不变；常驻机与否不写死在 ingress。
-- ingress 代码已预留 PlacementSource 接口；P1 注入 FilePlacementSource；P2 注入 resident source。--resident-peer/地址/心跳等 flags 与协议细节待与 runtime 常驻角色迁移设计对齐后实现；P1 文件源不会被生产部署当作真实来源。
+- ingress 通过 PlacementSource 接入：P1 注入 FilePlacementSource；P2 注入 resident receiver（/loom/ingress-placement/0.1.0，见 §0.2.1；--resident-peer/--resident-key/--resident-require-signature/--placement-state-dir）；P1 文件源不会被生产部署当作真实来源。
 - 与 runtime 迁移设计一致：node-b 本地 metadata/co-located prototype 属于旧拓扑证据；新拓扑 P2 必须是常驻机认证只读投影（libp2p stream/签名快照或认证只读查询），通过 VPS relay/自有 p2p 通信，不走 EasyTier。
 
 ### 0.2.1 P2 resident placement 推送协议（captain 已确认；runtime publisher + 本 PR receiver 实现）
@@ -117,7 +117,7 @@
 ### P1 实现状态（2026-12-22）
 
 - 分支 m4/game-ingress（worktree .worktrees/m4-game-ingress，base origin/main 8239f5d）：
-  - runtime：internal/placementpublish + cmd/loom-placement-publisher（常驻机 placement emitter，本 PR 一并提交）；network 实现 ingress receiver/resident PlacementSource。
+  - runtime：internal/placementpublish + cmd/loom-placement-publisher（常驻机 placement emitter，本 PR 一并提交）；network 实现 ingress receiver/resident PlacementSource（§0.2.1）。
   - network：cmd/loom-ingress、internal/gameingress（route/target、control registration、limits、raw TCP proxy、PlacementSource 文件/可注入接口）。
   - runtime：internal/gametunnel（protocol 由 network 起草 + runtime node handler/register client/readiness file/registry）、cmd/loom-game-tunnel。
 - 本地测试：go test ./internal/gameingress ./internal/gametunnel ./cmd/loom-ingress ./cmd/loom-game-tunnel（含 -race）通过；覆盖 forward、B switch、fail-closed、TTL/heartbeat、allowlist/node mismatch、half-close、limits、new-control-stream reset、protocol bounds、CLI parsing。

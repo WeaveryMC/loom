@@ -67,7 +67,7 @@ loom-placement-publisher \
 ```
 
 `--ingress` must be the ingress libp2p multiaddr (not the player TCP listener). The resident
-publisher is outbound-only; ingress must allow the publisher peer ID (`--resident-peer` pending
+publisher is outbound-only; ingress must allow the publisher peer ID with --resident-peer, trust its signing key with --resident-key (and --resident-require-signature=true in production), and persist last sequence with --placement-state-dir (resident-last-sequence.json, 0600 atomic); receiver implemented in PR #68.
 network implementation). Do not add a public port on the resident host.
 
 ## Operational notes
