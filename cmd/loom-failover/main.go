@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -54,14 +56,16 @@ type UnitConfig struct {
 // launch the target server in the background and return once it is launched.
 // Both accept argv arrays and may invoke remote commands (for example ssh).
 type Config struct {
-	MetadataPath         string       `json:"metadata_path"`
-	CoordinatorNodeID    string       `json:"coordinator_node_id"`
-	CheckIntervalMillis  int          `json:"check_interval_millis"`
-	FailureThreshold     int          `json:"failure_threshold"`
-	ReadyTimeoutMillis   int          `json:"ready_timeout_millis"`
-	CommandTimeoutMillis int          `json:"command_timeout_millis"`
-	ActivationTtlMillis  int          `json:"activation_ttl_millis,omitempty"`
-	Units                []UnitConfig `json:"units"`
+	MetadataPath           string       `json:"metadata_path"`
+	CoordinatorNodeID      string       `json:"coordinator_node_id"`
+	CheckIntervalMillis    int          `json:"check_interval_millis"`
+	FailureThreshold       int          `json:"failure_threshold"`
+	ReadyTimeoutMillis     int          `json:"ready_timeout_millis"`
+	CommandTimeoutMillis   int          `json:"command_timeout_millis"`
+	ActivationTtlMillis    int          `json:"activation_ttl_millis,omitempty"`
+	ActivationSigningKey   string       `json:"activation_signing_key,omitempty"`
+	ActivationSigningKeyID string       `json:"activation_signing_key_id,omitempty"`
+	Units                  []UnitConfig `json:"units"`
 }
 
 type Supervisor struct {
@@ -534,8 +538,30 @@ func (supervisor *Supervisor) writeActivationToken(unit UnitConfig, candidate No
 	if ttl <= 0 {
 		ttl = defaultActivationTtlMillis
 	}
-	content := fmt.Sprintf("protocol_version=1\nnode_id=%s\nowner_node_id=%s\nunit=%s\nplacement_generation=%d\nexpected_lease_epoch=0\nactivation_nonce=%x\nissued_at_ms=%d\nttl_ms=%d\n",
-		candidate.ID, candidate.ID, unit.Name, generation, nonce, time.Now().UnixMilli(), ttl)
+	issuedAt := time.Now().UnixMilli()
+	var content string
+	if supervisor.config.ActivationSigningKey != "" {
+		key, err := loadActivationSigningKey(supervisor.config.ActivationSigningKey)
+		if err != nil {
+			return "", err
+		}
+		keyID := supervisor.config.ActivationSigningKeyID
+		if keyID == "" {
+			keyID = "default"
+		}
+		// The canonical signed payload is exactly these fields, in this order, prefixed
+		// by the domain separator; key_id/signature are appended outside the signature.
+		signedFields := fmt.Sprintf("protocol_version=2\nnode_id=%s\nowner_node_id=%s\nunit=%s\nplacement_generation=%d\nexpected_lease_epoch=0\nactivation_nonce=%x\nissued_at_ms=%d\nttl_ms=%d\ncoordinator_node_id=%s\nplacement_revision=%s\nauthority_epoch=0\n",
+			candidate.ID, candidate.ID, unit.Name, generation, nonce, issuedAt, ttl,
+			supervisor.config.CoordinatorNodeID, metadata.Checksum)
+		signature := ed25519.Sign(key, []byte("loom-standby-activation-v2\n"+signedFields))
+		content = signedFields + fmt.Sprintf("key_id=%s\nsignature=%x\n", keyID, signature)
+	} else {
+		// Legacy unsigned prototype token (v1); keep for deployments that have not
+		// enabled activation_signing_key yet.
+		content = fmt.Sprintf("protocol_version=1\nnode_id=%s\nowner_node_id=%s\nunit=%s\nplacement_generation=%d\nexpected_lease_epoch=0\nactivation_nonce=%x\nissued_at_ms=%d\nttl_ms=%d\n",
+			candidate.ID, candidate.ID, unit.Name, generation, nonce, issuedAt, ttl)
+	}
 	directory := filepath.Dir(candidate.ActivationFile)
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return "", fmt.Errorf("create activation token directory: %w", err)
@@ -569,6 +595,28 @@ func (supervisor *Supervisor) writeActivationToken(unit UnitConfig, candidate No
 		_ = directoryHandle.Close()
 	}
 	return candidate.ActivationFile, nil
+}
+
+// loadActivationSigningKey reads a base64-encoded Ed25519 seed (32 bytes) or private key
+// (64 bytes) used to sign v2 standby activation tokens.
+func loadActivationSigningKey(path string) (ed25519.PrivateKey, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read activation signing key: %w", err)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return nil, fmt.Errorf("decode activation signing key: %w", err)
+	}
+	switch len(decoded) {
+	case ed25519.SeedSize:
+		return ed25519.NewKeyFromSeed(decoded), nil
+	case ed25519.PrivateKeySize:
+		return ed25519.PrivateKey(decoded), nil
+	default:
+		return nil, fmt.Errorf("activation signing key must be base64 of a %d-byte seed or %d-byte private key, got %d bytes",
+			ed25519.SeedSize, ed25519.PrivateKeySize, len(decoded))
+	}
 }
 
 func (supervisor *Supervisor) tick(ctx context.Context) error {
