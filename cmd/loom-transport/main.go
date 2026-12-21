@@ -83,7 +83,7 @@ func parseRelayOptions(arguments []string) (relayOptions, error) {
 	reservationsPerIP := flags.Int("relay-reservations-per-ip", 8, "maximum active relay reservations per client IP; raise when approved peers share one NAT; 0 uses the default 8")
 	reservationsPerASN := flags.Int("relay-reservations-per-asn", 32, "maximum active relay reservations per client ASN (IPv6 only); 0 uses the default 32")
 	reservationsPerPeer := flags.Int("relay-reservations-per-peer", 1, "maximum reservations per peer; go-libp2p circuit relay v2 keeps at most one reservation per peer, so values above 1 are accepted with a warning but add no capacity")
-	reservationTTL := flags.Duration("relay-reservation-ttl", time.Hour, "reservation lifetime before refresh/expiry; keep >= 3m for AutoRelay clients (shorter values log a warning); 0 uses 1h")
+	reservationTTL := flags.Duration("relay-reservation-ttl", time.Hour, "reservation lifetime before refresh/expiry; keep >= 3m when non-Loom AutoRelay clients share the relay (shorter values log a warning); 0 uses 1h")
 	maxCircuits := flags.Int("relay-max-circuits", 16, "maximum simultaneous relayed connections per peer; 0 uses 16")
 	healthInterval := flags.Duration("relay-health-interval", time.Minute, "interval between address-free relay health log lines on stderr; 0 disables")
 	if err := flags.Parse(arguments); err != nil {

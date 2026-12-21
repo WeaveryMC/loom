@@ -53,7 +53,7 @@ The restore command fetches the snapshot, enters standby, then applies all updat
 
 ## Relay and hole punching
 
-Both `serve` and `fetch` accept repeated `--relay` options and `--hole-punch`, using the same AutoRelay and DCUtR behavior as the existing transport.
+Both `serve` and `fetch` accept repeated `--relay` options and `--hole-punch`, using the same explicit static-relay reservation loop and DCUtR behavior as the existing transport.
 
 ## Current limits
 

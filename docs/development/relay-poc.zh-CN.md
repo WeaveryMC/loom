@@ -2,7 +2,7 @@
 
 [English](relay-poc.md) | **简体中文**
 
-传输层现在支持 Circuit Relay v2 服务、静态 AutoRelay 客户端、显式发布地址、Peer ID ACL，以及可独立开启的 DCUtR。
+传输层现在支持 Circuit Relay v2 服务、带显式预约维护循环的静态 relay 客户端、显式发布地址、Peer ID ACL，以及可独立开启的 DCUtR。
 
 ## 启动 Relay
 
@@ -42,7 +42,7 @@ loom-transport listen \
 
 `--listen` 控制本地绑定，`--advertise` 覆盖向 peer 发布的地址。当公网地址与绑定地址不同时，例如 DNS、NAT 映射或 EasyTier 主机名，应使用 `--advertise`。如果已有稳定的发现名称，不要写死会变化的 overlay IP。
 
-AutoRelay 会过滤 relay 发布中的私网地址。Loom transport 因此对配置为 `--relay` 的非公网静态 relay 地址（loopback/私网）改用显式 Circuit Relay v2 预约并由自身发布 circuit 地址：loopback POC 可以直接工作；这不等同于 NAT 场景可用的公网 VPS relay。公网 IP/DNS 的静态 relay 仍走 AutoRelay。公网部署必须使用可达的公网 DNS/IP 或合适的发现名称，relay 的 peer 白名单必须包含所有需要预约或通过它连接的 coordinator/sidecar peer（relay 同时校验 source 与 destination）。
+每个配置的 `--relay` 地址（公网、loopback 或私网 LAN）都由 Loom 显式 Circuit Relay v2 预约循环维护：连接并预约成功后，仅在持有预约期间通过地址工厂发布 `<relay>/p2p/<relay-id>/p2p-circuit` 地址，到期前刷新，每 `RelayProbeInterval`（默认 30s）探测一次，失败后每秒重试（输出不含地址的失败类别日志），并在 relay 连接断开时立即撤销地址。Loom 不再把静态 relay 交给 go-libp2p AutoRelay：loopback POC 无需外部 relay 即可工作，公网 VPS relay 也不再受 AutoRelay 不透明的 per-candidate backoff 影响；这不等同于 NAT 场景可用的公网 VPS relay。公网部署必须使用可达的公网 DNS/IP 或合适的发现名称，relay 的 peer 白名单必须包含所有需要预约或通过它连接的 coordinator/sidecar peer（relay 同时校验 source 与 destination）。
 
 ## 安全与当前限制
 
