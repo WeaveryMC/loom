@@ -39,6 +39,12 @@ ready_ms` 从“达到失败门限、决定 failover”起算，不含故障发�
 - token 在 placement 迁移之后、`start` 命令**之前**发布，避免等待 standby 激活门的异步 start 死锁；`start` 命令必须在不等待就绪的情况下返回（预启动 standby 通常无 start）。start 失败或就绪失败时 supervisor 在回滚 placement 之前删除 token；切换成功后未被消费的 token 也会被删除。若预启动 standby 已消费 token 而随后的 `start` 命令失败，token 已消耗；authority 仍会在恢复路径强制 placement/epoch，并在 placement 回滚到旧 owner 时 fail-closed。
 - token 只负责打开 standby 激活门；placement/lease 授权仍由激活后的 restore/acquire/ForceHandoff 路径强制。
 
+
+### 签名的激活 token（Phase 2b，可选）
+
+在 failover 配置中设置 `activation_signing_key`（文件内容为 base64 编码的 Ed25519 32 字节 seed 或 64 字节私钥）后，supervisor 写出 `protocol_version=2` token。签名内容为域分隔串 `loom-standby-activation-v2`，随后按固定顺序拼接：`protocol_version`、`node_id`、`owner_node_id`、`unit`、`placement_generation`、`expected_lease_epoch`、`activation_nonce`、`issued_at_ms`、`ttl_ms`、`coordinator_node_id`、`placement_revision`（coordinator metadata checksum）、`authority_epoch`（当前为 `0`；激活后仍由 acquire/ForceHandoff 强制 authority）。token 文件在签名内容后追加 `key_id=<activation_signing_key_id>`（默认 `default`）与 `signature=<hex Ed25519 签名>`（不参与签名）。
+
+standby 门必须配置对应公钥（ShreddedPaper `loom.standby-trust-keys`）并在激活前验签；v2 token 缺少可信 key 或签名错误会被拒绝。未设置 `activation_signing_key` 时 supervisor 仍写无签名 v1 token，仅被未要求签名的门接受（`loom.standby-require-signature: false`，原型默认）。
 ## WorldData 锚点前置步骤
 
 在已有部署上启用 `extra_footprints: [{"x": 0, "z": 0}]` 前，必须先在 coordinator metadata 中

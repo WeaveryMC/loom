@@ -2,6 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -717,5 +721,64 @@ func TestValidateConfigActivationTtlRange(t *testing.T) {
 		if err := validateConfig(config); err != nil {
 			t.Fatalf("activation_ttl_millis=%d was rejected: %v", ttl, err)
 		}
+	}
+}
+
+func TestSupervisorWritesSignedActivationToken(t *testing.T) {
+	directory := t.TempDir()
+	metadataPath := setupTestMetadata(t, directory, "node-b")
+	tokenFile := filepath.Join(directory, "standby.activation")
+	keyFile := filepath.Join(directory, "activation-signing.key")
+	seed := make([]byte, ed25519.SeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		t.Fatal(err)
+	}
+	privateKey := ed25519.NewKeyFromSeed(seed)
+	publicKey := privateKey.Public().(ed25519.PublicKey)
+	if err := os.WriteFile(keyFile, []byte(base64.StdEncoding.EncodeToString(seed)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config := testConfig(metadataPath, directory, 1, NodeConfig{
+		ID: "node-b", Check: []string{"true"}, ActivationFile: tokenFile,
+	})
+	config.ActivationSigningKey = keyFile
+	config.ActivationSigningKeyID = "key-1"
+	supervisor, err := newSupervisor(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.logf = func(format string, args ...any) { t.Logf(format, args...) }
+	if _, err := supervisor.writeActivationToken(config.Units[0], config.Units[0].Nodes[1]); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(tokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			t.Fatalf("malformed signed activation token line %q", line)
+		}
+		fields[key] = value
+	}
+	for key, want := range map[string]string{"protocol_version": "2", "node_id": "node-b", "owner_node_id": "node-b", "unit": "spawn-unit", "expected_lease_epoch": "0", "ttl_ms": "30000", "key_id": "key-1", "coordinator_node_id": "coordinator", "authority_epoch": "0"} {
+		if fields[key] != want {
+			t.Fatalf("signed activation token %s=%q, want %q\n%s", key, fields[key], want, raw)
+		}
+	}
+	if fields["placement_revision"] == "" {
+		t.Fatalf("signed activation token placement_revision missing: %s", raw)
+	}
+	signature, err := hex.DecodeString(fields["signature"])
+	if err != nil || len(signature) != ed25519.SignatureSize {
+		t.Fatalf("signed activation token signature invalid: %q", fields["signature"])
+	}
+	canonical := fmt.Sprintf("loom-standby-activation-v2\nprotocol_version=2\nnode_id=%s\nowner_node_id=%s\nunit=%s\nplacement_generation=%s\nexpected_lease_epoch=0\nactivation_nonce=%s\nissued_at_ms=%s\nttl_ms=%s\ncoordinator_node_id=%s\nplacement_revision=%s\nauthority_epoch=0\n",
+		fields["node_id"], fields["owner_node_id"], fields["unit"], fields["placement_generation"], fields["activation_nonce"],
+		fields["issued_at_ms"], fields["ttl_ms"], fields["coordinator_node_id"], fields["placement_revision"])
+	if !ed25519.Verify(publicKey, []byte(canonical), signature) {
+		t.Fatalf("signed activation token signature did not verify for canonical payload: %q", canonical)
 	}
 }

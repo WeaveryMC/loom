@@ -81,6 +81,12 @@ When the standby runs a Loom standby JVM (`loom.standby-enabled` in ShreddedPape
 - The token is published after the placement move and **before** the `start` command, so an asynchronous start that waits for the standby gate cannot deadlock; the `start` command must return without waiting for readiness (a pre-started standby typically has no `start`). On start failure or readiness failure the supervisor removes the token before rolling placement back; after a successful failover any unconsumed token is removed as well. If a pre-started standby consumes the token and the subsequent `start` command fails, the token is already spent; the authority still enforces placement/epoch on the restore path and fails closed while placement is rolled back to the old owner.
 - The token only opens the standby gate; placement and lease authority are still enforced by the standby's restore/acquire/ForceHandoff path after activation.
 
+
+### Signed activation tokens (Phase 2b, opt-in)
+
+When `activation_signing_key` is set in the failover config (a file containing a base64-encoded Ed25519 32-byte seed or 64-byte private key), the supervisor writes `protocol_version=2` tokens. The canonical signed payload is the domain string `loom-standby-activation-v2`, followed by these fields in order: `protocol_version`, `node_id`, `owner_node_id`, `unit`, `placement_generation`, `expected_lease_epoch`, `activation_nonce`, `issued_at_ms`, `ttl_ms`, `coordinator_node_id`, `placement_revision` (coordinator metadata checksum) and `authority_epoch` (currently `0`; authority enforcement still happens on acquire/ForceHandoff after activation). The token file then appends `key_id=<activation_signing_key_id>` (default `default`) and `signature=<hex Ed25519 signature>` outside the signed payload.
+
+Standby gates must be configured with the matching public keys (`loom.standby-trust-keys` in ShreddedPaper) and verify the signature before activation; a v2 token without a trusted key or with a bad signature is rejected. Without `activation_signing_key` the supervisor keeps writing unsigned v1 tokens, which are accepted only by gates that do not require signatures (`loom.standby-require-signature: false`, the prototype default).
 ## WorldData anchor prerequisite
 
 Before enabling `extra_footprints: [{"x": 0, "z": 0}]` on an existing deployment, initialise the
