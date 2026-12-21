@@ -27,19 +27,43 @@ type PeerStream interface {
 
 // Config controls how a transport node listens and identifies itself.
 type Config struct {
-	IdentityPath             string
-	ListenAddresses          []string
-	AdvertiseAddresses       []string
-	StaticRelays             []string
-	AllowedPeers             []string
-	ForcePrivate             bool
-	ForcePublic              bool
-	EnableHolePunching       bool
-	RelayService             bool
-	NATService               bool
-	RelayConnectionDuration  time.Duration
-	RelayConnectionBytes     int64
-	MaxRelayReservations     int
+	IdentityPath            string
+	ListenAddresses         []string
+	AdvertiseAddresses      []string
+	StaticRelays            []string
+	AllowedPeers            []string
+	ForcePrivate            bool
+	ForcePublic             bool
+	EnableHolePunching      bool
+	RelayService            bool
+	NATService              bool
+	RelayConnectionDuration time.Duration
+	RelayConnectionBytes    int64
+	MaxRelayReservations    int
+	// MaxRelayReservationsPerIP limits active reservations per client IP. Zero
+	// uses the go-libp2p default of 8; negative is invalid. Raise it when
+	// several approved peers share one NAT/public IP.
+	MaxRelayReservationsPerIP int
+	// MaxRelayReservationsPerASN limits active reservations per client ASN.
+	// go-libp2p only applies it to IPv6 peers. Zero uses the default of 32.
+	MaxRelayReservationsPerASN int
+	// MaxRelayReservationsPerPeer is the configured per-peer reservation cap.
+	// Zero uses 1. go-libp2p circuit relay v2 keeps at most one reservation per
+	// peer (a refresh replaces the previous one), so values above 1 are accepted
+	// with a startup warning and never add capacity.
+	MaxRelayReservationsPerPeer int
+	// RelayReservationTTL is the lifetime of a reservation before it expires
+	// unless refreshed. Zero uses one hour. Values below one second are
+	// rejected; values below three minutes log a warning because AutoRelay
+	// clients refresh at most once per minute and only within two minutes of
+	// expiry.
+	RelayReservationTTL time.Duration
+	// RelayMaxCircuits limits simultaneous relayed connections per peer. Zero
+	// uses 16.
+	RelayMaxCircuits int
+	// RelayHealthInterval enables periodic address-free relay health logs on
+	// stderr. Zero disables them; negative is invalid.
+	RelayHealthInterval      time.Duration
 	reservationAddressFilter func(ma.Multiaddr) bool
 }
 
@@ -55,6 +79,13 @@ type Transport interface {
 	OpenStream(ctx context.Context, peerAddress, protocol string) (Stream, error)
 	SetStreamHandler(protocol string, handler func(Stream))
 	Close() error
+}
+
+// RelayStatusReporter is an optional interface implemented by transports that
+// host a relay service. The snapshot contains counters and effective limits
+// only, never peer or IP addresses.
+type RelayStatusReporter interface {
+	RelayStatus() RelayStatus
 }
 
 func DefaultListenAddresses() []string {
