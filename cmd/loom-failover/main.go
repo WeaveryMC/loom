@@ -156,6 +156,9 @@ func validateConfig(config Config) error {
 	if len(config.Units) == 0 {
 		return errors.New("at least one failover unit is required")
 	}
+	if config.ActivationTtlMillis != 0 && (config.ActivationTtlMillis < 1000 || config.ActivationTtlMillis > 3600000) {
+		return fmt.Errorf("activation_ttl_millis must be 1000..3600000 (got %d)", config.ActivationTtlMillis)
+	}
 	names := make(map[string]struct{}, len(config.Units))
 	var configurations []struct {
 		unit      string
@@ -417,22 +420,6 @@ func (supervisor *Supervisor) failover(ctx context.Context, unit UnitConfig, cur
 			continue
 		}
 		timeout := time.Duration(supervisor.config.CommandTimeoutMillis) * time.Millisecond
-		startDuration := int64(0)
-		if len(candidate.Start) > 0 {
-			startStarted := time.Now()
-			supervisor.logf("unit %s: start_issued node=%s", unit.Name, candidate.ID)
-			err := supervisor.commandRunner(ctx, candidate.Start, timeout)
-			startDuration = time.Since(startStarted).Milliseconds()
-			if err != nil {
-				supervisor.logf("unit %s: start_returned node=%s ok=false duration_ms=%d", unit.Name, candidate.ID, startDuration)
-				supervisor.logf("unit %s: start command for %s failed: %v", unit.Name, candidate.ID, err)
-				if rollbackErr := supervisor.rollbackMoved(ctx, unit, currentID, moved); rollbackErr != nil {
-					supervisor.logf("unit %s: rollback to %s failed: %v", unit.Name, currentID, rollbackErr)
-				}
-				continue
-			}
-			supervisor.logf("unit %s: start_returned node=%s ok=true duration_ms=%d", unit.Name, candidate.ID, startDuration)
-		}
 		activationFile := ""
 		if candidate.ActivationFile != "" {
 			written, writeErr := supervisor.writeActivationToken(unit, candidate)
@@ -446,15 +433,28 @@ func (supervisor *Supervisor) failover(ctx context.Context, unit UnitConfig, cur
 			activationFile = written
 			supervisor.logf("unit %s: activation_token_written node=%s file=%s", unit.Name, candidate.ID, activationFile)
 		}
+		// The token is published before the start command so an asynchronous start that waits
+		// for the standby gate cannot deadlock; the gate waits independently for readiness.
+		startDuration := int64(0)
+		if len(candidate.Start) > 0 {
+			startStarted := time.Now()
+			supervisor.logf("unit %s: start_issued node=%s", unit.Name, candidate.ID)
+			err := supervisor.commandRunner(ctx, candidate.Start, timeout)
+			startDuration = time.Since(startStarted).Milliseconds()
+			if err != nil {
+				supervisor.logf("unit %s: start_returned node=%s ok=false duration_ms=%d", unit.Name, candidate.ID, startDuration)
+				supervisor.logf("unit %s: start command for %s failed: %v", unit.Name, candidate.ID, err)
+				supervisor.removeActivationToken(unit, candidate, activationFile)
+				if rollbackErr := supervisor.rollbackMoved(ctx, unit, currentID, moved); rollbackErr != nil {
+					supervisor.logf("unit %s: rollback to %s failed: %v", unit.Name, currentID, rollbackErr)
+				}
+				continue
+			}
+			supervisor.logf("unit %s: start_returned node=%s ok=true duration_ms=%d", unit.Name, candidate.ID, startDuration)
+		}
 		readyStarted := time.Now()
 		if err := supervisor.waitReady(ctx, candidate); err != nil {
-			if activationFile != "" {
-				if removeErr := os.Remove(activationFile); removeErr == nil {
-					supervisor.logf("unit %s: activation_token_removed node=%s file=%s", unit.Name, candidate.ID, activationFile)
-				} else if !os.IsNotExist(removeErr) {
-					supervisor.logf("unit %s: activation_token_remove_failed node=%s file=%s: %v", unit.Name, candidate.ID, activationFile, removeErr)
-				}
-			}
+			supervisor.removeActivationToken(unit, candidate, activationFile)
 			supervisor.logf("unit %s: ready_observed node=%s ok=false duration_ms=%d", unit.Name, candidate.ID, time.Since(readyStarted).Milliseconds())
 			supervisor.logf("unit %s: standby %s not ready: %v", unit.Name, candidate.ID, err)
 			if rollbackErr := supervisor.rollbackMoved(ctx, unit, currentID, moved); rollbackErr != nil {
@@ -466,9 +466,23 @@ func (supervisor *Supervisor) failover(ctx context.Context, unit UnitConfig, cur
 		supervisor.logf("unit %s: ready_observed node=%s ok=true duration_ms=%d", unit.Name, candidate.ID, readyDuration)
 		supervisor.logf("unit %s: failed over from %s to %s total_ms=%d move_ms=%d start_ms=%d ready_ms=%d",
 			unit.Name, currentID, candidate.ID, time.Since(failoverStarted).Milliseconds(), moveDuration, startDuration, readyDuration)
+		supervisor.removeActivationToken(unit, candidate, activationFile)
 		return nil
 	}
 	return fmt.Errorf("unit %s: no standby became ready", unit.Name)
+}
+
+// removeActivationToken deletes an unused activation token before rollback or after a standby
+// became ready. A token already consumed by the standby gate is already gone (no error).
+func (supervisor *Supervisor) removeActivationToken(unit UnitConfig, candidate NodeConfig, path string) {
+	if path == "" {
+		return
+	}
+	if err := os.Remove(path); err == nil {
+		supervisor.logf("unit %s: activation_token_removed node=%s file=%s", unit.Name, candidate.ID, path)
+	} else if !os.IsNotExist(err) {
+		supervisor.logf("unit %s: activation_token_remove_failed node=%s file=%s: %v", unit.Name, candidate.ID, path, err)
+	}
 }
 
 // writeActivationToken publishes a one-time standby activation token after placement has been
@@ -549,6 +563,10 @@ func (supervisor *Supervisor) writeActivationToken(unit UnitConfig, candidate No
 	}
 	if err := os.Rename(temporaryName, candidate.ActivationFile); err != nil {
 		return "", fmt.Errorf("publish activation token: %w", err)
+	}
+	if directoryHandle, err := os.Open(directory); err == nil {
+		_ = directoryHandle.Sync()
+		_ = directoryHandle.Close()
 	}
 	return candidate.ActivationFile, nil
 }

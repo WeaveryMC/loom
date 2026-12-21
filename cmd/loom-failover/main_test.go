@@ -565,7 +565,7 @@ func TestSupervisorLogsPhase0TimingFields(t *testing.T) {
 
 func TestSupervisorWritesStandbyActivationToken(t *testing.T) {
 	directory := t.TempDir()
-	metadataPath := setupTestMetadata(t, directory, "node-a")
+	metadataPath := setupTestMetadata(t, directory, "node-b")
 	bFile := filepath.Join(directory, "node-b.up")
 	tokenFile := filepath.Join(directory, "standby.activation")
 	config := testConfig(metadataPath, directory, 1, NodeConfig{
@@ -576,8 +576,12 @@ func TestSupervisorWritesStandbyActivationToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	supervisor.logf = func(format string, args ...any) { t.Logf(format, args...) }
-	if err := supervisor.tick(context.Background()); err != nil {
+	written, err := supervisor.writeActivationToken(config.Units[0], config.Units[0].Nodes[1])
+	if err != nil {
 		t.Fatal(err)
+	}
+	if written != tokenFile {
+		t.Fatalf("activation token path = %q, want %q", written, tokenFile)
 	}
 	raw, err := os.ReadFile(tokenFile)
 	if err != nil {
@@ -633,6 +637,85 @@ func TestSupervisorRemovesActivationTokenWhenStandbyNotReady(t *testing.T) {
 	for _, world := range testWorlds {
 		if owner := unitOwner(t, metadataPath, world); owner != "node-a" {
 			t.Fatalf("world %s was not rolled back to node-a: owner=%s", world, owner)
+		}
+	}
+}
+
+func TestSupervisorPublishesActivationTokenBeforeStartAndRemovesItAfterReady(t *testing.T) {
+	directory := t.TempDir()
+	metadataPath := setupTestMetadata(t, directory, "node-a")
+	bFile := filepath.Join(directory, "node-b.up")
+	tokenFile := filepath.Join(directory, "standby.activation")
+	config := testConfig(metadataPath, directory, 1, NodeConfig{
+		ID: "node-b", Check: checkFile(bFile),
+		Start:          []string{"sh", "-c", "test -f " + tokenFile + " && touch " + bFile},
+		ActivationFile: tokenFile,
+	})
+	supervisor, err := newSupervisor(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.logf = func(format string, args ...any) { t.Logf(format, args...) }
+	if err := supervisor.tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(bFile); err != nil {
+		t.Fatalf("start command did not observe the activation token before readiness: %v", err)
+	}
+	if _, err := os.Stat(tokenFile); !os.IsNotExist(err) {
+		t.Fatalf("activation token was not removed after readiness: %v", err)
+	}
+	if owner := unitOwner(t, metadataPath, testWorlds[0]); owner != "node-b" {
+		t.Fatalf("owner after failover = %s", owner)
+	}
+}
+
+func TestSupervisorRemovesActivationTokenWhenStartFails(t *testing.T) {
+	directory := t.TempDir()
+	metadataPath := setupTestMetadata(t, directory, "node-a")
+	tokenFile := filepath.Join(directory, "standby.activation")
+	config := testConfig(metadataPath, directory, 1, NodeConfig{
+		ID: "node-b", Check: checkFile(filepath.Join(directory, "node-b.up")),
+		Start: []string{"sh", "-c", "exit 1"}, ActivationFile: tokenFile,
+	})
+	supervisor, err := newSupervisor(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.logf = func(format string, args ...any) { t.Logf(format, args...) }
+	if err := supervisor.tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(tokenFile); !os.IsNotExist(err) {
+		t.Fatalf("activation token was not removed after start failure: %v", err)
+	}
+	for _, world := range testWorlds {
+		if owner := unitOwner(t, metadataPath, world); owner != "node-a" {
+			t.Fatalf("world %s was not rolled back to node-a: owner=%s", world, owner)
+		}
+	}
+}
+
+func TestValidateConfigActivationTtlRange(t *testing.T) {
+	base := Config{
+		MetadataPath: "metadata.json", CoordinatorNodeID: "coordinator",
+		Units: []UnitConfig{{
+			Name: "u", Worlds: []string{"minecraft:overworld"},
+			Nodes: []NodeConfig{{ID: "node-a", Check: []string{"true"}}},
+		}},
+	}
+	for _, ttl := range []int{500, -1, 3_600_001} {
+		config := base
+		config.ActivationTtlMillis = ttl
+		if err := validateConfig(config); err == nil {
+			t.Fatalf("activation_ttl_millis=%d was accepted", ttl)
+		}
+	}
+	for _, ttl := range []int{0, 1000, 30_000, 3_600_000} {
+		config := base
+		config.ActivationTtlMillis = ttl
+		if err := validateConfig(config); err != nil {
+			t.Fatalf("activation_ttl_millis=%d was rejected: %v", ttl, err)
 		}
 	}
 }
