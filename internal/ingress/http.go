@@ -6,29 +6,47 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// HTTPHandler serves the read-only route projection and authenticated
+// HTTPHandler serves the read-only route projection and per-node authenticated
 // readiness reports. It is deliberately small; production deployment must
 // still place it on a private/authenticated control plane.
 type HTTPHandler struct {
-	engine    *Engine
-	readiness ReadinessStore
-	token     string
-	maxWait   time.Duration
+	engine     *Engine
+	readiness  ReadinessStore
+	routeToken string
+	nodeTokens map[string]string
+	maxWait    time.Duration
 }
 
-// NewHTTPHandler validates the shared bearer token and wait bound.
-func NewHTTPHandler(engine *Engine, readiness ReadinessStore, token string, maxWait time.Duration) (*HTTPHandler, error) {
+// NewHTTPHandler validates the read-only route token, per-node readiness
+// credentials and the maximum long-poll wait. nodeTokens binds each Loom node
+// id to a distinct credential; there is no shared write credential.
+func NewHTTPHandler(engine *Engine, readiness ReadinessStore, routeToken string,
+	nodeTokens map[string]string, maxWait time.Duration) (*HTTPHandler, error) {
 	if engine == nil || readiness == nil {
 		return nil, errors.New("route handler requires engine and readiness store")
 	}
-	if strings.TrimSpace(token) == "" {
-		return nil, errors.New("route handler requires a non-empty bearer token")
+	if strings.TrimSpace(routeToken) == "" {
+		return nil, errors.New("route handler requires a non-empty route token")
+	}
+	if len(nodeTokens) == 0 {
+		return nil, errors.New("route handler requires at least one per-node readiness token")
+	}
+	tokens := make(map[string]string, len(nodeTokens))
+	for nodeID, token := range nodeTokens {
+		if !IsNodeID(nodeID) {
+			return nil, errors.New("route handler has an invalid readiness node id")
+		}
+		if strings.TrimSpace(token) == "" {
+			return nil, errors.New("route handler has an empty readiness token")
+		}
+		tokens[nodeID] = token
 	}
 	if maxWait <= 0 {
 		maxWait = time.Duration(DefaultMaxWaitMillis) * time.Millisecond
@@ -36,16 +54,29 @@ func NewHTTPHandler(engine *Engine, readiness ReadinessStore, token string, maxW
 	if maxWait > time.Duration(MaxRouteRequestMillis)*time.Millisecond {
 		maxWait = time.Duration(MaxRouteRequestMillis) * time.Millisecond
 	}
-	return &HTTPHandler{engine: engine, readiness: readiness, token: token, maxWait: maxWait}, nil
+	return &HTTPHandler{engine: engine, readiness: readiness, routeToken: routeToken,
+		nodeTokens: tokens, maxWait: maxWait}, nil
 }
 
-func (handler *HTTPHandler) authorized(request *http.Request) bool {
+func bearerMatches(request *http.Request, expected string) bool {
 	header := request.Header.Get("Authorization")
-	expected := "Bearer " + handler.token
-	if len(header) != len(expected) {
+	value := "Bearer " + expected
+	if len(header) != len(value) {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(header), []byte(expected)) == 1
+	return subtle.ConstantTimeCompare([]byte(header), []byte(value)) == 1
+}
+
+func (handler *HTTPHandler) authorizedRoute(request *http.Request) bool {
+	return bearerMatches(request, handler.routeToken)
+}
+
+func (handler *HTTPHandler) authorizedNode(request *http.Request, nodeID string) bool {
+	token, exists := handler.nodeTokens[nodeID]
+	if !exists || token == "" {
+		return false
+	}
+	return bearerMatches(request, token)
 }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {
@@ -64,7 +95,7 @@ func writeError(response http.ResponseWriter, status int, message string) {
 
 // ServeHTTP implements the control-plane endpoints:
 // GET /v1/routes/{player_uuid}?exclude_node=...&wait_ms=...
-// POST /v1/readiness/{node_id}
+// POST /v1/readiness/{node_id} (per-node credential)
 // GET /v1/healthz
 func (handler *HTTPHandler) ServeHTTP(response http.ResponseWriter, request *http.Request) {
 	switch {
@@ -75,17 +106,22 @@ func (handler *HTTPHandler) ServeHTTP(response http.ResponseWriter, request *htt
 		}
 		writeJSON(response, http.StatusOK, map[string]any{"ok": true, "schema_version": SchemaVersion})
 	case strings.HasPrefix(request.URL.Path, "/v1/routes/"):
-		if !handler.authorized(request) {
+		if !handler.authorizedRoute(request) {
 			writeError(response, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		handler.serveRoute(response, request)
 	case strings.HasPrefix(request.URL.Path, "/v1/readiness/"):
-		if !handler.authorized(request) {
+		nodeID := strings.TrimPrefix(request.URL.Path, "/v1/readiness/")
+		if !IsNodeID(nodeID) {
+			writeError(response, http.StatusBadRequest, "invalid node id")
+			return
+		}
+		if !handler.authorizedNode(request, nodeID) {
 			writeError(response, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		handler.serveReadiness(response, request)
+		handler.serveReadiness(response, request, nodeID)
 	default:
 		writeError(response, http.StatusNotFound, "not found")
 	}
@@ -157,41 +193,48 @@ func (handler *HTTPHandler) routeError(response http.ResponseWriter, err error) 
 	case errors.Is(err, context.Canceled):
 		return
 	default:
+		log.Printf("LOOM_INGRESS_ROUTE_ERROR error=%v", err)
 		writeError(response, http.StatusServiceUnavailable, "route projection unavailable")
 	}
 }
 
-func (handler *HTTPHandler) serveReadiness(response http.ResponseWriter, request *http.Request) {
+func (handler *HTTPHandler) serveReadiness(response http.ResponseWriter, request *http.Request, nodeID string) {
 	if request.Method != http.MethodPost {
 		writeError(response, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	nodeID := strings.TrimPrefix(request.URL.Path, "/v1/readiness/")
-	if !IsNodeID(nodeID) {
-		writeError(response, http.StatusBadRequest, "invalid node id")
-		return
+	// Any malformed authenticated report invalidates the node's previous
+	// projection, so a broken standby/agent can never leave an older ready
+	// report active until TTL expiration.
+	invalidate := func() {
+		handler.readiness.Invalidate(nodeID)
 	}
 	request.Body = http.MaxBytesReader(response, request.Body, 1<<20)
 	decoder := json.NewDecoder(request.Body)
 	decoder.DisallowUnknownFields()
 	var report ReadinessReport
 	if err := decoder.Decode(&report); err != nil {
+		invalidate()
 		writeError(response, http.StatusBadRequest, "invalid readiness JSON")
 		return
 	}
 	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		invalidate()
 		writeError(response, http.StatusBadRequest, "multiple JSON values")
 		return
 	}
 	if err := NormalizeReadinessReport(nodeID, &report); err != nil {
+		invalidate()
 		writeError(response, http.StatusBadRequest, err.Error())
 		return
 	}
 	observedAt := time.Now()
 	handler.readiness.Report(nodeID, report, observedAt)
 	writeJSON(response, http.StatusOK, ReadinessAck{
+		SchemaVersion:    ReadinessSchemaVersion,
 		NodeID:           nodeID,
 		ObservedAtMillis: observedAt.UnixMilli(),
 		StaleMillis:      report.StaleMillis,
+		Sequence:         report.Sequence,
 	})
 }

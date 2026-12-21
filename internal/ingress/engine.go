@@ -47,6 +47,19 @@ func (engine *Engine) now() time.Time {
 	return time.Now()
 }
 
+func boolValue(value *bool) bool {
+	return value != nil && *value
+}
+
+func allRegions(unit UnitFootprint) []RegionRef {
+	ids := unit.MainRegions()
+	refs := make([]RegionRef, 0, len(ids))
+	for _, id := range ids {
+		refs = append(refs, regionRef(id))
+	}
+	return refs
+}
+
 // Route returns the fail-closed redirect projection. A ready result is only a
 // permission to attempt a proxy redirect; the target still performs the
 // existing authority-authorized Takeover/Claim and can fail closed.
@@ -107,45 +120,137 @@ func (engine *Engine) Route(ctx context.Context, playerUUID, excludeNode string)
 	}
 	response.Regions = []RegionRef{regionRef(playerRegion)}
 
-	placements, err := engine.Placements.Placements(ctx)
+	view, err := engine.Placements.View(ctx)
 	if err != nil {
-		return RouteResponse{}, fmt.Errorf("load placements: %w", err)
+		return RouteResponse{}, fmt.Errorf("load placement view: %w", err)
 	}
-	placement, exists := placements[playerRegion]
-	if !exists {
-		response.Reasons = append(response.Reasons, "placement_missing")
+	placements, err := ValidatePlacementView(view, now)
+	if err != nil {
+		return RouteResponse{}, err
+	}
+
+	// Resolve the player's Region to exactly one main 3x3 unit footprint. Extra
+	// footprints are never tick/WorldStore domains for target_ready.
+	matches := make([]UnitFootprint, 0, 1)
+	inExtra := false
+	for _, unit := range view.Units {
+		if unit.ContainsMain(playerRegion) {
+			matches = append(matches, unit)
+		} else if unit.ContainsExtra(playerRegion) {
+			inExtra = true
+		}
+	}
+	if len(matches) == 0 {
+		if inExtra {
+			response.Reasons = append(response.Reasons, "player_region_in_extra_footprint")
+		}
+		response.Reasons = append(response.Reasons, "main_footprint_missing")
 		return response, nil
 	}
-	response.CurrentOwnerNodeID = placement.OwnerNodeID
-	response.PlacementGeneration = placement.Generation
-	response.PlacementState = placement.State
+	if len(matches) > 1 {
+		response.Reasons = append(response.Reasons, "main_footprint_ambiguous")
+		return response, nil
+	}
+	unit := matches[0]
+	mainRegions := unit.MainRegions()
+	center := unit.MainCenter()
+	mainFootprint := &MainFootprint{
+		Unit:            unit.Unit,
+		World:           unit.World,
+		CenterX:         unit.MainX,
+		CenterZ:         unit.MainZ,
+		Regions:         allRegions(unit),
+		ExtraFootprints: append([]FootprintCenter(nil), unit.ExtraFootprints...),
+	}
+	response.MainFootprint = mainFootprint
 
-	target := placement.OwnerNodeID
-	targetValid := IsNodeID(target)
-	placementActive := placement.State == "active" || placement.State == "planned"
 	checks := RouteChecks{
-		Placement:              true,
-		PlacementActive:        placementActive,
-		TargetIsPlacementOwner: targetValid,
-		TargetNotExcluded:      targetValid && (excludeNode == "" || target != excludeNode),
-		PlayerDataAvailable:    true,
+		MainFootprintResolved: true,
+		PlayerDataAvailable:   true,
 	}
 	candidate := Candidate{
-		NodeID:              target,
-		PlacementOwner:      targetValid,
-		PlacementGeneration: placement.Generation,
-		Checks:              checks,
-		Reasons:             []string{},
-		SessionAction:       SessionActionNone,
+		Checks:           checks,
+		FootprintRegions: make([]FootprintRegionStatus, 0, len(mainRegions)),
+		Reasons:          []string{},
+		SessionAction:    SessionActionNone,
 	}
-	if !targetValid {
+	centerPlacement, centerExists := placements[center]
+	if centerExists {
+		response.PlacementGeneration = centerPlacement.Generation
+		response.PlacementState = centerPlacement.State
+		candidate.PlacementGeneration = centerPlacement.Generation
+	}
+
+	// Determine the common main-footprint owner. Every one of the nine Regions
+	// must agree; otherwise there is no safe target.
+	owner := ""
+	for _, id := range mainRegions {
+		if placement, exists := placements[id]; exists {
+			owner = placement.OwnerNodeID
+			break
+		}
+	}
+	ownerConsistent := owner != "" && IsNodeID(owner)
+	allPlacements := true
+	allActive := true
+	for _, id := range mainRegions {
+		status := FootprintRegionStatus{Region: regionRef(id), Reasons: []string{}}
+		placement, exists := placements[id]
+		if !exists {
+			allPlacements = false
+			status.Reasons = append(status.Reasons, "placement_missing")
+		} else {
+			status.PlacementOwnerNodeID = placement.OwnerNodeID
+			status.PlacementGeneration = placement.Generation
+			status.PlacementState = placement.State
+			if placement.OwnerNodeID != owner {
+				ownerConsistent = false
+				status.Reasons = append(status.Reasons, "region_owner_mismatch")
+			}
+			switch placement.State {
+			case "active":
+			case "planned":
+				allActive = false
+				status.Reasons = append(status.Reasons, "placement_planned")
+			case "draining":
+				allActive = false
+				status.Reasons = append(status.Reasons, "placement_draining")
+			default:
+				allActive = false
+				status.Reasons = append(status.Reasons, "placement_not_active")
+			}
+		}
+		candidate.FootprintRegions = append(candidate.FootprintRegions, status)
+	}
+	if !ownerConsistent && owner != "" {
+		// An invalid owner id is surfaced as an owner mismatch reason.
+		candidate.Reasons = append(candidate.Reasons, "main_footprint_owner_mismatch")
+	}
+	checks.Placement = allPlacements && ownerConsistent
+	checks.PlacementActive = allPlacements && allActive && ownerConsistent
+	if !allPlacements {
+		candidate.Reasons = append(candidate.Reasons, "main_footprint_placement_missing")
+	}
+	if !allActive {
+		candidate.Reasons = append(candidate.Reasons, "main_footprint_not_active")
+	}
+	target := ""
+	if ownerConsistent {
+		target = owner
+	}
+	targetValid := target != ""
+	checks.TargetIsPlacementOwner = targetValid
+	candidate.NodeID = target
+	candidate.PlacementOwner = targetValid
+	if !targetValid && !ownerConsistent {
 		candidate.Reasons = append(candidate.Reasons, "placement_owner_invalid")
 	}
-	if !placementActive {
-		candidate.Reasons = append(candidate.Reasons, "placement_not_active")
-	}
-	if targetValid && excludeNode != "" && target == excludeNode {
-		candidate.Reasons = append(candidate.Reasons, "target_is_excluded_node")
+	if targetValid {
+		response.CurrentOwnerNodeID = target
+		checks.TargetNotExcluded = excludeNode == "" || target != excludeNode
+		if !checks.TargetNotExcluded {
+			candidate.Reasons = append(candidate.Reasons, "target_is_excluded_node")
+		}
 	}
 
 	action := SessionActionNone
@@ -180,86 +285,167 @@ func (engine *Engine) Route(ctx context.Context, playerUUID, excludeNode string)
 			ageMillis := age.Milliseconds()
 			candidate.ReadinessAgeMillis = &ageMillis
 			candidate.ReadinessStaleMillis = report.StaleMillis
-			fresh := age <= time.Duration(report.StaleMillis)*time.Millisecond
+			fresh := report.StaleMillis > 0 && age <= time.Duration(report.StaleMillis)*time.Millisecond
 			checks.ReadinessFresh = fresh
 			if !fresh {
 				candidate.Reasons = append(candidate.Reasons, "readiness_stale")
 			}
-			checks.NodeHealthy = report.Healthy
-			checks.NodeActive = report.Active
-			checks.NodeNotStandby = !report.Standby
-			checks.NodeReady = report.Ready
-			checks.ServerReady = report.ServerReady
-			checks.GameplayAdmissionDone = report.GameplayAdmissionDone
-			if !report.Healthy {
+			if report.Active == nil || report.StandbyEnabled == nil || report.Healthy == nil ||
+				report.ServerReady == nil || report.GameplayAdmissionDone == nil ||
+				report.WorldStoreOnlineReady == nil || report.WorldDataReady == nil {
+				candidate.Reasons = append(candidate.Reasons, "readiness_incomplete")
+			}
+			healthy := boolValue(report.Healthy)
+			checks.NodeHealthy = healthy
+			if !healthy {
 				candidate.Reasons = append(candidate.Reasons, "target_not_healthy")
 			}
-			if !report.Active {
+			active := boolValue(report.Active)
+			checks.NodeActive = active
+			if !active {
 				candidate.Reasons = append(candidate.Reasons, "target_not_active")
 			}
-			if report.Standby {
-				candidate.Reasons = append(candidate.Reasons, "target_is_standby")
+			standbyEnabled := boolValue(report.StandbyEnabled)
+			standbyActivated := boolValue(report.StandbyActivated)
+			if !standbyEnabled {
+				checks.StandbyReady = true
+			} else {
+				switch report.StandbyState {
+				case StandbyStateWaiting:
+					candidate.Reasons = append(candidate.Reasons, "standby_waiting")
+				case StandbyStateActivated:
+					if !standbyActivated {
+						candidate.Reasons = append(candidate.Reasons, "standby_not_activated")
+					} else {
+						candidate.Reasons = append(candidate.Reasons, "standby_activated_not_ready")
+					}
+				case StandbyStateFailed:
+					candidate.Reasons = append(candidate.Reasons, "standby_failed")
+				case StandbyStateReady:
+					checks.StandbyReady = standbyActivated
+					if !standbyActivated {
+						candidate.Reasons = append(candidate.Reasons, "standby_not_activated")
+					}
+				default:
+					candidate.Reasons = append(candidate.Reasons, "standby_state_unknown")
+				}
 			}
-			if !report.Ready {
-				candidate.Reasons = append(candidate.Reasons, "target_not_ready")
-			}
-			if !report.ServerReady {
+			serverReady := boolValue(report.ServerReady)
+			checks.ServerReady = serverReady
+			if !serverReady {
 				candidate.Reasons = append(candidate.Reasons, "server_not_ready")
 			}
-			if !report.GameplayAdmissionDone {
+			admission := boolValue(report.GameplayAdmissionDone)
+			checks.GameplayAdmissionDone = admission
+			if !admission {
 				candidate.Reasons = append(candidate.Reasons, "gameplay_not_admitted")
 			}
-			var regionReport *RegionReadiness
-			for index := range report.Regions {
-				entry := &report.Regions[index]
-				if entry.World == playerRegion.World && entry.X == playerRegion.X && entry.Z == playerRegion.Z {
-					regionReport = entry
-					break
+			worldStoreOnline := boolValue(report.WorldStoreOnlineReady)
+			checks.NodeWorldStoreOnlineReady = worldStoreOnline
+			if !worldStoreOnline {
+				candidate.Reasons = append(candidate.Reasons, "worldstore_online_not_ready")
+			}
+			nodeWorldData := boolValue(report.WorldDataReady)
+			checks.NodeWorldDataReady = nodeWorldData
+			if !nodeWorldData {
+				candidate.Reasons = append(candidate.Reasons, "node_world_data_not_ready")
+			}
+
+			regionReadiness := make(map[region.ID]RegionReadiness, len(report.Regions))
+			for _, entry := range report.Regions {
+				regionReadiness[region.ID{World: entry.World, X: entry.X, Z: entry.Z}] = entry
+			}
+			allRegionReady := true
+			allRegionGeneration := true
+			allRegionLease := true
+			allRegionWorldData := true
+			allRegionWorldStore := true
+			for index, id := range mainRegions {
+				status := &candidate.FootprintRegions[index]
+				placement, placementExists := placements[id]
+				rr, found := regionReadiness[id]
+				if !found {
+					status.Reasons = append(status.Reasons, "region_readiness_missing")
+					status.Ready = false
+					allRegionReady = false
+					allRegionGeneration = false
+					allRegionLease = false
+					allRegionWorldData = false
+					allRegionWorldStore = false
+					continue
+				}
+				status.ReportedGeneration = rr.PlacementGeneration
+				status.LeaseEpoch = rr.LeaseEpoch
+				status.RegionReady = rr.RegionReady
+				status.WorldDataReady = rr.WorldDataReady
+				status.WorldStoreReady = rr.WorldStoreReady
+				if !rr.RegionReady {
+					status.Reasons = append(status.Reasons, "region_not_ready")
+					allRegionReady = false
+				}
+				generationMatches := placementExists && rr.PlacementGeneration == placement.Generation
+				if placementExists && !generationMatches {
+					status.Reasons = append(status.Reasons, "region_generation_mismatch")
+				}
+				if !generationMatches {
+					allRegionGeneration = false
+				}
+				if rr.LeaseEpoch == 0 {
+					status.Reasons = append(status.Reasons, "region_lease_epoch_missing")
+					allRegionLease = false
+				}
+				if !rr.WorldDataReady {
+					status.Reasons = append(status.Reasons, "region_world_data_not_ready")
+					allRegionWorldData = false
+				}
+				if !rr.WorldStoreReady {
+					status.Reasons = append(status.Reasons, "region_worldstore_not_ready")
+					allRegionWorldStore = false
+				}
+				if placementExists && placement.OwnerNodeID != target {
+					status.Reasons = append(status.Reasons, "region_owner_mismatch")
+					allRegionReady = false
+				}
+				status.Ready = len(status.Reasons) == 0
+				if !status.Ready {
+					allRegionReady = false
 				}
 			}
-			if regionReport == nil {
-				candidate.Reasons = append(candidate.Reasons, "region_readiness_missing")
-			} else {
-				candidate.ReportedGeneration = regionReport.PlacementGeneration
-				candidate.LeaseEpoch = regionReport.LeaseEpoch
-				response.LeaseEpoch = regionReport.LeaseEpoch
-				checks.RegionReady = regionReport.RegionReady
-				checks.RegionGenerationMatches = regionReport.PlacementGeneration >= placement.Generation
-				checks.LeaseEpochPresent = regionReport.LeaseEpoch > 0
-				checks.WorldDataReady = regionReport.WorldDataReady
-				checks.WorldStoreReady = regionReport.WorldStoreReady
-				if !regionReport.RegionReady {
-					candidate.Reasons = append(candidate.Reasons, "region_not_ready")
-				}
-				if !checks.RegionGenerationMatches {
-					candidate.Reasons = append(candidate.Reasons, "region_stale_generation")
-				}
-				if !checks.LeaseEpochPresent {
-					candidate.Reasons = append(candidate.Reasons, "region_lease_epoch_missing")
-				}
-				if !regionReport.WorldDataReady {
-					candidate.Reasons = append(candidate.Reasons, "world_data_not_ready")
-				}
-				if !regionReport.WorldStoreReady {
-					candidate.Reasons = append(candidate.Reasons, "worldstore_not_ready")
-				}
+			checks.RegionReady = allRegionReady
+			checks.RegionGenerationMatches = allRegionGeneration
+			checks.LeaseEpochPresent = allRegionLease
+			checks.RegionWorldDataReady = allRegionWorldData
+			checks.RegionWorldStoreReady = allRegionWorldStore
+			for index := range candidate.FootprintRegions {
+				candidate.Reasons = append(candidate.Reasons, candidate.FootprintRegions[index].Reasons...)
+			}
+			if !allRegionReady || !allRegionGeneration || !allRegionLease || !allRegionWorldData || !allRegionWorldStore {
+				candidate.Reasons = append(candidate.Reasons, "main_footprint_not_ready")
+			}
+			if centerReady, ok := regionReadiness[center]; ok {
+				candidate.ReportedGeneration = centerReady.PlacementGeneration
+				candidate.LeaseEpoch = centerReady.LeaseEpoch
+				response.LeaseEpoch = centerReady.LeaseEpoch
 			}
 		}
 	}
 	checks.PlayerDataAvailable = true
 	checks.SessionActionAllowed = action != SessionActionNone
 	candidate.Checks = checks
-	candidate.TargetReady = checks.Placement && checks.PlacementActive && checks.TargetIsPlacementOwner &&
-		checks.TargetNotExcluded && checks.NodeHealthy && checks.NodeActive && checks.NodeNotStandby &&
-		checks.NodeReady && checks.ServerReady && checks.GameplayAdmissionDone && checks.RegionReady &&
-		checks.RegionGenerationMatches && checks.LeaseEpochPresent && checks.WorldDataReady &&
-		checks.WorldStoreReady && checks.PlayerDataAvailable && checks.SessionActionAllowed && checks.ReadinessFresh
+	candidate.TargetReady = checks.MainFootprintResolved && checks.Placement && checks.PlacementActive &&
+		checks.TargetIsPlacementOwner && checks.TargetNotExcluded && checks.NodeHealthy && checks.NodeActive &&
+		checks.StandbyReady && checks.ServerReady && checks.GameplayAdmissionDone &&
+		checks.NodeWorldStoreOnlineReady && checks.NodeWorldDataReady && checks.RegionReady &&
+		checks.RegionGenerationMatches && checks.LeaseEpochPresent && checks.RegionWorldDataReady &&
+		checks.RegionWorldStoreReady && checks.ReadinessFresh && checks.PlayerDataAvailable &&
+		checks.SessionActionAllowed
 	if candidate.TargetReady {
 		response.Ready = true
 		response.TargetNodeID = target
 		response.Reasons = []string{}
 	} else {
 		response.Reasons = dedupeReasons(candidate.Reasons)
+		response.TargetNodeID = ""
 	}
 	response.Candidates = []Candidate{candidate}
 	return response, nil

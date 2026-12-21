@@ -13,7 +13,11 @@ import (
 	"time"
 )
 
-const testToken = "test-route-token"
+const (
+	testRouteToken = "route-token-1"
+	testNodeAToken = "node-a-token-1"
+	testNodeBToken = "node-b-token-1"
+)
 
 type waitNotifyingReadiness struct {
 	*MemoryReadiness
@@ -26,14 +30,19 @@ func (store *waitNotifyingReadiness) Wait(ctx context.Context, timeout time.Dura
 	return store.MemoryReadiness.Wait(ctx, timeout)
 }
 
+func testNodeTokens() map[string]string {
+	return map[string]string{"node-a": testNodeAToken, "node-b": testNodeBToken}
+}
+
 func newHTTPTestServer(t *testing.T, withReadiness bool) (*httptest.Server, *waitNotifyingReadiness) {
 	t.Helper()
 	readiness := &waitNotifyingReadiness{MemoryReadiness: NewMemoryReadiness(), waitStarted: make(chan struct{})}
 	if withReadiness {
-		readiness.Report("node-b", baseReport(), time.Now())
+		readiness.Report("node-b", baseReadinessReport(), time.Now())
 	}
-	engine := NewEngine(basePlacements(), fakePlayerData{testUUID: baseQuery()}, readiness)
-	handler, err := NewHTTPHandler(engine, readiness, testToken, 2*time.Second)
+	now := time.Now()
+	engine := NewEngine(fakePlacementSource{view: baseView(now)}, fakePlayerData{testUUID: baseQuery()}, readiness)
+	handler, err := NewHTTPHandler(engine, readiness, testRouteToken, testNodeTokens(), 2*time.Second)
 	if err != nil {
 		t.Fatalf("NewHTTPHandler: %v", err)
 	}
@@ -64,7 +73,16 @@ func doRequest(t *testing.T, server *httptest.Server, method, path, token, body 
 	return response, payload
 }
 
-func TestHTTPAuthAndHealth(t *testing.T) {
+func readinessJSON(t *testing.T, report ReadinessReport) string {
+	t.Helper()
+	payload, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("marshal readiness: %v", err)
+	}
+	return string(payload)
+}
+
+func TestHTTPAuthPerNodeAndHealth(t *testing.T) {
 	server, _ := newHTTPTestServer(t, true)
 	defer server.Close()
 	response, _ := doRequest(t, server, http.MethodGet, "/v1/healthz", "", "")
@@ -75,7 +93,12 @@ func TestHTTPAuthAndHealth(t *testing.T) {
 	if response.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unauthorized route status = %d", response.StatusCode)
 	}
-	response, payload := doRequest(t, server, http.MethodGet, "/v1/routes/"+testUUID+"?exclude_node=node-a", testToken, "")
+	// A readiness node token must not authorize route reads.
+	response, _ = doRequest(t, server, http.MethodGet, "/v1/routes/"+testUUID, testNodeBToken, "")
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("node token on route status = %d", response.StatusCode)
+	}
+	response, payload := doRequest(t, server, http.MethodGet, "/v1/routes/"+testUUID+"?exclude_node=node-a", testRouteToken, "")
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("authorized route status = %d body=%s", response.StatusCode, payload)
 	}
@@ -86,12 +109,31 @@ func TestHTTPAuthAndHealth(t *testing.T) {
 	if err := json.Unmarshal(payload, &route); err != nil {
 		t.Fatalf("decode route: %v", err)
 	}
-	if !route.Ready || route.TargetNodeID != "node-b" {
+	if route.SchemaVersion != 2 || !route.Ready || route.TargetNodeID != "node-b" {
 		t.Fatalf("unexpected route: %+v", route)
 	}
-	response, _ = doRequest(t, server, http.MethodPost, "/v1/readiness/node-b", "", `{}`)
+	body := readinessJSON(t, baseReadinessReport())
+	// Route token must not authorize readiness writes.
+	response, _ = doRequest(t, server, http.MethodPost, "/v1/readiness/node-b", testRouteToken, body)
 	if response.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unauthorized readiness status = %d", response.StatusCode)
+		t.Fatalf("route token on readiness status = %d", response.StatusCode)
+	}
+	// Node-a credential must not write node-b readiness.
+	response, _ = doRequest(t, server, http.MethodPost, "/v1/readiness/node-b", testNodeAToken, body)
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("node-a token on node-b status = %d", response.StatusCode)
+	}
+	response, _ = doRequest(t, server, http.MethodPost, "/v1/readiness/node-b", "", body)
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing readiness token status = %d", response.StatusCode)
+	}
+	response, payload = doRequest(t, server, http.MethodPost, "/v1/readiness/node-b", testNodeBToken, body)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("node-b readiness status = %d body=%s", response.StatusCode, payload)
+	}
+	var ack ReadinessAck
+	if err := json.Unmarshal(payload, &ack); err != nil || ack.SchemaVersion != 2 || ack.NodeID != "node-b" {
+		t.Fatalf("unexpected ack: %s err=%v", payload, err)
 	}
 }
 
@@ -106,7 +148,7 @@ func TestHTTPReadinessWaitWakesOnReport(t *testing.T) {
 	resultCh := make(chan result, 1)
 	go func() {
 		request, _ := http.NewRequest(http.MethodGet, server.URL+"/v1/routes/"+testUUID+"?exclude_node=node-a&wait_ms=2000", nil)
-		request.Header.Set("Authorization", "Bearer "+testToken)
+		request.Header.Set("Authorization", "Bearer "+testRouteToken)
 		response, err := http.DefaultClient.Do(request)
 		if err != nil {
 			resultCh <- result{err: err}
@@ -122,15 +164,10 @@ func TestHTTPReadinessWaitWakesOnReport(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("long-poll request did not enter readiness wait")
 	}
-	report := baseReport()
-	payload, _ := json.Marshal(report)
-	response, body := doRequest(t, server, http.MethodPost, "/v1/readiness/node-b", testToken, string(payload))
+	body := readinessJSON(t, baseReadinessReport())
+	response, payload := doRequest(t, server, http.MethodPost, "/v1/readiness/node-b", testNodeBToken, body)
 	if response.StatusCode != http.StatusOK {
-		t.Fatalf("readiness post status = %d body=%s", response.StatusCode, body)
-	}
-	var ack ReadinessAck
-	if err := json.Unmarshal(body, &ack); err != nil || ack.NodeID != "node-b" || ack.StaleMillis != 15000 {
-		t.Fatalf("unexpected readiness ack: %s err=%v", body, err)
+		t.Fatalf("readiness post status = %d body=%s", response.StatusCode, payload)
 	}
 	select {
 	case got := <-resultCh:
@@ -142,11 +179,62 @@ func TestHTTPReadinessWaitWakesOnReport(t *testing.T) {
 	}
 }
 
+func TestHTTPMalformedAuthenticatedReadinessInvalidatesPreviousReady(t *testing.T) {
+	server, _ := newHTTPTestServer(t, true)
+	defer server.Close()
+	// Initially ready from the valid report.
+	response, payload := doRequest(t, server, http.MethodGet, "/v1/routes/"+testUUID+"?exclude_node=node-a", testRouteToken, "")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("initial route status = %d", response.StatusCode)
+	}
+	var route RouteResponse
+	if err := json.Unmarshal(payload, &route); err != nil || !route.Ready {
+		t.Fatalf("expected initially ready route: %s err=%v", payload, err)
+	}
+	// A malformed authenticated report must invalidate the old ready state.
+	response, _ = doRequest(t, server, http.MethodPost, "/v1/readiness/node-b", testNodeBToken, "{}")
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed readiness status = %d", response.StatusCode)
+	}
+	route = RouteResponse{}
+	_, payload = doRequest(t, server, http.MethodGet, "/v1/routes/"+testUUID+"?exclude_node=node-a", testRouteToken, "")
+	if err := json.Unmarshal(payload, &route); err != nil {
+		t.Fatalf("decode route after invalidation: %v", err)
+	}
+	if route.Ready || !containsReason(route.Reasons, "readiness_missing") {
+		t.Fatalf("malformed report left stale ready state: %+v", route)
+	}
+	// Missing standby_enabled is enough to reject and stay unready.
+	report := baseReadinessReport()
+	report.StandbyEnabled = nil
+	response, _ = doRequest(t, server, http.MethodPost, "/v1/readiness/node-b", testNodeBToken, readinessJSON(t, report))
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing standby_enabled status = %d", response.StatusCode)
+	}
+	_, payload = doRequest(t, server, http.MethodGet, "/v1/routes/"+testUUID+"?exclude_node=node-a", testRouteToken, "")
+	route = RouteResponse{}
+	_ = json.Unmarshal(payload, &route)
+	if route.Ready {
+		t.Fatalf("missing standby_enabled must fail closed: %+v", route)
+	}
+	// A fresh valid report restores readiness.
+	response, _ = doRequest(t, server, http.MethodPost, "/v1/readiness/node-b", testNodeBToken, readinessJSON(t, baseReadinessReport()))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("valid report status = %d", response.StatusCode)
+	}
+	_, payload = doRequest(t, server, http.MethodGet, "/v1/routes/"+testUUID+"?exclude_node=node-a", testRouteToken, "")
+	route = RouteResponse{}
+	_ = json.Unmarshal(payload, &route)
+	if !route.Ready {
+		t.Fatalf("valid report should restore readiness: %+v", route)
+	}
+}
+
 func TestHTTPReadinessWaitTimesOutUnready(t *testing.T) {
 	server, _ := newHTTPTestServer(t, false)
 	defer server.Close()
 	started := time.Now()
-	response, payload := doRequest(t, server, http.MethodGet, "/v1/routes/"+testUUID+"?exclude_node=node-a&wait_ms=120", testToken, "")
+	response, payload := doRequest(t, server, http.MethodGet, "/v1/routes/"+testUUID+"?exclude_node=node-a&wait_ms=120", testRouteToken, "")
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", response.StatusCode)
 	}
@@ -165,33 +253,33 @@ func TestHTTPReadinessWaitTimesOutUnready(t *testing.T) {
 func TestHTTPValidationErrors(t *testing.T) {
 	server, _ := newHTTPTestServer(t, true)
 	defer server.Close()
+	validReport := readinessJSON(t, baseReadinessReport())
+	unknownField := strings.Replace(validReport, "{", "{\"unknown\":1,", 1)
 	cases := []struct {
 		name   string
 		method string
 		path   string
+		token  string
 		body   string
 		status int
 	}{
-		{"bad-uuid", http.MethodGet, "/v1/routes/not-a-uuid", "", http.StatusBadRequest},
-		{"bad-exclude", http.MethodGet, "/v1/routes/" + testUUID + "?exclude_node=bad%20node", "", http.StatusBadRequest},
-		{"bad-wait", http.MethodGet, "/v1/routes/" + testUUID + "?wait_ms=99999", "", http.StatusBadRequest},
-		{"route-method", http.MethodPost, "/v1/routes/" + testUUID, "", http.StatusMethodNotAllowed},
-		{"route-extra-slash", http.MethodGet, "/v1/routes/" + testUUID + "/x", "", http.StatusNotFound},
-		{"readiness-node", http.MethodPost, "/v1/readiness/bad%20node", "{}", http.StatusBadRequest},
-		{"readiness-method", http.MethodGet, "/v1/readiness/node-b", "", http.StatusMethodNotAllowed},
-		{"readiness-json", http.MethodPost, "/v1/readiness/node-b", "{bad", http.StatusBadRequest},
-		{"readiness-unknown-field", http.MethodPost, "/v1/readiness/node-b", `{"active":true,"unknown":1}`, http.StatusBadRequest},
-		{"readiness-two-values", http.MethodPost, "/v1/readiness/node-b", `{} {}`, http.StatusBadRequest},
-		{"readiness-stale-range", http.MethodPost, "/v1/readiness/node-b", `{"stale_ms":10}`, http.StatusBadRequest},
-		{"unknown-path", http.MethodGet, "/v1/nope", "", http.StatusNotFound},
+		{"bad-uuid", http.MethodGet, "/v1/routes/not-a-uuid", testRouteToken, "", http.StatusBadRequest},
+		{"bad-exclude", http.MethodGet, "/v1/routes/" + testUUID + "?exclude_node=bad%20node", testRouteToken, "", http.StatusBadRequest},
+		{"bad-wait", http.MethodGet, "/v1/routes/" + testUUID + "?wait_ms=99999", testRouteToken, "", http.StatusBadRequest},
+		{"route-method", http.MethodPost, "/v1/routes/" + testUUID, testRouteToken, "", http.StatusMethodNotAllowed},
+		{"route-extra-slash", http.MethodGet, "/v1/routes/" + testUUID + "/x", testRouteToken, "", http.StatusNotFound},
+		{"readiness-node", http.MethodPost, "/v1/readiness/bad%20node", testNodeBToken, validReport, http.StatusBadRequest},
+		{"readiness-method", http.MethodGet, "/v1/readiness/node-b", testNodeBToken, "", http.StatusMethodNotAllowed},
+		{"readiness-json", http.MethodPost, "/v1/readiness/node-b", testNodeBToken, "{bad", http.StatusBadRequest},
+		{"readiness-unknown-field", http.MethodPost, "/v1/readiness/node-b", testNodeBToken, unknownField, http.StatusBadRequest},
+		{"readiness-two-values", http.MethodPost, "/v1/readiness/node-b", testNodeBToken, validReport + " {}", http.StatusBadRequest},
+		{"readiness-stale-range", http.MethodPost, "/v1/readiness/node-b", testNodeBToken, strings.Replace(validReport, "\"stale_ms\":15000", "\"stale_ms\":10", 1), http.StatusBadRequest},
+		{"readiness-schema", http.MethodPost, "/v1/readiness/node-b", testNodeBToken, strings.Replace(validReport, "\"schema_version\":2", "\"schema_version\":1", 1), http.StatusBadRequest},
+		{"unknown-path", http.MethodGet, "/v1/nope", testRouteToken, "", http.StatusNotFound},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			body := testCase.body
-			if body == `{"active":true,"unknown":1}` || testCase.name == "readiness-two-values" {
-				// body already set; keep explicit strings out of the table for readability
-			}
-			response, payload := doRequest(t, server, testCase.method, testCase.path, testToken, body)
+			response, payload := doRequest(t, server, testCase.method, testCase.path, testCase.token, testCase.body)
 			if response.StatusCode != testCase.status {
 				t.Fatalf("status = %d, want %d, body=%s", response.StatusCode, testCase.status, payload)
 			}
@@ -203,15 +291,24 @@ func TestHTTPRejectsOversizedReadinessBody(t *testing.T) {
 	server, _ := newHTTPTestServer(t, true)
 	defer server.Close()
 	oversized := bytes.Repeat([]byte("a"), (1<<20)+10)
-	response, _ := doRequest(t, server, http.MethodPost, "/v1/readiness/node-b", testToken, string(oversized))
+	response, _ := doRequest(t, server, http.MethodPost, "/v1/readiness/node-b", testNodeBToken, string(oversized))
 	if response.StatusCode != http.StatusBadRequest && response.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized body status = %d", response.StatusCode)
 	}
 }
 
-func TestHTTPHandlerRequiresToken(t *testing.T) {
-	engine := NewEngine(basePlacements(), fakePlayerData{testUUID: baseQuery()}, NewMemoryReadiness())
-	if _, err := NewHTTPHandler(engine, NewMemoryReadiness(), "", time.Second); err == nil {
-		t.Fatal("expected empty token to be rejected")
+func TestHTTPHandlerRequiresRouteAndNodeTokens(t *testing.T) {
+	engine := NewEngine(fakePlacementSource{view: baseView(time.Now())}, fakePlayerData{testUUID: baseQuery()}, NewMemoryReadiness())
+	if _, err := NewHTTPHandler(engine, NewMemoryReadiness(), "", testNodeTokens(), time.Second); err == nil {
+		t.Fatal("expected empty route token to be rejected")
+	}
+	if _, err := NewHTTPHandler(engine, NewMemoryReadiness(), testRouteToken, nil, time.Second); err == nil {
+		t.Fatal("expected missing node tokens to be rejected")
+	}
+	if _, err := NewHTTPHandler(engine, NewMemoryReadiness(), testRouteToken, map[string]string{"bad node": "x"}, time.Second); err == nil {
+		t.Fatal("expected invalid node id to be rejected")
+	}
+	if _, err := NewHTTPHandler(engine, NewMemoryReadiness(), testRouteToken, map[string]string{"node-b": " "}, time.Second); err == nil {
+		t.Fatal("expected empty node token to be rejected")
 	}
 }

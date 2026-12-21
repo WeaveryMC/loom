@@ -12,11 +12,12 @@ import (
 	"github.com/google/uuid"
 )
 
-var nodeIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+var nodeIDPattern = regexp.MustCompile("^[A-Za-z0-9_.-]{1,64}$")
 
 // ErrInvalidReadinessReport means a readiness projection is malformed and was
-// not accepted. Unknown/missing checks are represented by false booleans and
-// are evaluated fail-closed by the route engine.
+// not accepted. The HTTP handler invalidates the node's prior projection when
+// this happens so a malformed report can never leave an older ready report in
+// effect.
 var ErrInvalidReadinessReport = errors.New("invalid readiness report")
 
 type readinessEntry struct {
@@ -38,18 +39,58 @@ func NewMemoryReadiness() *MemoryReadiness {
 	return &MemoryReadiness{entries: make(map[string]readinessEntry), wait: make(chan struct{})}
 }
 
-// NormalizeReadinessReport validates a report and fills the default stale
-// window. It does not validate whether the reporter is authorized to report
-// for nodeID; the HTTP layer authenticates the control channel.
+// NormalizeReadinessReport validates a schema-version-2 report and enforces
+// explicit presence of security/readiness fields. It does not decide whether
+// the node is ready (for example a valid standby 'waiting' report is stored and
+// evaluated fail-closed by the engine). It does not validate reporter identity;
+// the HTTP layer binds each readiness POST to a per-node credential.
 func NormalizeReadinessReport(nodeID string, report *ReadinessReport) error {
 	if !nodeIDPattern.MatchString(nodeID) {
 		return fmt.Errorf("%w: invalid node id %q", ErrInvalidReadinessReport, nodeID)
 	}
-	if report.StaleMillis == 0 {
-		report.StaleMillis = DefaultStaleMillis
+	if report.SchemaVersion != ReadinessSchemaVersion {
+		return fmt.Errorf("%w: unsupported schema_version %d (want %d)", ErrInvalidReadinessReport,
+			report.SchemaVersion, ReadinessSchemaVersion)
+	}
+	required := []struct {
+		name  string
+		value *bool
+	}{
+		{"active", report.Active},
+		{"standby_enabled", report.StandbyEnabled},
+		{"healthy", report.Healthy},
+		{"server_ready", report.ServerReady},
+		{"gameplay_admission_done", report.GameplayAdmissionDone},
+		{"worldstore_online_ready", report.WorldStoreOnlineReady},
+		{"world_data_ready", report.WorldDataReady},
+	}
+	for _, field := range required {
+		if field.value == nil {
+			return fmt.Errorf("%w: missing required field %s", ErrInvalidReadinessReport, field.name)
+		}
 	}
 	if report.StaleMillis < MinStaleMillis || report.StaleMillis > MaxStaleMillis {
-		return fmt.Errorf("%w: stale_ms must be %d..%d", ErrInvalidReadinessReport, MinStaleMillis, MaxStaleMillis)
+		return fmt.Errorf("%w: stale_ms must be %d..%d (explicitly required)", ErrInvalidReadinessReport,
+			MinStaleMillis, MaxStaleMillis)
+	}
+	if *report.StandbyEnabled {
+		if report.StandbyActivated == nil {
+			return fmt.Errorf("%w: missing required field standby_activated for standby-enabled node",
+				ErrInvalidReadinessReport)
+		}
+		switch report.StandbyState {
+		case StandbyStateWaiting, StandbyStateActivated, StandbyStateReady, StandbyStateFailed:
+		default:
+			return fmt.Errorf("%w: invalid standby_state %q", ErrInvalidReadinessReport, report.StandbyState)
+		}
+	} else {
+		if report.StandbyActivated != nil && *report.StandbyActivated {
+			return fmt.Errorf("%w: standby_activated=true requires standby_enabled=true", ErrInvalidReadinessReport)
+		}
+		if report.StandbyState != "" && report.StandbyState != "none" {
+			return fmt.Errorf("%w: standby_state %q requires standby_enabled=true", ErrInvalidReadinessReport,
+				report.StandbyState)
+		}
 	}
 	seen := make(map[string]struct{}, len(report.Regions))
 	for index := range report.Regions {
@@ -72,12 +113,27 @@ func (store *MemoryReadiness) Report(nodeID string, report ReadinessReport, obse
 	defer store.mu.Unlock()
 	report.Regions = append([]RegionReadiness(nil), report.Regions...)
 	store.entries[nodeID] = readinessEntry{report: report, observedAt: observedAt}
+	store.wakeLocked()
+}
+
+// Invalidate removes a node's projection and wakes waiters. It is used when an
+// authenticated node sends a malformed report (fail closed) and by tests.
+func (store *MemoryReadiness) Invalidate(nodeID string) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	delete(store.entries, nodeID)
+	store.wakeLocked()
+}
+
+func (store *MemoryReadiness) wakeLocked() {
 	close(store.wait)
 	store.wait = make(chan struct{})
 }
 
-// Snapshot returns the latest projection for nodeID. A missing or expired
-// report is still returned with found=false; callers must treat it as unready.
+// Snapshot returns the latest stored projection for nodeID. A missing report
+// returns found=false. An expired report is still returned with found=true;
+// the route engine computes freshness against report.StaleMillis and fails
+// closed when it is stale.
 func (store *MemoryReadiness) Snapshot(nodeID string, now time.Time) (ReadinessReport, time.Time, bool) {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
