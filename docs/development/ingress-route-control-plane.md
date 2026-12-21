@@ -15,7 +15,7 @@ The keeper needs a fail-closed answer to two questions:
     loom-ingress-route --GET /v1/players/{uuid} (read token)--> authority player/session read projection
 
 - The route service has no authority lease or player-session write path. It does not open coordinator metadata or player-session bbolt files.
-- Readiness is POSTed by each node using its own credential; there is no shared write token. Tokens are loaded from mode-0600 files and never logged.
+- Readiness is POSTed by each node using its own credential; there is no shared write token. Tokens are loaded from mode-0600 files and never logged. Route, per-node readiness, placement-read and player-read tokens must be pairwise distinct; the HTTP handler and CLI startup reject duplicate credentials.
 - Production must run the control plane on a private/TLS network with authenticated identities; the default listen address is loopback and non-loopback requires an explicit opt-in.
 - Extra footprints are not tick/WorldStore domains and can never make a player Region target-ready. A player Region only in an extra footprint is rejected.
 
@@ -111,7 +111,7 @@ Semantics (fail-closed):
 - The player's Region must belong to exactly one unit main 3x3 footprint. No main match -> main_footprint_missing; only in an extra footprint -> player_region_in_extra_footprint + main_footprint_missing; multiple matches -> main_footprint_ambiguous.
 - All nine main footprint placements must exist, have the same valid owner (main_footprint_owner_mismatch otherwise), and be state active. planned and draining are NOT serving-ready (placement_planned / placement_draining / main_footprint_not_active). planned is coordinator-intended ownership, not serving authority.
 - target_ready requires all nine regions to have readiness entries with region_ready + world_data_ready + worldstore_ready, placement_generation EXACTLY equal to that Region's current placement generation, lease_epoch > 0, and the target report's per-node checks to pass. Missing any footprint Region -> region_readiness_missing and ready=false.
-- Node/report checks: fresh report; healthy; active; standby semantics below; server_ready; gameplay_admission_done; worldstore_online_ready; world_data_ready. Missing required report fields are invalid (HTTP 400) and invalidate the node's previous projection.
+- Node/report checks: fresh report; complete schema-v2 shape; healthy; active; standby semantics below; server_ready; gameplay_admission_done; worldstore_online_ready; world_data_ready. Missing required report fields are invalid at HTTP (400) and invalidate the node's previous projection. The engine also revalidates schema_version, required fields, standby combinations and Region shape on every read (readiness_complete=false + readiness_invalid/readiness_incomplete/readiness_schema_mismatch), so a ReadinessStore that bypasses HTTP can never fail open on a missing standby field or old schema.
 - standby_enabled=false: normal active node (standby_activated must be absent/false; standby_state empty or none).
 - standby_enabled=true: standby_state must be waiting|activated|ready|failed; standby_activated required. target_ready requires standby_state=ready AND standby_activated=true AND active=true. Reasons distinguish standby_waiting / standby_activated_not_ready / standby_not_activated / standby_failed. A pre-started or activated-but-not-READY standby is never ready.
 - target is the common main-footprint owner; exclude_node makes that node not ready (target_is_excluded_node) while placement is still on the failed owner.
@@ -161,7 +161,7 @@ The route service no longer opens coordinator metadata or player-session bbolt f
 - --player-projection-url + --player-token-file: authority read-only player/session projection.
 - --route-token-file: read-only route bearer token.
 - --node-tokens-file: JSON map node_id -> per-node readiness token (mode 0600).
-- --listen defaults to 127.0.0.1:8091; non-loopback requires --allow-non-loopback. Tokens come only from files, never argv/logs.
+- --listen defaults to 127.0.0.1:8091; non-loopback requires --allow-non-loopback. Tokens come only from files, never argv/logs. Startup rejects route/node/placement/player token reuse; the handler enforces route/node uniqueness independently.
 
 Player projection contract: GET {base}/v1/players/{player_uuid}, bearer read token. It mirrors authority Query/QueryPlayerData and returns metadata without snapshot bytes:
 
@@ -174,11 +174,12 @@ Player projection contract: GET {base}/v1/players/{player_uuid}, bearer read tok
              "session_epoch": 1, "snapshot_checksum": "64-hex", "snapshot_size": 24,
              "region_world": "minecraft:overworld", "region_x": 100, "region_z": 100},
   "session": {"present": true, "owner_node_id": "node-a", "session_epoch": 1, "state": "ACTIVE"},
-  "observed_at_ms": 1797875324000
+  "observed_at_ms": 1797875324000,
+  "stale_ms": 15000
 }
 ~~~
 
-404 or found=false maps to player_data_missing. Missing record when found=true, wrong player_uuid/schema, or incomplete session fails closed. The production authority bridge/adapter is not part of this prototype; runtime should expose this read-only identity via the authority's authenticated ingress RPC/projection (not JVM loopback sidecar gRPC). The route service's PlayerDataReader interface is the adapter boundary.
+observed_at_ms and stale_ms are required; stale_ms must be 1000..3600000. Missing fields, a future observed_at_ms (beyond 5s skew), or age > stale_ms fail closed (HTTP 503 at the route service; ErrPlayerProjectionStale for a stale projection). A fresh 404 or found=false maps to player_data_missing. Missing record when found=true, wrong player_uuid/schema, or incomplete session fails closed. The production authority bridge/adapter is not part of this prototype; runtime should expose this read-only identity via the authority's authenticated ingress RPC/projection (not JVM loopback sidecar gRPC). The route service's PlayerDataReader interface is the adapter boundary.
 
 ## Alignment with t21/t33 and remaining production work
 

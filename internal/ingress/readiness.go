@@ -39,15 +39,12 @@ func NewMemoryReadiness() *MemoryReadiness {
 	return &MemoryReadiness{entries: make(map[string]readinessEntry), wait: make(chan struct{})}
 }
 
-// NormalizeReadinessReport validates a schema-version-2 report and enforces
-// explicit presence of security/readiness fields. It does not decide whether
-// the node is ready (for example a valid standby 'waiting' report is stored and
-// evaluated fail-closed by the engine). It does not validate reporter identity;
-// the HTTP layer binds each readiness POST to a per-node credential.
-func NormalizeReadinessReport(nodeID string, report *ReadinessReport) error {
-	if !nodeIDPattern.MatchString(nodeID) {
-		return fmt.Errorf("%w: invalid node id %q", ErrInvalidReadinessReport, nodeID)
-	}
+// ValidateReadinessReport validates schema, explicit field presence and
+// standby/Region invariants without binding a reporter identity. The route
+// engine also calls it so a ReadinessStore that bypasses HTTP normalisation
+// (for example an in-process store) still cannot fail open on a missing field
+// or an old schema. Staleness is evaluated separately by the engine.
+func ValidateReadinessReport(report ReadinessReport) error {
 	if report.SchemaVersion != ReadinessSchemaVersion {
 		return fmt.Errorf("%w: unsupported schema_version %d (want %d)", ErrInvalidReadinessReport,
 			report.SchemaVersion, ReadinessSchemaVersion)
@@ -105,6 +102,24 @@ func NormalizeReadinessReport(nodeID string, report *ReadinessReport) error {
 		seen[key] = struct{}{}
 	}
 	return nil
+}
+
+func readinessRequiredFieldsPresent(report ReadinessReport) bool {
+	return report.Active != nil && report.StandbyEnabled != nil && report.Healthy != nil &&
+		report.ServerReady != nil && report.GameplayAdmissionDone != nil &&
+		report.WorldStoreOnlineReady != nil && report.WorldDataReady != nil
+}
+
+// NormalizeReadinessReport validates a schema-version-2 report and enforces
+// explicit presence of security/readiness fields. It does not decide whether
+// the node is ready (for example a valid standby waiting report is stored and
+// evaluated fail-closed by the engine). It does not validate reporter identity;
+// the HTTP layer binds each readiness POST to a per-node credential.
+func NormalizeReadinessReport(nodeID string, report *ReadinessReport) error {
+	if !nodeIDPattern.MatchString(nodeID) {
+		return fmt.Errorf("%w: invalid node id %q", ErrInvalidReadinessReport, nodeID)
+	}
+	return ValidateReadinessReport(*report)
 }
 
 // Report stores a readiness projection and wakes waiters.

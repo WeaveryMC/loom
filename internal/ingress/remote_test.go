@@ -65,7 +65,8 @@ func TestHTTPPlacementSourceRejectsStaleView(t *testing.T) {
 
 func playerProjectionJSON(playerUUID string, found bool) map[string]any {
 	query := baseQuery()
-	payload := map[string]any{"schema_version": 1, "player_uuid": playerUUID, "found": found, "observed_at_ms": time.Now().UnixMilli()}
+	payload := map[string]any{"schema_version": 1, "player_uuid": playerUUID, "found": found,
+		"observed_at_ms": time.Now().UnixMilli(), "stale_ms": 15000}
 	if !found {
 		return payload
 	}
@@ -141,5 +142,53 @@ func TestHTTPPlayerDataReaderRejectsSchemaAndUUIDMismatch(t *testing.T) {
 				t.Fatalf("expected %s mismatch to fail", name)
 			}
 		})
+	}
+}
+
+func TestHTTPPlayerDataReaderRejectsStaleFutureAndMissingFreshness(t *testing.T) {
+	cases := []struct {
+		name      string
+		mutate    func(map[string]any)
+		wantStale bool
+	}{
+		{"stale", func(payload map[string]any) {
+			payload["observed_at_ms"] = time.Now().Add(-20 * time.Second).UnixMilli()
+		}, true},
+		{"future", func(payload map[string]any) {
+			payload["observed_at_ms"] = time.Now().Add(60 * time.Second).UnixMilli()
+		}, false},
+		{"missing-observed-at", func(payload map[string]any) { delete(payload, "observed_at_ms") }, false},
+		{"missing-stale-ms", func(payload map[string]any) { delete(payload, "stale_ms") }, false},
+		{"invalid-stale-range", func(payload map[string]any) { payload["stale_ms"] = 10 }, false},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			payload := playerProjectionJSON(testUUID, true)
+			testCase.mutate(payload)
+			server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+				_ = json.NewEncoder(response).Encode(payload)
+			}))
+			defer server.Close()
+			reader, _ := NewHTTPPlayerDataReader(server.URL, "token", server.Client())
+			_, err := reader.QueryPlayerData(context.Background(), testUUID)
+			if err == nil {
+				t.Fatalf("expected %s projection to fail closed", testCase.name)
+			}
+			if testCase.wantStale && !errors.Is(err, ErrPlayerProjectionStale) {
+				t.Fatalf("expected ErrPlayerProjectionStale for stale projection, got %v", err)
+			}
+		})
+	}
+}
+
+func TestHTTPPlayerDataReaderFreshNotFoundStillFailsClosedAsNotFound(t *testing.T) {
+	payload := playerProjectionJSON(testUUID, false)
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		_ = json.NewEncoder(response).Encode(payload)
+	}))
+	defer server.Close()
+	reader, _ := NewHTTPPlayerDataReader(server.URL, "token", server.Client())
+	if _, err := reader.QueryPlayerData(context.Background(), testUUID); !errors.Is(err, session.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for fresh found=false projection, got %v", err)
 	}
 }

@@ -99,3 +99,20 @@ func TestLoadTokenFilesRequirePrivatePermissions(t *testing.T) {
 		t.Fatal("expected group-readable node tokens file to be rejected")
 	}
 }
+
+func TestValidateCredentialSeparationAcrossStartupTokens(t *testing.T) {
+	nodes := map[string]string{"node-a": "node-a-token", "node-b": "node-b-token"}
+	if err := validateCredentialSeparation("route-token", nodes, "placement-token", "player-token"); err != nil {
+		t.Fatalf("valid startup credentials rejected: %v", err)
+	}
+	if err := validateCredentialSeparation("route-token", nodes, "route-token", "player-token"); err == nil {
+		t.Fatal("expected placement token reused as route token to be rejected")
+	}
+	if err := validateCredentialSeparation("route-token", nodes, "placement-token", "node-a-token"); err == nil {
+		t.Fatal("expected player token reused as node token to be rejected")
+	}
+	duplicateNodes := map[string]string{"node-a": "shared", "node-b": "shared"}
+	if err := validateCredentialSeparation("route-token", duplicateNodes, "placement-token", "player-token"); err == nil {
+		t.Fatal("expected duplicate node tokens to be rejected")
+	}
+}

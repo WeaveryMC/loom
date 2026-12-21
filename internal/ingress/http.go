@@ -32,20 +32,11 @@ func NewHTTPHandler(engine *Engine, readiness ReadinessStore, routeToken string,
 	if engine == nil || readiness == nil {
 		return nil, errors.New("route handler requires engine and readiness store")
 	}
-	if strings.TrimSpace(routeToken) == "" {
-		return nil, errors.New("route handler requires a non-empty route token")
-	}
-	if len(nodeTokens) == 0 {
-		return nil, errors.New("route handler requires at least one per-node readiness token")
+	if err := ValidateTokenSeparation(routeToken, nodeTokens); err != nil {
+		return nil, err
 	}
 	tokens := make(map[string]string, len(nodeTokens))
 	for nodeID, token := range nodeTokens {
-		if !IsNodeID(nodeID) {
-			return nil, errors.New("route handler has an invalid readiness node id")
-		}
-		if strings.TrimSpace(token) == "" {
-			return nil, errors.New("route handler has an empty readiness token")
-		}
 		tokens[nodeID] = token
 	}
 	if maxWait <= 0 {

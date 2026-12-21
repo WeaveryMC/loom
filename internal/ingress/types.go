@@ -189,6 +189,7 @@ type RouteChecks struct {
 	RegionWorldDataReady      bool `json:"region_world_data_ready"`
 	RegionWorldStoreReady     bool `json:"region_worldstore_ready"`
 	ReadinessFresh            bool `json:"readiness_fresh"`
+	ReadinessComplete         bool `json:"readiness_complete"`
 	PlayerDataAvailable       bool `json:"player_data_available"`
 	SessionActionAllowed      bool `json:"session_action_allowed"`
 }

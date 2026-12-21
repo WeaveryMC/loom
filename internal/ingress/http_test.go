@@ -312,3 +312,48 @@ func TestHTTPHandlerRequiresRouteAndNodeTokens(t *testing.T) {
 		t.Fatal("expected empty node token to be rejected")
 	}
 }
+
+func TestValidateTokenSeparation(t *testing.T) {
+	valid := map[string]string{"node-a": "node-a-token", "node-b": "node-b-token"}
+	if err := ValidateTokenSeparation("route-token", valid, "placement-token", "player-token"); err != nil {
+		t.Fatalf("valid token separation rejected: %v", err)
+	}
+	cases := []struct {
+		name  string
+		route string
+		nodes map[string]string
+		other []string
+	}{
+		{"duplicate-node-tokens", "route", map[string]string{"node-a": "dup", "node-b": "dup"}, nil},
+		{"route-equals-node", "node-a-token", map[string]string{"node-a": "node-a-token"}, nil},
+		{"other-equals-route", "route-token", map[string]string{"node-a": "node-a-token"}, []string{"route-token"}},
+		{"other-equals-node", "route-token", map[string]string{"node-a": "node-a-token"}, []string{"node-a-token"}},
+		{"duplicate-others", "route-token", map[string]string{"node-a": "node-a-token"}, []string{"same", "same"}},
+		{"empty-other", "route-token", map[string]string{"node-a": "node-a-token"}, []string{""}},
+		{"empty-route", "", map[string]string{"node-a": "node-a-token"}, nil},
+		{"no-nodes", "route-token", nil, nil},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if err := ValidateTokenSeparation(testCase.route, testCase.nodes, testCase.other...); err == nil {
+				t.Fatalf("expected %s to be rejected", testCase.name)
+			}
+		})
+	}
+}
+
+func TestHTTPHandlerRejectsDuplicateCredentials(t *testing.T) {
+	engine := NewEngine(fakePlacementSource{view: baseView(time.Now())}, fakePlayerData{testUUID: baseQuery()}, NewMemoryReadiness())
+	if _, err := NewHTTPHandler(engine, NewMemoryReadiness(), testRouteToken,
+		map[string]string{"node-a": "shared", "node-b": "shared"}, time.Second); err == nil {
+		t.Fatal("expected duplicate per-node tokens to be rejected")
+	}
+	if _, err := NewHTTPHandler(engine, NewMemoryReadiness(), testRouteToken,
+		map[string]string{"node-a": testRouteToken}, time.Second); err == nil {
+		t.Fatal("expected route token reused as a node token to be rejected")
+	}
+	if _, err := NewHTTPHandler(engine, NewMemoryReadiness(), testRouteToken,
+		map[string]string{"node-a": "node-a-token", "node-b": "node-b-token"}, time.Second); err != nil {
+		t.Fatalf("distinct tokens should be accepted: %v", err)
+	}
+}

@@ -290,10 +290,16 @@ func (engine *Engine) Route(ctx context.Context, playerUUID, excludeNode string)
 			if !fresh {
 				candidate.Reasons = append(candidate.Reasons, "readiness_stale")
 			}
-			if report.Active == nil || report.StandbyEnabled == nil || report.Healthy == nil ||
-				report.ServerReady == nil || report.GameplayAdmissionDone == nil ||
-				report.WorldStoreOnlineReady == nil || report.WorldDataReady == nil {
-				candidate.Reasons = append(candidate.Reasons, "readiness_incomplete")
+			if err := ValidateReadinessReport(report); err != nil {
+				candidate.Reasons = append(candidate.Reasons, "readiness_invalid")
+				if !readinessRequiredFieldsPresent(report) {
+					candidate.Reasons = append(candidate.Reasons, "readiness_incomplete")
+				}
+				if report.SchemaVersion != ReadinessSchemaVersion {
+					candidate.Reasons = append(candidate.Reasons, "readiness_schema_mismatch")
+				}
+			} else {
+				checks.ReadinessComplete = true
 			}
 			healthy := boolValue(report.Healthy)
 			checks.NodeHealthy = healthy
@@ -437,8 +443,8 @@ func (engine *Engine) Route(ctx context.Context, playerUUID, excludeNode string)
 		checks.StandbyReady && checks.ServerReady && checks.GameplayAdmissionDone &&
 		checks.NodeWorldStoreOnlineReady && checks.NodeWorldDataReady && checks.RegionReady &&
 		checks.RegionGenerationMatches && checks.LeaseEpochPresent && checks.RegionWorldDataReady &&
-		checks.RegionWorldStoreReady && checks.ReadinessFresh && checks.PlayerDataAvailable &&
-		checks.SessionActionAllowed
+		checks.RegionWorldStoreReady && checks.ReadinessFresh && checks.ReadinessComplete &&
+		checks.PlayerDataAvailable && checks.SessionActionAllowed
 	if candidate.TargetReady {
 		response.Ready = true
 		response.TargetNodeID = target

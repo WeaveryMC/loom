@@ -152,13 +152,48 @@ type playerProjectionRecord struct {
 	RegionZ          int    `json:"region_z"`
 }
 
+var (
+	// ErrInvalidPlayerProjection means the read-only player/session projection is
+	// malformed or missing required freshness metadata.
+	ErrInvalidPlayerProjection = errors.New("invalid player projection")
+	// ErrPlayerProjectionStale means the player/session projection exceeded its
+	// observed_at_ms/stale_ms freshness bound.
+	ErrPlayerProjectionStale = errors.New("player projection is stale")
+)
+
 type playerProjection struct {
 	SchemaVersion    int                     `json:"schema_version"`
 	PlayerUUID       string                  `json:"player_uuid"`
 	Found            bool                    `json:"found"`
 	Record           *playerProjectionRecord `json:"record,omitempty"`
 	Session          *SessionProjection      `json:"session,omitempty"`
-	ObservedAtMillis int64                   `json:"observed_at_ms,omitempty"`
+	ObservedAtMillis int64                   `json:"observed_at_ms"`
+	StaleMillis      int64                   `json:"stale_ms"`
+}
+
+// validatePlayerProjectionFreshness enforces the same fail-closed observed_at /
+// stale_ms contract as the placement view. observed_at_ms and stale_ms are
+// required, future timestamps beyond a small skew are rejected, and an expired
+// projection can never be used to generate ready=true.
+func validatePlayerProjectionFreshness(projection playerProjection, now time.Time) error {
+	if projection.ObservedAtMillis <= 0 {
+		return fmt.Errorf("%w: observed_at_ms is required", ErrInvalidPlayerProjection)
+	}
+	if projection.StaleMillis < MinStaleMillis || projection.StaleMillis > MaxStaleMillis {
+		return fmt.Errorf("%w: stale_ms must be %d..%d", ErrInvalidPlayerProjection, MinStaleMillis, MaxStaleMillis)
+	}
+	observedAt := time.UnixMilli(projection.ObservedAtMillis)
+	if now.Add(5 * time.Second).Before(observedAt) {
+		return fmt.Errorf("%w: observed_at_ms is in the future", ErrInvalidPlayerProjection)
+	}
+	age := now.Sub(observedAt)
+	if age < 0 {
+		age = 0
+	}
+	if age > time.Duration(projection.StaleMillis)*time.Millisecond {
+		return fmt.Errorf("%w: age=%dms stale_ms=%d", ErrPlayerProjectionStale, age.Milliseconds(), projection.StaleMillis)
+	}
+	return nil
 }
 
 // QueryPlayerData performs GET /v1/players/{uuid}. A 404 or found=false maps to
@@ -196,7 +231,10 @@ func (reader *HTTPPlayerDataReader) QueryPlayerData(ctx context.Context, playerU
 		return session.PlayerDataQuery{}, errors.New("player projection returned multiple JSON values")
 	}
 	if projection.SchemaVersion != 1 || projection.PlayerUUID != playerUUID {
-		return session.PlayerDataQuery{}, errors.New("player projection schema/UUID mismatch")
+		return session.PlayerDataQuery{}, fmt.Errorf("%w: schema/UUID mismatch", ErrInvalidPlayerProjection)
+	}
+	if err := validatePlayerProjectionFreshness(projection, time.Now()); err != nil {
+		return session.PlayerDataQuery{}, err
 	}
 	if !projection.Found {
 		return session.PlayerDataQuery{}, session.ErrNotFound

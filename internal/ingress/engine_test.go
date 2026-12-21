@@ -135,8 +135,8 @@ func TestRouteReadyTakeoverWithFullMainFootprint(t *testing.T) {
 		!checks.NodeActive || !checks.StandbyReady || !checks.ServerReady || !checks.GameplayAdmissionDone ||
 		!checks.NodeWorldStoreOnlineReady || !checks.NodeWorldDataReady || !checks.RegionReady ||
 		!checks.RegionGenerationMatches || !checks.LeaseEpochPresent || !checks.RegionWorldDataReady ||
-		!checks.RegionWorldStoreReady || !checks.ReadinessFresh || !checks.PlayerDataAvailable ||
-		!checks.SessionActionAllowed {
+		!checks.RegionWorldStoreReady || !checks.ReadinessFresh || !checks.ReadinessComplete ||
+		!checks.PlayerDataAvailable || !checks.SessionActionAllowed {
 		t.Fatalf("expected all checks true: %+v", checks)
 	}
 }
@@ -401,15 +401,79 @@ func TestRouteMissingDataAndInputValidation(t *testing.T) {
 	}
 }
 
-func TestRouteDisallowsBypassingRequiredReadinessFields(t *testing.T) {
+func TestRouteRejectsIncompleteAndOldSchemaReadiness(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	tests := []struct {
+		name       string
+		mutate     func(*ReadinessReport)
+		wantReason []string
+	}{
+		{"missing-active", func(report *ReadinessReport) { report.Active = nil }, []string{"readiness_invalid", "readiness_incomplete"}},
+		{"missing-standby-enabled", func(report *ReadinessReport) { report.StandbyEnabled = nil }, []string{"readiness_invalid", "readiness_incomplete"}},
+		{"old-schema", func(report *ReadinessReport) { report.SchemaVersion = 1 }, []string{"readiness_invalid", "readiness_schema_mismatch"}},
+		{"invalid-standby-combo", func(report *ReadinessReport) {
+			report.StandbyEnabled = boolPointer(true)
+			report.StandbyState = ""
+			report.StandbyActivated = boolPointer(true)
+		}, []string{"readiness_invalid"}},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			report := baseReadinessReport()
+			testCase.mutate(&report)
+			engine, _ := newTestEngine(now, baseQuery(), &report, baseView(now))
+			response, err := engine.Route(context.Background(), testUUID, "node-a")
+			if err != nil {
+				t.Fatalf("Route: %v", err)
+			}
+			if response.Ready || response.TargetNodeID != "" {
+				t.Fatalf("incomplete/invalid readiness must fail closed: %+v", response)
+			}
+			if response.Candidates[0].Checks.ReadinessComplete {
+				t.Fatalf("ReadinessComplete must be false: %+v", response.Candidates[0].Checks)
+			}
+			for _, reason := range testCase.wantReason {
+				if !containsReason(response.Reasons, reason) {
+					t.Fatalf("expected reason %s in %v", reason, response.Reasons)
+				}
+			}
+		})
+	}
+}
+
+// TestRouteDirectStoreBypassCannotFailOpen exercises the engine's second gate:
+// a ReadinessStore implementation that bypasses NormalizeReadinessReport must
+// still produce ready=false when schema/required fields are incomplete.
+func TestRouteDirectStoreBypassCannotFailOpen(t *testing.T) {
 	now := time.Unix(1700000000, 0)
 	report := baseReadinessReport()
-	report.Active = nil
-	engine, _ := newTestEngine(now, baseQuery(), &report, baseView(now))
-	response, _ := engine.Route(context.Background(), testUUID, "node-a")
-	if response.Ready || !containsReason(response.Reasons, "readiness_incomplete") {
-		t.Fatalf("missing required field must fail closed: %+v", response)
+	report.StandbyEnabled = nil
+	store := &rawReadinessStore{report: report, observedAt: now}
+	engine := NewEngine(fakePlacementSource{view: baseView(now)}, fakePlayerData{testUUID: baseQuery()}, store)
+	engine.Now = func() time.Time { return now }
+	response, err := engine.Route(context.Background(), testUUID, "node-a")
+	if err != nil {
+		t.Fatalf("Route: %v", err)
 	}
+	if response.Ready || response.Candidates[0].Checks.ReadinessComplete {
+		t.Fatalf("direct store missing standby_enabled must fail closed: %+v", response)
+	}
+	if !containsReason(response.Reasons, "readiness_invalid") &&
+		!containsReason(response.Reasons, "readiness_incomplete") {
+		t.Fatalf("expected readiness_invalid/incomplete, got %v", response.Reasons)
+	}
+}
+
+type rawReadinessStore struct {
+	report     ReadinessReport
+	observedAt time.Time
+}
+
+func (store *rawReadinessStore) Report(string, ReadinessReport, time.Time) {}
+func (store *rawReadinessStore) Invalidate(string)                         {}
+func (store *rawReadinessStore) Wait(context.Context, time.Duration) bool  { return false }
+func (store *rawReadinessStore) Snapshot(string, time.Time) (ReadinessReport, time.Time, bool) {
+	return store.report, store.observedAt, true
 }
 
 func containsReason(reasons []string, reason string) bool {

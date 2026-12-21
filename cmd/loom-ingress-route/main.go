@@ -164,6 +164,10 @@ func loadNodeTokens(path string) (map[string]string, error) {
 	return tokens, nil
 }
 
+func validateCredentialSeparation(routeToken string, nodeTokens map[string]string, placementToken, playerToken string) error {
+	return ingress.ValidateTokenSeparation(routeToken, nodeTokens, placementToken, playerToken)
+}
+
 func run(arguments []string) error {
 	options, err := parseOptions(arguments)
 	if err != nil {
@@ -184,6 +188,9 @@ func run(arguments []string) error {
 	playerToken, err := loadTokenFile(options.playerTokenFile)
 	if err != nil {
 		return fmt.Errorf("player token file: %w", err)
+	}
+	if err := validateCredentialSeparation(routeToken, nodeTokens, placementToken, playerToken); err != nil {
+		return fmt.Errorf("credential separation: %w", err)
 	}
 	placementSource, err := ingress.NewHTTPPlacementSource(options.placementURL, placementToken, nil,
 		time.Duration(options.placementRefreshMillis)*time.Millisecond)
