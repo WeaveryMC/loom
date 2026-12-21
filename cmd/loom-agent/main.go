@@ -20,8 +20,11 @@ func main() {
 }
 
 func run(arguments []string) error {
+	if len(arguments) > 0 && arguments[0] == "serve" {
+		return runServe(arguments[1:])
+	}
 	if len(arguments) == 0 || arguments[0] != "plan" {
-		return errors.New("usage: loom-agent plan --config <desired.json> [--current <snapshot.json>] [--at <RFC3339>]")
+		return errors.New("usage: loom-agent plan --config <desired.json> [--current <snapshot.json>] [--at <RFC3339>] | loom-agent serve --identity ... --node-id ... --unit ... --activation-file ... --state-dir ... --coordinator-node-id ... --trust-key ... --coordinator-peer ...")
 	}
 	flags := flag.NewFlagSet("plan", flag.ContinueOnError)
 	configPath := flags.String("config", "", "desired role configuration")
