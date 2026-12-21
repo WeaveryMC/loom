@@ -33,10 +33,10 @@ ready_ms` 从“达到失败门限、决定 failover”起算，不含故障发�
 
 ## standby 激活 token
 
-当 standby 运行 Loom standby JVM（ShreddedPaper 的 `loom.standby-enabled`）时，supervisor 可在 placement 迁移与可选 `start` 命令之后、就绪轮询之前，为 standby 发放激活 token。在 failover 配置的节点项中设置：
+当 standby 运行 Loom standby JVM（ShreddedPaper 的 `loom.standby-enabled`）时，supervisor 可在 placement 迁移与可选 `start` 命令**之前**、就绪轮询之前，为 standby 发放激活 token。在 failover 配置的节点项中设置：
 
 - `activation_file`：本地激活 token 文件路径（临时文件 + fsync + rename + 目录 fsync 原子写入，权限 0600）。token 绑定 `protocol_version=1`、候选 `node_id`/`owner_node_id`、`unit`、迁移后的 unit main/extra footprints 最大 `placement_generation`、随机 `activation_nonce`、`issued_at_ms` 与 `ttl_ms`（配置 `activation_ttl_millis`，默认 30000；校验范围 1000..3600000）。`expected_lease_epoch=0` 表示 epoch 校验仍交给激活后的 authority。
-- token 在 placement 迁移之后、`start` 命令**之前**发布，避免等待 standby 激活门的异步 start 死锁；`start` 命令必须在不等待就绪的情况下返回（预启动 standby 通常无 start）。start 失败或就绪失败时 supervisor 在回滚 placement 之前删除 token；切换成功后未被消费的 token 也会被删除。
+- token 在 placement 迁移之后、`start` 命令**之前**发布，避免等待 standby 激活门的异步 start 死锁；`start` 命令必须在不等待就绪的情况下返回（预启动 standby 通常无 start）。start 失败或就绪失败时 supervisor 在回滚 placement 之前删除 token；切换成功后未被消费的 token 也会被删除。若预启动 standby 已消费 token 而随后的 `start` 命令失败，token 已消耗；authority 仍会在恢复路径强制 placement/epoch，并在 placement 回滚到旧 owner 时 fail-closed。
 - token 只负责打开 standby 激活门；placement/lease 授权仍由激活后的 restore/acquire/ForceHandoff 路径强制。
 
 ## WorldData 锚点前置步骤
