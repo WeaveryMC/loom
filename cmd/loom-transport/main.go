@@ -63,6 +63,66 @@ func (common commonFlags) config() transport.Config {
 	}
 }
 
+type relayOptions struct {
+	config         transport.Config
+	healthInterval time.Duration
+}
+
+// parseRelayOptions parses the relay subcommand flags into a transport config
+// and the relay health log interval. Reservation limits default to the
+// go-libp2p circuit relay v2 values so existing deployments keep their
+// previous admission behaviour until a limit is explicitly raised.
+func parseRelayOptions(arguments []string) (relayOptions, error) {
+	flags := flag.NewFlagSet("relay", flag.ContinueOnError)
+	common := addCommonFlags(flags)
+	var allowedPeers addressFlags
+	flags.Var(&allowedPeers, "allow-peer", "allowed peer node ID; repeat for every authorized peer")
+	duration := flags.Duration("relay-duration", 15*time.Minute, "maximum duration per relayed connection")
+	bytes := flags.Int64("relay-bytes", 64<<20, "maximum bytes per direction per relayed connection")
+	reservations := flags.Int("relay-reservations", 32, "maximum active relay reservations")
+	reservationsPerIP := flags.Int("relay-reservations-per-ip", 8, "maximum active relay reservations per client IP; raise when approved peers share one NAT; 0 uses the default 8")
+	reservationsPerASN := flags.Int("relay-reservations-per-asn", 32, "maximum active relay reservations per client ASN (IPv6 only); 0 uses the default 32")
+	reservationsPerPeer := flags.Int("relay-reservations-per-peer", 1, "maximum reservations per peer; go-libp2p circuit relay v2 keeps at most one reservation per peer, so values above 1 are accepted with a warning but add no capacity")
+	reservationTTL := flags.Duration("relay-reservation-ttl", time.Hour, "reservation lifetime before refresh/expiry; keep >= 3m for AutoRelay clients (shorter values log a warning); 0 uses 1h")
+	maxCircuits := flags.Int("relay-max-circuits", 16, "maximum simultaneous relayed connections per peer; 0 uses 16")
+	healthInterval := flags.Duration("relay-health-interval", time.Minute, "interval between address-free relay health log lines on stderr; 0 disables")
+	if err := flags.Parse(arguments); err != nil {
+		return relayOptions{}, err
+	}
+	config := common.config()
+	config.ForcePrivate = false
+	config.ForcePublic = true
+	config.RelayService = true
+	config.NATService = true
+	config.AllowedPeers = allowedPeers
+	config.RelayConnectionDuration = *duration
+	config.RelayConnectionBytes = *bytes
+	config.MaxRelayReservations = *reservations
+	config.MaxRelayReservationsPerIP = *reservationsPerIP
+	config.MaxRelayReservationsPerASN = *reservationsPerASN
+	config.MaxRelayReservationsPerPeer = *reservationsPerPeer
+	config.RelayReservationTTL = *reservationTTL
+	config.RelayMaxCircuits = *maxCircuits
+	config.RelayHealthInterval = *healthInterval
+	return relayOptions{config: config, healthInterval: *healthInterval}, nil
+}
+
+// relayStartupOutput builds the startup JSON for the relay subcommand. It
+// reports address-free limits and the operator-required listen addresses.
+func relayStartupOutput(node transport.Transport, healthInterval time.Duration) map[string]any {
+	output := map[string]any{
+		"node_id": node.NodeID(), "listen_addresses": node.ListenAddresses(), "role": "relay",
+		"relay_health_interval": healthInterval.String(),
+	}
+	if reporter, ok := node.(transport.RelayStatusReporter); ok {
+		// The relay service becomes enabled asynchronously once libp2p observes
+		// public reachability, so report the effective limits immediately
+		// instead of racing the Enabled flag.
+		output["relay_limits"] = reporter.RelayStatus().Limits
+	}
+	return output
+}
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -126,33 +186,16 @@ func run(arguments []string) error {
 		return nil
 
 	case "relay":
-		flags := flag.NewFlagSet("relay", flag.ContinueOnError)
-		common := addCommonFlags(flags)
-		var allowedPeers addressFlags
-		flags.Var(&allowedPeers, "allow-peer", "allowed peer node ID; repeat for every authorized peer")
-		duration := flags.Duration("relay-duration", 15*time.Minute, "maximum duration per relayed connection")
-		bytes := flags.Int64("relay-bytes", 64<<20, "maximum bytes per direction per relayed connection")
-		reservations := flags.Int("relay-reservations", 32, "maximum active relay reservations")
-		if err := flags.Parse(arguments[1:]); err != nil {
+		options, err := parseRelayOptions(arguments[1:])
+		if err != nil {
 			return err
 		}
-		config := common.config()
-		config.ForcePrivate = false
-		config.ForcePublic = true
-		config.RelayService = true
-		config.NATService = true
-		config.AllowedPeers = allowedPeers
-		config.RelayConnectionDuration = *duration
-		config.RelayConnectionBytes = *bytes
-		config.MaxRelayReservations = *reservations
-		node, err := transport.NewLibp2p(ctx, config)
+		node, err := transport.NewLibp2p(ctx, options.config)
 		if err != nil {
 			return err
 		}
 		defer node.Close()
-		if err := writeJSON(map[string]any{
-			"node_id": node.NodeID(), "listen_addresses": node.ListenAddresses(), "role": "relay",
-		}); err != nil {
+		if err := writeJSON(relayStartupOutput(node, options.healthInterval)); err != nil {
 			return err
 		}
 		<-ctx.Done()

@@ -353,12 +353,19 @@ func TestPrivateRelayLogsRedactAddresses(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer denied.Close()
-	failCtx, failCancel := context.WithTimeout(ctx, 400*time.Millisecond)
-	if address, err := denied.WaitForRelayAddress(failCtx); err == nil {
-		failCancel()
+	failCtx, failCancel := context.WithTimeout(ctx, 2*time.Second)
+	address, waitErr := denied.WaitForRelayAddress(failCtx)
+	failCancel()
+	if waitErr == nil {
 		t.Fatalf("denied peer obtained relay address %q", address)
 	}
-	failCancel()
+	if !errors.Is(waitErr, context.DeadlineExceeded) {
+		t.Fatalf("denied relay wait error = %v, want DeadlineExceeded", waitErr)
+	}
+	if !strings.Contains(waitErr.Error(), "last reservation failure=reservation_PERMISSION_DENIED") {
+		t.Fatalf("denied relay wait error lacks failure category: %v", waitErr)
+	}
+	requireNoPrivateAddressInLog(t, "wait error", waitErr.Error())
 	failLog := logs.String()
 	if !strings.Contains(failLog, "loom relay reservation failed relay="+relayNode.NodeID()) {
 		t.Fatalf("missing redacted failure log: %q", failLog)

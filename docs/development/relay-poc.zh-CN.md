@@ -19,6 +19,8 @@ loom-transport relay \
 
 白名单为空时 relay 拒绝启动。Reservation 和连接 ACL 要求源节点与目标节点都已授权。默认每条连接最多持续 15 分钟、每方向最多 64 MiB，最多 32 个 reservation；这些是开发限制，不是生产调优建议。
 
+预约上限默认采用 go-libp2p circuit relay v2 的取值：总数 32、每客户端 IP 8、每客户端 ASN 32（仅 IPv6）、每 peer 1，预约 TTL 1h。调大 `--relay-reservations` 不会自动调大 per-IP；多个已授权 peer 共享同一 NAT/出口 IP 时请显式设置 `--relay-reservations-per-ip`。全部上限参数、启动 JSON 的 `relay_limits`、`LOOM_RELAY_HEALTH` 日志与清理 runbook 见 [relay-operations.zh-CN.md](relay-operations.zh-CN.md)。
+
 ## 启动 NAT 后的 Worker
 
 ```sh
@@ -47,6 +49,6 @@ AutoRelay 会过滤 relay 发布中的私网地址。Loom transport 因此对配
 - 身份文件是秘密，权限为 `0600`。
 - Relay 不是开放公共中继，必须配置所有授权 Peer ID。
 - ACL 目前只在启动时加载，不支持热更新。
-- Relay 默认限制有界，但不是生产容量建议。
+- Relay 默认限制有界，但不是生产容量建议；请按 [relay-operations.zh-CN.md](relay-operations.zh-CN.md) 配置预约上限与健康日志。
 - 路径变化后的 stream 级重连和迁移尚未实现。
 - iroh 对照和 Java 桥接仍是独立的 M1 工作。

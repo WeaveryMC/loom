@@ -17,6 +17,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	coreprotocol "github.com/libp2p/go-libp2p/core/protocol"
+	autorelay "github.com/libp2p/go-libp2p/p2p/host/autorelay"
 	"github.com/libp2p/go-libp2p/p2p/host/eventbus"
 	circuitv2 "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
 	relayv2 "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
@@ -29,6 +30,24 @@ const (
 	defaultRelayConnectionDuration = 15 * time.Minute
 	defaultRelayConnectionBytes    = int64(64 << 20)
 	defaultMaxRelayReservations    = 32
+	// Reservation limits default to the go-libp2p circuit relay v2 values so
+	// an existing deployment keeps its previous admission behaviour until the
+	// operator explicitly raises a limit.
+	defaultMaxRelayReservationsPerIP   = 8
+	defaultMaxRelayReservationsPerASN  = 32
+	defaultMaxRelayReservationsPerPeer = 1
+	defaultRelayReservationTTL         = time.Hour
+	defaultRelayMaxCircuits            = 16
+	// AutoRelay clients refresh a reservation at most once per minute and only
+	// when it expires within two minutes (go-libp2p autorelay
+	// rsvpRefreshInterval/rsvpExpirationSlack). Shorter TTLs can therefore
+	// expire between refreshes and are only intended for tests.
+	minRecommendedRelayReservationTTL = 3 * time.Minute
+	// go-libp2p circuit relay v2 keeps at most one reservation per peer: a
+	// refresh replaces the previous reservation. The per-peer limit is
+	// therefore always effectively 1 regardless of the configured value.
+	effectiveRelayReservationsPerPeer = 1
+	defaultAutoRelayBackoff           = 30 * time.Second
 )
 
 type libp2pTransport struct {
@@ -41,6 +60,11 @@ type libp2pTransport struct {
 	relaySnapshot     atomic.Pointer[[]ma.Multiaddr]
 	cancel            context.CancelFunc
 	background        sync.WaitGroup
+	relayMetrics      *relayMetrics
+	relayLimits       RelayLimits
+	relayHealthEvery  time.Duration
+	staticRelayCount  int
+	lastRelayFailure  atomic.Value
 }
 
 // NewLibp2p starts a node with encrypted transports and the ping protocol enabled.
@@ -112,7 +136,11 @@ func NewLibp2p(ctx context.Context, config Config) (Transport, error) {
 		}
 	}
 	if len(autoRelays) > 0 {
-		options = append(options, libp2p.EnableAutoRelayWithStaticRelays(autoRelays))
+		// The go-libp2p AutoRelay default backoff after a failed reservation is
+		// one hour. Static relays are operator-approved and a refusal is often
+		// transient (reservation limit, relay restart), so retry after 30s
+		// instead of leaving the node unregistered for an hour.
+		options = append(options, libp2p.EnableAutoRelayWithStaticRelays(autoRelays, autorelay.WithBackoff(defaultAutoRelayBackoff)))
 	}
 	if len(advertised) > 0 || len(explicitRelays) > 0 {
 		options = append(options, libp2p.AddrsFactory(func(addrs []ma.Multiaddr) []ma.Multiaddr {
@@ -156,7 +184,22 @@ func NewLibp2p(ctx context.Context, config Config) (Transport, error) {
 		if err != nil {
 			return nil, err
 		}
-		relayOptions := []relayv2.Option{relayv2.WithACL(acl), relayv2.WithResources(resources)}
+		if config.RelayHealthInterval < 0 {
+			return nil, errors.New("relay health interval cannot be negative")
+		}
+		limits := relayLimitsFromResources(resources)
+		transport.relayLimits = limits
+		transport.relayMetrics = newRelayMetrics(limits)
+		transport.relayHealthEvery = config.RelayHealthInterval
+		if limits.MaxReservationsPerPeerConfigured > effectiveRelayReservationsPerPeer {
+			log.Printf("loom relay warning max_reservations_per_peer_configured=%d exceeds %d; go-libp2p circuit relay v2 keeps at most one reservation per peer (effective=%d), so the extra value adds no capacity",
+				limits.MaxReservationsPerPeerConfigured, effectiveRelayReservationsPerPeer, limits.MaxReservationsPerPeerEffective)
+		}
+		if limits.ReservationTTL < minRecommendedRelayReservationTTL {
+			log.Printf("loom relay warning reservation_ttl=%s is shorter than the recommended %s; AutoRelay clients refresh at most once per minute and only within two minutes of expiry, so shorter TTLs can expire before refresh and are only recommended for tests",
+				limits.ReservationTTL, minRecommendedRelayReservationTTL)
+		}
+		relayOptions := []relayv2.Option{relayv2.WithACL(acl), relayv2.WithResources(resources), relayv2.WithMetricsTracer(transport.relayMetrics)}
 		if config.reservationAddressFilter != nil {
 			relayOptions = append(relayOptions, relayv2.WithReservationAddressFilter(config.reservationAddressFilter))
 		}
@@ -168,7 +211,8 @@ func NewLibp2p(ctx context.Context, config Config) (Transport, error) {
 		return nil, fmt.Errorf("start libp2p host: %w", err)
 	}
 	transport.host = h
-	if len(explicitRelays) > 0 {
+	transport.staticRelayCount = len(config.StaticRelays)
+	if len(explicitRelays) > 0 || (transport.relayMetrics != nil && transport.relayHealthEvery > 0) {
 		runCtx, cancel := context.WithCancel(ctx)
 		transport.cancel = cancel
 		for _, relay := range explicitRelays {
@@ -179,6 +223,16 @@ func NewLibp2p(ctx context.Context, config Config) (Transport, error) {
 				transport.maintainPrivateRelay(runCtx, relay)
 			}()
 		}
+		if transport.relayMetrics != nil && transport.relayHealthEvery > 0 {
+			transport.background.Add(1)
+			go func() {
+				defer transport.background.Done()
+				transport.logRelayHealthPeriodically(runCtx, transport.relayHealthEvery)
+			}()
+		}
+	}
+	if transport.relayMetrics != nil {
+		log.Printf("loom relay limits %s", transport.relayLimits.fields())
 	}
 	return transport, nil
 }
@@ -209,6 +263,7 @@ func (transport *libp2pTransport) maintainPrivateRelay(ctx context.Context, rela
 		if connected != nil {
 			transport.setPrivateRelay(relay, false)
 			attempts++
+			transport.recordRelayFailure(relayFailureCategory(connected))
 			if attempts == 1 || attempts%10 == 0 {
 				log.Printf("loom relay reservation failed relay=%s attempt=%d category=%s", relay.ID, attempts, relayFailureCategory(connected))
 			}
@@ -218,6 +273,7 @@ func (transport *libp2pTransport) maintainPrivateRelay(ctx context.Context, rela
 			continue
 		}
 		attempts = 0
+		transport.recordRelayFailure("")
 		// Never log relay.Addrs or the full circuit multiaddr here: this path is
 		// only used for non-public static relays (loopback/private LAN), so the
 		// log must not disclose private addresses. The relay peer ID and
@@ -226,10 +282,7 @@ func (transport *libp2pTransport) maintainPrivateRelay(ctx context.Context, rela
 			relay.ID, expiration.UTC().Format(time.RFC3339))
 		wait := 5 * time.Minute
 		if !expiration.IsZero() {
-			wait = time.Until(expiration) - 30*time.Second
-			if wait < time.Second {
-				wait = time.Second
-			}
+			wait = relayRefreshDelay(time.Until(expiration))
 		}
 		if !sleepContext(ctx, wait) {
 			return
@@ -259,6 +312,25 @@ func relayFailureCategory(err error) string {
 		return "timeout"
 	}
 	return "connect_failed"
+}
+
+// relayRefreshDelay returns how long to wait before refreshing a reservation
+// with the given remaining lifetime. It keeps a safety margin of at most 30s
+// (one third of short TTLs) so explicitly managed static relays also refresh
+// correctly when operators configure a shorter --relay-reservation-ttl.
+func relayRefreshDelay(remaining time.Duration) time.Duration {
+	if remaining <= 0 {
+		return time.Second
+	}
+	margin := remaining / 3
+	if margin > 30*time.Second {
+		margin = 30 * time.Second
+	}
+	wait := remaining - margin
+	if wait < time.Second {
+		wait = time.Second
+	}
+	return wait
 }
 
 func sleepContext(ctx context.Context, duration time.Duration) bool {
@@ -325,10 +397,101 @@ func relayResources(config Config) (relayv2.Resources, error) {
 	if reservations < 1 {
 		return relayv2.Resources{}, errors.New("max relay reservations must be positive")
 	}
+	perIP := config.MaxRelayReservationsPerIP
+	if perIP < 0 {
+		return relayv2.Resources{}, errors.New("max relay reservations per IP cannot be negative")
+	}
+	if perIP == 0 {
+		perIP = defaultMaxRelayReservationsPerIP
+	}
+	perASN := config.MaxRelayReservationsPerASN
+	if perASN < 0 {
+		return relayv2.Resources{}, errors.New("max relay reservations per ASN cannot be negative")
+	}
+	if perASN == 0 {
+		perASN = defaultMaxRelayReservationsPerASN
+	}
+	perPeer := config.MaxRelayReservationsPerPeer
+	if perPeer < 0 {
+		return relayv2.Resources{}, errors.New("max relay reservations per peer cannot be negative")
+	}
+	if perPeer == 0 {
+		perPeer = defaultMaxRelayReservationsPerPeer
+	}
+	if perPeer < 1 {
+		return relayv2.Resources{}, errors.New("max relay reservations per peer must be positive")
+	}
+	ttl := config.RelayReservationTTL
+	if ttl == 0 {
+		ttl = defaultRelayReservationTTL
+	}
+	if ttl < time.Second {
+		return relayv2.Resources{}, errors.New("relay reservation ttl must be at least 1s")
+	}
+	maxCircuits := config.RelayMaxCircuits
+	if maxCircuits < 0 {
+		return relayv2.Resources{}, errors.New("relay max circuits cannot be negative")
+	}
+	if maxCircuits == 0 {
+		maxCircuits = defaultRelayMaxCircuits
+	}
 	resources := relayv2.DefaultResources()
 	resources.Limit = &relayv2.RelayLimit{Duration: duration, Data: bytes}
 	resources.MaxReservations = reservations
+	resources.MaxReservationsPerIP = perIP
+	resources.MaxReservationsPerASN = perASN
+	// MaxReservationsPerPeer is deprecated in go-libp2p and not consulted by
+	// the relay constraints, but it is set so the reported configuration matches
+	// the requested value. The effective per-peer capacity is always one.
+	resources.MaxReservationsPerPeer = perPeer
+	resources.ReservationTTL = ttl
+	resources.MaxCircuits = maxCircuits
 	return resources, nil
+}
+
+// RelayStatus returns a point-in-time snapshot of relay service counters and
+// effective limits. It is safe for concurrent use and never contains peer
+// addresses or IP addresses.
+func (transport *libp2pTransport) RelayStatus() RelayStatus {
+	if transport.relayMetrics == nil {
+		return RelayStatus{Enabled: false}
+	}
+	return transport.relayMetrics.snapshot()
+}
+
+func (transport *libp2pTransport) recordRelayFailure(category string) {
+	transport.lastRelayFailure.Store(category)
+}
+
+func (transport *libp2pTransport) lastRelayFailureCategory() string {
+	value := transport.lastRelayFailure.Load()
+	if value == nil {
+		return ""
+	}
+	category, _ := value.(string)
+	return category
+}
+
+func (transport *libp2pTransport) logRelayHealthPeriodically(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			transport.logRelayHealth()
+		}
+	}
+}
+
+// logRelayHealth emits one address-free structured health line. The prefix is
+// stable for log-based alerting and never contains peer IDs or IP addresses.
+func (transport *libp2pTransport) logRelayHealth() {
+	if transport.relayMetrics == nil {
+		return
+	}
+	log.Printf("LOOM_RELAY_HEALTH event=status %s", transport.relayMetrics.snapshot().String())
 }
 
 func (transport *libp2pTransport) NodeID() string {
@@ -448,7 +611,7 @@ func (transport *libp2pTransport) WaitForRelayAddress(ctx context.Context) (stri
 	for {
 		select {
 		case <-ctx.Done():
-			return "", fmt.Errorf("wait for relay address: %w", ctx.Err())
+			return "", transport.relayWaitError(ctx.Err())
 		case _, open := <-subscription.Out():
 			if !open {
 				return "", errors.New("relay address subscription closed")
@@ -468,6 +631,19 @@ func (transport *libp2pTransport) firstRelayAddress() string {
 		}
 	}
 	return ""
+}
+
+// relayWaitError wraps the wait context error with address-free diagnostics so
+// operators can distinguish an ACL refusal, exhausted reservation limits and
+// plain network reachability failures.
+func (transport *libp2pTransport) relayWaitError(err error) error {
+	hint := ""
+	if failure := transport.lastRelayFailureCategory(); failure != "" && failure != "none" {
+		hint = "; last reservation failure=" + failure
+	} else if transport.staticRelayCount > 0 {
+		hint = "; check static relay reachability, allowlist and reservation limits/status, or restart the relay to clear stale reservations"
+	}
+	return fmt.Errorf("wait for relay address: %w%s", err, hint)
 }
 
 func (transport *libp2pTransport) Close() error {

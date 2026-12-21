@@ -19,6 +19,8 @@ loom-transport relay \
 
 The relay refuses to start without a non-empty allowlist. Reservation and connection ACLs require both source and destination peers to be authorized. The default per-connection limits are 15 minutes and 64 MiB per direction, with 32 reservations; these are development limits, not production tuning.
 
+Reservation limits default to the go-libp2p circuit relay v2 values: 32 total, 8 per client IP, 32 per client ASN (IPv6 only), 1 per peer and a 1h reservation TTL. Raising `--relay-reservations` does not raise the per-IP cap; set `--relay-reservations-per-ip` explicitly when approved peers share one NAT/egress IP. See [relay-operations.md](relay-operations.md) for all limit flags, the startup `relay_limits` JSON, the `LOOM_RELAY_HEALTH` logs and the cleanup runbook.
+
 ## Start a worker behind NAT
 
 ```sh
@@ -47,6 +49,6 @@ AutoRelay filters private addresses from relay advertisements. Loom's transport 
 - Identity files are secret and use mode `0600`.
 - The relay is not an open public relay; configure every authorized Peer ID.
 - ACLs are supplied at startup and are not hot-reloaded yet.
-- Relay defaults are deliberately bounded but are not production capacity recommendations.
+- Relay defaults are deliberately bounded but are not production capacity recommendations; configure reservation limits and health logging as described in [relay-operations.md](relay-operations.md).
 - Stream-level reconnect and migration after a path change are not implemented yet.
 - iroh comparison and the Java bridge remain separate M1 work.
