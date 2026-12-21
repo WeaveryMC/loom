@@ -38,6 +38,7 @@ const (
 	maxCommandTTL          = 5 * time.Minute
 	clockSkew              = 5 * time.Second
 	maxStoredResults       = 512
+	pendingReason          = "pending"
 )
 
 var (
@@ -105,8 +106,9 @@ type Config struct {
 
 // Agent validates signed commands and maintains durable sequence/idempotency state.
 type Agent struct {
-	config Config
-	mu     sync.Mutex
+	config     Config
+	mu         sync.Mutex
+	writeState func(string, []byte) error
 }
 
 type agentState struct {
@@ -129,15 +131,33 @@ func New(config Config) (*Agent, error) {
 	if len(config.TrustedPublicKey) != ed25519.PublicKeySize {
 		return nil, errors.New("trusted coordinator public key must be 32 bytes")
 	}
+	if config.WorldDirectory == "" || !filepath.IsAbs(config.WorldDirectory) {
+		return nil, errors.New("world directory is required and must be absolute")
+	}
 	if !filepath.IsAbs(config.ActivationFile) || !filepath.IsAbs(config.StateDir) {
 		return nil, errors.New("activation file and state dir must be absolute paths")
 	}
-	activation := filepath.Clean(config.ActivationFile)
-	if config.WorldDirectory != "" {
-		world := filepath.Clean(config.WorldDirectory)
-		if rel, err := filepath.Rel(world, activation); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return nil, fmt.Errorf("activation file %s must be outside world directory %s", activation, world)
-		}
+	world, err := canonicalPath(config.WorldDirectory)
+	if err != nil {
+		return nil, fmt.Errorf("resolve world directory: %w", err)
+	}
+	activation, err := canonicalPath(config.ActivationFile)
+	if err != nil {
+		return nil, fmt.Errorf("resolve activation file: %w", err)
+	}
+	stateDir, err := canonicalPath(config.StateDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve state dir: %w", err)
+	}
+	stateFile := filepath.Join(stateDir, "agent-state.json")
+	if isWithinDirectory(world, activation) {
+		return nil, fmt.Errorf("activation file %s must be outside world directory %s", activation, world)
+	}
+	if isWithinDirectory(world, stateFile) {
+		return nil, fmt.Errorf("state file %s must be outside world directory %s", stateFile, world)
+	}
+	if activation == stateFile {
+		return nil, errors.New("activation file and agent state file must differ")
 	}
 	if len(config.AllowedCoordinatorPeers) == 0 {
 		return nil, errors.New("at least one coordinator peer must be allowlisted")
@@ -145,9 +165,49 @@ func New(config Config) (*Agent, error) {
 	if config.Now == nil {
 		config.Now = time.Now
 	}
+	config.WorldDirectory = world
 	config.ActivationFile = activation
-	config.StateDir = filepath.Clean(config.StateDir)
-	return &Agent{config: config}, nil
+	config.StateDir = stateDir
+	agent := &Agent{config: config}
+	agent.writeState = func(path string, data []byte) error {
+		return writeFileAtomic(path, data, 0o600)
+	}
+	return agent, nil
+}
+
+// canonicalPath resolves symlinks in the deepest existing ancestor while preserving the
+// remaining path components, so nonexistent files under symlinked directories are checked
+// against their real location.
+func canonicalPath(path string) (string, error) {
+	path = filepath.Clean(path)
+	existing := path
+	var suffix []string
+	for {
+		resolved, err := filepath.EvalSymlinks(existing)
+		if err == nil {
+			for index := len(suffix) - 1; index >= 0; index-- {
+				resolved = filepath.Join(resolved, suffix[index])
+			}
+			return resolved, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(existing)
+		if parent == existing {
+			return "", err
+		}
+		suffix = append(suffix, filepath.Base(existing))
+		existing = parent
+	}
+}
+
+func isWithinDirectory(base, candidate string) bool {
+	rel, err := filepath.Rel(base, candidate)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 // LoadTrustPublicKey reads a base64 raw 32-byte Ed25519 public key.
@@ -276,6 +336,33 @@ func (agent *Agent) Handle(command Command) Response {
 		}
 		return fail(reason)
 	}
+	state, err := agent.loadState()
+	if err != nil {
+		return fail("state_read_failed")
+	}
+	persistFailure := func() Response {
+		return Response{ProtocolVersion: CommandProtocolVersion, CommandID: command.CommandID, ObservedAtMS: now.UnixMilli(), OK: false, Reason: "state_persist_failed"}
+	}
+	if cached, ok := state.Results[command.CommandID]; ok {
+		if cached.Reason != pendingReason {
+			return cached
+		}
+		// Resume a previously accepted command whose final state persist did not complete.
+		response = Response{ProtocolVersion: CommandProtocolVersion, CommandID: command.CommandID, ObservedAtMS: now.UnixMilli()}
+		switch command.Type {
+		case TypeActivate:
+			agent.executeActivate(command.Payload, &response)
+		case TypeAbort:
+			agent.executeAbort(command.Payload, &response)
+		case TypeHealth, TypeStatus:
+			agent.executeStatus(&response)
+		}
+		state.Results[command.CommandID] = response
+		if err := agent.saveState(state); err != nil {
+			return persistFailure()
+		}
+		return response
+	}
 	if command.IssuedAtMS > now.Add(clockSkew).UnixMilli() {
 		return fail("not_yet_valid")
 	}
@@ -285,15 +372,17 @@ func (agent *Agent) Handle(command Command) Response {
 	if command.ExpiresAtMS <= command.IssuedAtMS || time.Duration(command.ExpiresAtMS-command.IssuedAtMS)*time.Millisecond > maxCommandTTL {
 		return fail("ttl_invalid")
 	}
-	state, err := agent.loadState()
-	if err != nil {
-		return fail("state_read_failed")
-	}
-	if cached, ok := state.Results[command.CommandID]; ok {
-		return cached
-	}
 	if command.CommandSeq <= state.LastSeq {
 		return fail("stale_sequence")
+	}
+	if state.Results == nil {
+		state.Results = map[string]Response{}
+	}
+	// Write-ahead: reserve the sequence and mark the command pending before any file side effect.
+	state.LastSeq = command.CommandSeq
+	state.Results[command.CommandID] = Response{ProtocolVersion: CommandProtocolVersion, CommandID: command.CommandID, ObservedAtMS: now.UnixMilli(), OK: false, Reason: pendingReason}
+	if err := agent.saveState(state); err != nil {
+		return persistFailure()
 	}
 	switch command.Type {
 	case TypeActivate:
@@ -303,14 +392,10 @@ func (agent *Agent) Handle(command Command) Response {
 	case TypeHealth, TypeStatus:
 		agent.executeStatus(&response)
 	}
-	state.LastSeq = command.CommandSeq
-	if state.Results == nil {
-		state.Results = map[string]Response{}
-	}
 	state.Results[command.CommandID] = response
 	pruneResults(state.Results)
 	if err := agent.saveState(state); err != nil {
-		return Response{ProtocolVersion: CommandProtocolVersion, CommandID: command.CommandID, ObservedAtMS: now.UnixMilli(), OK: false, Reason: "state_persist_failed"}
+		return persistFailure()
 	}
 	return response
 }
@@ -370,17 +455,54 @@ func (agent *Agent) executeActivate(payload json.RawMessage, response *Response)
 		response.Reason = "token_nonce_mismatch"
 		return
 	}
-	if activate.PlacementGeneration != 0 {
+	protocol := fields["protocol_version"]
+	if protocol != "1" && protocol != "2" {
+		response.OK = false
+		response.Reason = "token_invalid"
+		return
+	}
+	if protocol == "2" {
+		// Signed v2 tokens must carry the full placement/authority binding.
+		if activate.PlacementGeneration == 0 || activate.PlacementRevision == "" || activate.WorldSetHash == "" {
+			response.OK = false
+			response.Reason = "binding_required"
+			return
+		}
 		if value, err := strconv.ParseUint(fields["placement_generation"], 10, 64); err != nil || value != activate.PlacementGeneration {
 			response.OK = false
 			response.Reason = "token_generation_mismatch"
 			return
 		}
-	}
-	if activate.PlacementRevision != "" && fields["placement_revision"] != activate.PlacementRevision {
-		response.OK = false
-		response.Reason = "token_revision_mismatch"
-		return
+		if fields["placement_revision"] != activate.PlacementRevision {
+			response.OK = false
+			response.Reason = "token_revision_mismatch"
+			return
+		}
+		rawEpoch, ok := fields["authority_epoch"]
+		if !ok {
+			response.OK = false
+			response.Reason = "token_epoch_missing"
+			return
+		}
+		if epoch, err := strconv.ParseUint(rawEpoch, 10, 64); err != nil || epoch != activate.AuthorityEpoch {
+			response.OK = false
+			response.Reason = "token_epoch_mismatch"
+			return
+		}
+	} else {
+		// Legacy unsigned v1 tokens have no authority_epoch/revision binding; bind when supplied.
+		if activate.PlacementGeneration != 0 {
+			if value, err := strconv.ParseUint(fields["placement_generation"], 10, 64); err != nil || value != activate.PlacementGeneration {
+				response.OK = false
+				response.Reason = "token_generation_mismatch"
+				return
+			}
+		}
+		if activate.PlacementRevision != "" && fields["placement_revision"] != "" && fields["placement_revision"] != activate.PlacementRevision {
+			response.OK = false
+			response.Reason = "token_revision_mismatch"
+			return
+		}
 	}
 	if err := writeFileAtomic(agent.config.ActivationFile, []byte(activate.Token), 0o600); err != nil {
 		response.OK = false
@@ -449,9 +571,21 @@ func (agent *Agent) executeStatus(response *Response) {
 	response.OK = true
 	response.Reason = "ok"
 	if err == nil {
+		if info.IsDir() {
+			response.OK = false
+			response.Reason = "activation_stat_failed"
+			response.Detail = "activation path is a directory"
+			return
+		}
 		response.ActivationFilePresent = true
 		response.ActivationFileSize = info.Size()
 		response.Detail = "gate_state_unknown; activation_file_present"
+		return
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		response.OK = false
+		response.Reason = "activation_stat_failed"
+		response.Detail = "gate_state_unknown; activation_stat_error"
 		return
 	}
 	response.ActivationFilePresent = false
@@ -511,7 +645,11 @@ func (agent *Agent) saveState(state agentState) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(agent.statePath(), append(raw, 10), 0o600)
+	writer := agent.writeState
+	if writer == nil {
+		writer = func(path string, data []byte) error { return writeFileAtomic(path, data, 0o600) }
+	}
+	return writer(agent.statePath(), append(raw, 10))
 }
 
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
@@ -623,6 +761,9 @@ func SendCommand(ctx context.Context, node transport.Transport, peerAddress stri
 	var response Response
 	if err := json.NewDecoder(io.LimitReader(stream, maxResponseBytes+1)).Decode(&response); err != nil {
 		return Response{}, err
+	}
+	if response.ProtocolVersion != CommandProtocolVersion || response.CommandID != command.CommandID {
+		return Response{}, fmt.Errorf("agent response identity mismatch: command_id=%q protocol=%d", response.CommandID, response.ProtocolVersion)
 	}
 	return response, nil
 }

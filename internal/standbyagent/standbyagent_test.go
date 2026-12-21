@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -361,5 +362,213 @@ func TestServeAndSendCommandOverLibp2p(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(activation); err != nil || string(raw) != testToken("node-b", "main-region", testNonce) {
 		t.Fatalf("activation token = %q, %v", raw, err)
+	}
+}
+
+func tokenV1(node, unit, nonce string) string {
+	return strings.Join([]string{
+		"protocol_version=1",
+		"node_id=" + node,
+		"owner_node_id=" + node,
+		"unit=" + unit,
+		"placement_generation=5",
+		"expected_lease_epoch=0",
+		"activation_nonce=" + nonce,
+		"issued_at_ms=1799999990000",
+		"ttl_ms=30000",
+	}, "\n") + "\n"
+}
+
+func customActivateCommand(t *testing.T, private ed25519.PrivateKey, id string, seq uint64, payload ActivatePayload) Command {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := Command{ProtocolVersion: 1, CommandID: id, CommandSeq: seq, Type: TypeActivate,
+		CoordinatorNodeID: "coordinator", IssuedAtMS: testNow().Add(-time.Second).UnixMilli(),
+		ExpiresAtMS: testNow().Add(30 * time.Second).UnixMilli(), Payload: raw}
+	if err := SignCommand(private, &command); err != nil {
+		t.Fatal(err)
+	}
+	return command
+}
+
+func TestV2BindingRequiredAndLegacyV1Exception(t *testing.T) {
+	testCases := []struct {
+		name    string
+		payload ActivatePayload
+		reason  string
+	}{
+		{"v2-missing-generation", ActivatePayload{Unit: "main-region", NodeID: "node-b", Token: testToken("node-b", "main-region", testNonce),
+			PlacementRevision: "rev-1", AuthorityEpoch: 1, WorldSetHash: "hash-1", Nonce: testNonce}, "binding_required"},
+		{"v2-missing-revision", ActivatePayload{Unit: "main-region", NodeID: "node-b", Token: testToken("node-b", "main-region", testNonce),
+			PlacementGeneration: 5, AuthorityEpoch: 1, WorldSetHash: "hash-1", Nonce: testNonce}, "binding_required"},
+		{"v2-missing-world-set-hash", ActivatePayload{Unit: "main-region", NodeID: "node-b", Token: testToken("node-b", "main-region", testNonce),
+			PlacementGeneration: 5, PlacementRevision: "rev-1", AuthorityEpoch: 1, Nonce: testNonce}, "binding_required"},
+		{"v2-epoch-mismatch", ActivatePayload{Unit: "main-region", NodeID: "node-b", Token: testToken("node-b", "main-region", testNonce),
+			PlacementGeneration: 5, PlacementRevision: "rev-1", AuthorityEpoch: 2, WorldSetHash: "hash-1", Nonce: testNonce}, "token_epoch_mismatch"},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			agent, private, activation, _ := newTestAgent(t)
+			response := agent.Handle(customActivateCommand(t, private, "cmd-1", 1, testCase.payload))
+			if response.OK || response.Reason != testCase.reason {
+				t.Fatalf("response = %+v, want reason %s", response, testCase.reason)
+			}
+			if _, err := os.Stat(activation); !os.IsNotExist(err) {
+				t.Fatalf("activation file written: %v", err)
+			}
+		})
+	}
+	t.Run("legacy-v1", func(t *testing.T) {
+		agent, private, activation, _ := newTestAgent(t)
+		payload := ActivatePayload{Unit: "main-region", NodeID: "node-b", Token: tokenV1("node-b", "main-region", testNonce),
+			PlacementGeneration: 5, Nonce: testNonce}
+		response := agent.Handle(customActivateCommand(t, private, "cmd-v1", 1, payload))
+		if !response.OK || response.Reason != "token_written" {
+			t.Fatalf("legacy v1 response = %+v", response)
+		}
+		if _, err := os.Stat(activation); err != nil {
+			t.Fatalf("legacy v1 token missing: %v", err)
+		}
+	})
+}
+
+func TestWriteAheadFailureAndPendingResume(t *testing.T) {
+	agent, private, activation, _ := newTestAgent(t)
+	realWriter := func(path string, data []byte) error { return writeFileAtomic(path, data, 0o600) }
+	calls := 0
+	agent.writeState = func(path string, data []byte) error {
+		calls++
+		if calls == 2 {
+			return errors.New("injected final state failure")
+		}
+		return realWriter(path, data)
+	}
+	command := activateCommand(t, private, "cmd-1", 1, testNow().Add(-time.Second).UnixMilli(),
+		testNow().Add(30*time.Second).UnixMilli(), testToken("node-b", "main-region", testNonce), testNonce)
+	response := agent.Handle(command)
+	if response.OK || response.Reason != "state_persist_failed" {
+		t.Fatalf("first response = %+v", response)
+	}
+	if _, err := os.Stat(activation); err != nil {
+		t.Fatalf("expected token side effect before final persist failure: %v", err)
+	}
+	state, err := agent.loadState()
+	if err != nil || state.LastSeq != 1 || state.Results["cmd-1"].Reason != pendingReason {
+		t.Fatalf("pending state = %+v, %v", state, err)
+	}
+	retry := agent.Handle(command)
+	if !retry.OK || retry.Reason != "token_written" {
+		t.Fatalf("resume response = %+v", retry)
+	}
+	state, err = agent.loadState()
+	if err != nil || state.Results["cmd-1"].Reason != "token_written" {
+		t.Fatalf("final state = %+v, %v", state, err)
+	}
+}
+
+func TestInitialStatePersistFailureHasNoSideEffect(t *testing.T) {
+	agent, private, activation, _ := newTestAgent(t)
+	agent.writeState = func(string, []byte) error { return errors.New("injected initial state failure") }
+	command := activateCommand(t, private, "cmd-1", 1, testNow().Add(-time.Second).UnixMilli(),
+		testNow().Add(30*time.Second).UnixMilli(), testToken("node-b", "main-region", testNonce), testNonce)
+	response := agent.Handle(command)
+	if response.OK || response.Reason != "state_persist_failed" {
+		t.Fatalf("response = %+v", response)
+	}
+	if _, err := os.Stat(activation); !os.IsNotExist(err) {
+		t.Fatalf("activation written despite initial state failure: %v", err)
+	}
+	state, _ := agent.loadState()
+	if state.LastSeq != 0 {
+		t.Fatalf("last seq advanced on initial persist failure: %+v", state)
+	}
+	agent.writeState = func(path string, data []byte) error { return writeFileAtomic(path, data, 0o600) }
+	if retry := agent.Handle(command); !retry.OK || retry.Reason != "token_written" {
+		t.Fatalf("retry response = %+v", retry)
+	}
+}
+
+func TestIdempotentCachedResponseAfterExpiry(t *testing.T) {
+	agent, private, activation, _ := newTestAgent(t)
+	now := testNow()
+	agent.config.Now = func() time.Time { return now }
+	command := activateCommand(t, private, "cmd-1", 1, now.Add(-time.Second).UnixMilli(), now.Add(10*time.Second).UnixMilli(),
+		testToken("node-b", "main-region", testNonce), testNonce)
+	if response := agent.Handle(command); !response.OK {
+		t.Fatalf("initial response = %+v", response)
+	}
+	now = now.Add(60 * time.Second)
+	if cached := agent.Handle(command); !cached.OK || cached.Reason != "token_written" {
+		t.Fatalf("expired retry returned = %+v", cached)
+	}
+	expired := activateCommand(t, private, "cmd-2", 2, testNow().Add(-60*time.Second).UnixMilli(),
+		testNow().Add(-10*time.Second).UnixMilli(), testToken("node-b", "main-region", testNonce), testNonce)
+	if response := agent.Handle(expired); response.OK || response.Reason != "expired" {
+		t.Fatalf("new expired command = %+v", response)
+	}
+	if _, err := os.Stat(activation); err != nil {
+		t.Fatalf("activation missing: %v", err)
+	}
+}
+
+func TestNewRejectsStateInWorldAndSymlinkedWorld(t *testing.T) {
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := t.TempDir()
+	realWorld := filepath.Join(directory, "real-world")
+	if err := os.MkdirAll(realWorld, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	worldLink := filepath.Join(directory, "world-link")
+	if err := os.Symlink(realWorld, worldLink); err != nil {
+		t.Fatal(err)
+	}
+	base := Config{NodeID: "node-b", Unit: "main-region", ActivationFile: filepath.Join(directory, "run", "activation"),
+		StateDir: filepath.Join(directory, "run", "state"), CoordinatorNodeID: "coordinator", TrustedPublicKey: public,
+		AllowedCoordinatorPeers: map[string]struct{}{"peer": {}}, WorldDirectory: worldLink}
+	if _, err := New(base); err != nil {
+		t.Fatalf("base config rejected: %v", err)
+	}
+	viaSymlink := base
+	viaSymlink.ActivationFile = filepath.Join(realWorld, "standby.activation")
+	if _, err := New(viaSymlink); err == nil {
+		t.Fatal("activation inside real world via symlinked world was accepted")
+	}
+	stateInside := base
+	stateInside.StateDir = filepath.Join(realWorld, "state")
+	if _, err := New(stateInside); err == nil {
+		t.Fatal("state dir inside real world was accepted")
+	}
+	relativeWorld := base
+	relativeWorld.WorldDirectory = "real-world"
+	if _, err := New(relativeWorld); err == nil {
+		t.Fatal("relative world directory was accepted")
+	}
+	noWorld := base
+	noWorld.WorldDirectory = ""
+	if _, err := New(noWorld); err == nil {
+		t.Fatal("empty world directory was accepted")
+	}
+}
+
+func TestStatusReportsDirectoryAsFailure(t *testing.T) {
+	agent, private, activation, _ := newTestAgent(t)
+	if err := os.MkdirAll(activation, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	command := Command{ProtocolVersion: 1, CommandID: "health-1", CommandSeq: 1, Type: TypeHealth,
+		CoordinatorNodeID: "coordinator", IssuedAtMS: testNow().Add(-time.Second).UnixMilli(),
+		ExpiresAtMS: testNow().Add(30 * time.Second).UnixMilli(), Payload: json.RawMessage(`{}`)}
+	if err := SignCommand(private, &command); err != nil {
+		t.Fatal(err)
+	}
+	response := agent.Handle(command)
+	if response.OK || response.Reason != "activation_stat_failed" {
+		t.Fatalf("directory status response = %+v", response)
 	}
 }

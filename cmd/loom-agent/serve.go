@@ -31,7 +31,7 @@ func runServe(arguments []string) error {
 	unit := flags.String("unit", "", "standby placement unit")
 	activationFile := flags.String("activation-file", "", "activation token path outside the world directory")
 	stateDir := flags.String("state-dir", "", "durable command sequence/idempotency state directory")
-	worldDirectory := flags.String("world-directory", "", "optional world directory that must not contain the activation file")
+	worldDirectory := flags.String("world-directory", "", "world directory (required); activation and state files must resolve outside it")
 	coordinatorNode := flags.String("coordinator-node-id", "", "expected coordinator node ID")
 	trustKey := flags.String("trust-key", "", "base64 raw 32-byte coordinator Ed25519 public key file")
 	var coordinatorPeers stringList
