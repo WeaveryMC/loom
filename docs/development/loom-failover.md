@@ -77,8 +77,8 @@ rollback, or readiness semantics.
 
 When the standby runs a Loom standby JVM (`loom.standby-enabled` in ShreddedPaper), the supervisor can issue its activation token after the placement move and the optional `start` command, immediately before readiness polling. Configure it per standby node in the failover config:
 
-- `activation_file`: path of the local activation token file (written atomically with temp file + fsync + rename, mode 0600). The token binds `protocol_version=1`, candidate `node_id`/`owner_node_id`, `unit`, the maximum `placement_generation` across the moved unit main/extra footprints, a random `activation_nonce`, `issued_at_ms` and `ttl_ms` (config `activation_ttl_millis`, default 30000; 1000..3600000). `expected_lease_epoch=0` leaves epoch checking to the authority after activation.
-- On readiness failure the supervisor removes the token before rolling placement back, so a standby that never became ready does not keep a usable token.
+- `activation_file`: path of the local activation token file (written atomically with temp file + fsync + rename + directory fsync, mode 0600). The token binds `protocol_version=1`, candidate `node_id`/`owner_node_id`, `unit`, the maximum `placement_generation` across the moved unit main/extra footprints, a random `activation_nonce`, `issued_at_ms` and `ttl_ms` (config `activation_ttl_millis`, default 30000; validated 1000..3600000). `expected_lease_epoch=0` leaves epoch checking to the authority after activation.
+- The token is published after the placement move and **before** the `start` command, so an asynchronous start that waits for the standby gate cannot deadlock; the `start` command must return without waiting for readiness (a pre-started standby typically has no `start`). On start failure or readiness failure the supervisor removes the token before rolling placement back; after a successful failover any unconsumed token is removed as well.
 - The token only opens the standby gate; placement and lease authority are still enforced by the standby's restore/acquire/ForceHandoff path after activation.
 
 ## WorldData anchor prerequisite
