@@ -1,0 +1,26 @@
+# loom-failover 监督进程
+
+`loom-failover`（`--config` JSON）监控 placement footprint，当前 owner 健康检查失败时把 footprint
+迁到 standby。每个 footprint 中心 `(x, z)` 对应每个 world 的 3x3 Region footprint。
+
+## extra_footprints
+
+`extra_footprints` 是与主 footprint 一起迁移的额外 3x3 footprint（例如 Loom WorldData 的锚点
+`(0, 0)`）。要求：
+
+- extra footprint 必须已存在于 coordinator metadata，9 个 Region 都必须与主 footprint 同 owner
+  且状态为 `active`；否则 `placementOwners` fail-closed，所有 unit 都不会 failover（不会自动初始化）。
+- 可独立迁移的 footprint 中心（主 footprint、extra、其他 unit）之间 Chebyshev 距离必须 ≥ 5。
+  coordinator 校验禁止不同 owner 出现在 3x3 footprint 加 2 格 halo 内，距离过近会在迁移时失败并回滚；
+  `validateConfig` 会在启动时拒绝这类配置。
+- failover 时监督进程先逐个 world 迁移主 footprint 与全部 extra footprint，再执行 standby 的
+  `start` 命令。迁移失败、start 失败或 readiness 超时会把已迁移项按逆序恢复为原 owner 与原
+  placement 状态（planned/active/draining）。
+- 多 footprint 迁移不是单个 coordinator 事务；回滚只能恢复已迁移项，失败的那一项因
+  `MoveFootprint` 本身原子而未改变。
+
+## WorldData 锚点前置步骤
+
+在已有部署上启用 `extra_footprints: [{"x": 0, "z": 0}]` 前，必须先在 coordinator metadata 中
+初始化该锚点 footprint 并分配给当前主 owner。仅有主 footprint 的 metadata 会导致每个 tick 以
+`extra footprint 0,0 is not fully assigned` 失败（fail-closed），需先完成初始化。
