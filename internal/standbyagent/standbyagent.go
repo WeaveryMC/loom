@@ -42,9 +42,10 @@ const (
 )
 
 var (
-	commandIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
-	nodeIDPattern    = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-	unitPattern      = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	errSyncAfterRename = errors.New("directory sync failed after rename")
+	commandIDPattern   = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+	nodeIDPattern      = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	unitPattern        = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 )
 
 // Command is the signed coordinator command envelope. Payload is compact JSON.
@@ -109,11 +110,13 @@ type Agent struct {
 	config     Config
 	mu         sync.Mutex
 	writeState func(string, []byte) error
+	writeToken func(string, []byte) error
 }
 
 type agentState struct {
-	LastSeq uint64              `json:"last_seq"`
-	Results map[string]Response `json:"results,omitempty"`
+	LastSeq      uint64              `json:"last_seq"`
+	Results      map[string]Response `json:"results,omitempty"`
+	Fingerprints map[string]string   `json:"fingerprints,omitempty"`
 }
 
 // New validates config and returns an agent. The activation file must be outside the
@@ -170,6 +173,9 @@ func New(config Config) (*Agent, error) {
 	config.StateDir = stateDir
 	agent := &Agent{config: config}
 	agent.writeState = func(path string, data []byte) error {
+		return writeFileAtomic(path, data, 0o600)
+	}
+	agent.writeToken = func(path string, data []byte) error {
 		return writeFileAtomic(path, data, 0o600)
 	}
 	return agent, nil
@@ -311,8 +317,9 @@ func validateEnvelope(command Command) string {
 
 func (agent *Agent) now() time.Time { return agent.config.Now().UTC() }
 
-// Handle validates and applies one command. Rejected commands do not write files or
-// advance durable sequence state; accepted commands are idempotent by command_id.
+// Handle validates and applies one command. Envelope, signature, clock and sequence
+// rejections do not advance durable state; commands accepted for execution are
+// idempotent by command_id, and handler-level failures are recorded with the sequence.
 func (agent *Agent) Handle(command Command) Response {
 	agent.mu.Lock()
 	defer agent.mu.Unlock()
@@ -343,11 +350,19 @@ func (agent *Agent) Handle(command Command) Response {
 	persistFailure := func() Response {
 		return Response{ProtocolVersion: CommandProtocolVersion, CommandID: command.CommandID, ObservedAtMS: now.UnixMilli(), OK: false, Reason: "state_persist_failed"}
 	}
+	fingerprint := commandFingerprint(command)
 	if cached, ok := state.Results[command.CommandID]; ok {
+		if recorded, ok := state.Fingerprints[command.CommandID]; ok && recorded != fingerprint {
+			return fail("command_id_conflict")
+		}
 		if cached.Reason != pendingReason {
 			return cached
 		}
-		// Resume a previously accepted command whose final state persist did not complete.
+		// Only the latest accepted command may resume. A later accepted command (for
+		// example abort_standby) supersedes an unfinished pending activation.
+		if state.LastSeq != command.CommandSeq {
+			return fail("stale_sequence")
+		}
 		response = Response{ProtocolVersion: CommandProtocolVersion, CommandID: command.CommandID, ObservedAtMS: now.UnixMilli()}
 		switch command.Type {
 		case TypeActivate:
@@ -378,9 +393,13 @@ func (agent *Agent) Handle(command Command) Response {
 	if state.Results == nil {
 		state.Results = map[string]Response{}
 	}
+	if state.Fingerprints == nil {
+		state.Fingerprints = map[string]string{}
+	}
 	// Write-ahead: reserve the sequence and mark the command pending before any file side effect.
 	state.LastSeq = command.CommandSeq
 	state.Results[command.CommandID] = Response{ProtocolVersion: CommandProtocolVersion, CommandID: command.CommandID, ObservedAtMS: now.UnixMilli(), OK: false, Reason: pendingReason}
+	state.Fingerprints[command.CommandID] = fingerprint
 	if err := agent.saveState(state); err != nil {
 		return persistFailure()
 	}
@@ -393,22 +412,33 @@ func (agent *Agent) Handle(command Command) Response {
 		agent.executeStatus(&response)
 	}
 	state.Results[command.CommandID] = response
-	pruneResults(state.Results)
+	state.Fingerprints[command.CommandID] = fingerprint
+	pruneResults(state)
 	if err := agent.saveState(state); err != nil {
 		return persistFailure()
 	}
 	return response
 }
 
-func pruneResults(results map[string]Response) {
-	for len(results) > maxStoredResults {
+func commandFingerprint(command Command) string {
+	compacted, err := compactPayload(command.Payload)
+	if err != nil {
+		compacted = command.Payload
+	}
+	sum := sha256.Sum256(canonicalCommand(command, compacted))
+	return hex.EncodeToString(sum[:])
+}
+
+func pruneResults(state agentState) {
+	for len(state.Results) > maxStoredResults {
 		var oldestID string
-		for id := range results {
+		for id := range state.Results {
 			if oldestID == "" || id < oldestID {
 				oldestID = id
 			}
 		}
-		delete(results, oldestID)
+		delete(state.Results, oldestID)
+		delete(state.Fingerprints, oldestID)
 	}
 }
 
@@ -504,7 +534,12 @@ func (agent *Agent) executeActivate(payload json.RawMessage, response *Response)
 			return
 		}
 	}
-	if err := writeFileAtomic(agent.config.ActivationFile, []byte(activate.Token), 0o600); err != nil {
+	writer := agent.writeToken
+	if writer == nil {
+		writer = func(path string, data []byte) error { return writeFileAtomic(path, data, 0o600) }
+	}
+	writeErr := writer(agent.config.ActivationFile, []byte(activate.Token))
+	if writeErr != nil && !errors.Is(writeErr, errSyncAfterRename) {
 		response.OK = false
 		response.Reason = "token_write_failed"
 		return
@@ -515,6 +550,9 @@ func (agent *Agent) executeActivate(payload json.RawMessage, response *Response)
 	response.Reason = "token_written"
 	sum := sha256.Sum256([]byte(activate.Token))
 	response.Detail = "token_sha256=" + hex.EncodeToString(sum[:])
+	if writeErr != nil {
+		response.Detail += "; directory_sync_unconfirmed"
+	}
 }
 
 func (agent *Agent) executeAbort(payload json.RawMessage, response *Response) {
@@ -637,6 +675,9 @@ func (agent *Agent) loadState() (agentState, error) {
 	if state.Results == nil {
 		state.Results = map[string]Response{}
 	}
+	if state.Fingerprints == nil {
+		state.Fingerprints = map[string]string{}
+	}
 	return state, nil
 }
 
@@ -649,7 +690,10 @@ func (agent *Agent) saveState(state agentState) error {
 	if writer == nil {
 		writer = func(path string, data []byte) error { return writeFileAtomic(path, data, 0o600) }
 	}
-	return writer(agent.statePath(), append(raw, 10))
+	if err := writer(agent.statePath(), append(raw, 10)); err != nil && !errors.Is(err, errSyncAfterRename) {
+		return err
+	}
+	return nil
 }
 
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
@@ -686,7 +730,10 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 		cleanup()
 		return err
 	}
-	return syncDirectory(directory)
+	if err := syncDirectory(directory); err != nil {
+		return fmt.Errorf("%w: %v", errSyncAfterRename, err)
+	}
+	return nil
 }
 
 func syncDirectory(path string) error {

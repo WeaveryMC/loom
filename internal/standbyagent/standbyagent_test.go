@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -570,5 +571,115 @@ func TestStatusReportsDirectoryAsFailure(t *testing.T) {
 	response := agent.Handle(command)
 	if response.OK || response.Reason != "activation_stat_failed" {
 		t.Fatalf("directory status response = %+v", response)
+	}
+}
+
+func TestPendingActivationSupersededByLaterAbort(t *testing.T) {
+	agent, private, activation, _ := newTestAgent(t)
+	realWriter := func(path string, data []byte) error { return writeFileAtomic(path, data, 0o600) }
+	calls := 0
+	agent.writeState = func(path string, data []byte) error {
+		calls++
+		if calls == 2 {
+			return errors.New("injected final state failure")
+		}
+		return realWriter(path, data)
+	}
+	command := activateCommand(t, private, "cmd-1", 1, testNow().Add(-time.Second).UnixMilli(),
+		testNow().Add(30*time.Second).UnixMilli(), testToken("node-b", "main-region", testNonce), testNonce)
+	if response := agent.Handle(command); response.OK || response.Reason != "state_persist_failed" {
+		t.Fatalf("pending activation response = %+v", response)
+	}
+	if _, err := os.Stat(activation); err != nil {
+		t.Fatalf("pending activation token missing: %v", err)
+	}
+	agent.writeState = realWriter
+	if response := agent.Handle(abortCommand(t, private, "cmd-2", 2, testNonce, "abort")); !response.OK || response.Reason != "token_removed" {
+		t.Fatalf("abort after pending activation = %+v", response)
+	}
+	if response := agent.Handle(command); response.OK || response.Reason != "stale_sequence" {
+		t.Fatalf("superseded pending retry = %+v", response)
+	}
+	if _, err := os.Stat(activation); !os.IsNotExist(err) {
+		t.Fatalf("superseded pending retry rewrote token: %v", err)
+	}
+}
+
+func TestCommandIDConflictRejected(t *testing.T) {
+	agent, private, activation, _ := newTestAgent(t)
+	command := activateCommand(t, private, "cmd-1", 1, testNow().Add(-time.Second).UnixMilli(),
+		testNow().Add(30*time.Second).UnixMilli(), testToken("node-b", "main-region", testNonce), testNonce)
+	if response := agent.Handle(command); !response.OK {
+		t.Fatalf("activation response = %+v", response)
+	}
+	conflict := abortCommand(t, private, "cmd-1", 2, testNonce, "reuse-id")
+	if response := agent.Handle(conflict); response.OK || response.Reason != "command_id_conflict" {
+		t.Fatalf("reused command id response = %+v", response)
+	}
+	if _, err := os.Stat(activation); err != nil {
+		t.Fatalf("command id conflict removed token: %v", err)
+	}
+}
+
+func TestTokenWriteSyncFailureIsApplied(t *testing.T) {
+	agent, private, activation, _ := newTestAgent(t)
+	agent.writeToken = func(path string, data []byte) error {
+		if err := writeFileAtomic(path, data, 0o600); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: injected", errSyncAfterRename)
+	}
+	command := activateCommand(t, private, "cmd-1", 1, testNow().Add(-time.Second).UnixMilli(),
+		testNow().Add(30*time.Second).UnixMilli(), testToken("node-b", "main-region", testNonce), testNonce)
+	response := agent.Handle(command)
+	if !response.OK || response.Reason != "token_written" || !strings.Contains(response.Detail, "directory_sync_unconfirmed") {
+		t.Fatalf("sync-unconfirmed activation response = %+v", response)
+	}
+	if _, err := os.Stat(activation); err != nil {
+		t.Fatalf("activation file missing: %v", err)
+	}
+	state, err := agent.loadState()
+	if err != nil || state.Results["cmd-1"].Reason != "token_written" {
+		t.Fatalf("state after sync-unconfirmed activation = %+v, %v", state, err)
+	}
+}
+
+func TestTokenWriteFailureIsCachedAndNotReexecuted(t *testing.T) {
+	agent, private, activation, _ := newTestAgent(t)
+	calls := 0
+	agent.writeToken = func(path string, data []byte) error {
+		calls++
+		return errors.New("injected token write failure")
+	}
+	command := activateCommand(t, private, "cmd-1", 1, testNow().Add(-time.Second).UnixMilli(),
+		testNow().Add(30*time.Second).UnixMilli(), testToken("node-b", "main-region", testNonce), testNonce)
+	response := agent.Handle(command)
+	if response.OK || response.Reason != "token_write_failed" {
+		t.Fatalf("token write failure response = %+v", response)
+	}
+	if _, err := os.Stat(activation); !os.IsNotExist(err) {
+		t.Fatalf("activation written on failure: %v", err)
+	}
+	retry := agent.Handle(command)
+	if retry.OK || retry.Reason != "token_write_failed" || calls != 1 {
+		t.Fatalf("cached failure retry = %+v calls=%d", retry, calls)
+	}
+}
+
+func TestStateSyncFailureAfterRenameIsApplied(t *testing.T) {
+	agent, private, activation, _ := newTestAgent(t)
+	agent.writeState = func(path string, data []byte) error {
+		if err := writeFileAtomic(path, data, 0o600); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: injected", errSyncAfterRename)
+	}
+	command := activateCommand(t, private, "cmd-1", 1, testNow().Add(-time.Second).UnixMilli(),
+		testNow().Add(30*time.Second).UnixMilli(), testToken("node-b", "main-region", testNonce), testNonce)
+	if response := agent.Handle(command); !response.OK || response.Reason != "token_written" {
+		t.Fatalf("state sync-unconfirmed response = %+v", response)
+	}
+	if _, err := os.Stat(activation); err != nil {
+		t.Fatalf("activation file missing: %v", err)
 	}
 }
