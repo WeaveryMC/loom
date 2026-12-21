@@ -102,6 +102,33 @@ func applyDefaults(config *Config) {
 	}
 }
 
+// configuredFootprints returns every footprint center (the unit footprint followed by
+// its extra footprints) in the order they are moved during failover.
+func configuredFootprints(unit UnitConfig) []ExtraFootprint {
+	footprints := make([]ExtraFootprint, 0, 1+len(unit.ExtraFootprints))
+	footprints = append(footprints, ExtraFootprint{X: unit.X, Z: unit.Z})
+	footprints = append(footprints, unit.ExtraFootprints...)
+	return footprints
+}
+
+// chebyshev returns the L-infinity distance between two footprint centers. Coordinator
+// placements forbid different owners inside a 3x3 footprint plus a two-Region halo, so
+// two separately movable 3x3 footprints need a center distance of at least five.
+func chebyshev(first, second ExtraFootprint) int {
+	dx := first.X - second.X
+	if dx < 0 {
+		dx = -dx
+	}
+	dz := first.Z - second.Z
+	if dz < 0 {
+		dz = -dz
+	}
+	if dx > dz {
+		return dx
+	}
+	return dz
+}
+
 func validateConfig(config Config) error {
 	if strings.TrimSpace(config.MetadataPath) == "" {
 		return errors.New("metadata_path is required")
@@ -113,6 +140,10 @@ func validateConfig(config Config) error {
 		return errors.New("at least one failover unit is required")
 	}
 	names := make(map[string]struct{}, len(config.Units))
+	var configurations []struct {
+		unit      string
+		footprint ExtraFootprint
+	}
 	for _, unit := range config.Units {
 		if strings.TrimSpace(unit.Name) == "" {
 			return errors.New("unit name is required")
@@ -124,12 +155,18 @@ func validateConfig(config Config) error {
 		if len(unit.Worlds) == 0 {
 			return fmt.Errorf("unit %s requires at least one world", unit.Name)
 		}
-		seenFootprints := map[ExtraFootprint]struct{}{{X: unit.X, Z: unit.Z}: {}}
-		for _, extra := range unit.ExtraFootprints {
-			if _, exists := seenFootprints[extra]; exists {
-				return fmt.Errorf("unit %s has duplicate footprint %d,%d", unit.Name, extra.X, extra.Z)
+		for _, footprint := range configuredFootprints(unit) {
+			for _, existing := range configurations {
+				if chebyshev(footprint, existing.footprint) < 5 {
+					return fmt.Errorf("unit %s footprint %d,%d overlaps unit %s footprint %d,%d: "+
+						"footprints of separately moving pieces must be at least five Regions apart",
+						unit.Name, footprint.X, footprint.Z, existing.unit, existing.footprint.X, existing.footprint.Z)
+				}
 			}
-			seenFootprints[extra] = struct{}{}
+			configurations = append(configurations, struct {
+				unit      string
+				footprint ExtraFootprint
+			}{unit: unit.Name, footprint: footprint})
 		}
 		if len(unit.Nodes) == 0 {
 			return fmt.Errorf("unit %s requires at least one node", unit.Name)
@@ -230,39 +267,76 @@ func unitNode(unit UnitConfig, nodeID string) (NodeConfig, int, error) {
 	return NodeConfig{}, -1, fmt.Errorf("placement owner %s is not configured for unit %s", nodeID, unit.Name)
 }
 
-func (supervisor *Supervisor) moveUnit(ctx context.Context, unit UnitConfig, targetOwner, previousOwner string) error {
-	type footprint struct {
-		x int
-		z int
-	}
-	footprints := make([]footprint, 0, 1+len(unit.ExtraFootprints))
-	footprints = append(footprints, footprint{x: unit.X, z: unit.Z})
-	for _, extra := range unit.ExtraFootprints {
-		footprints = append(footprints, footprint{x: extra.X, z: extra.Z})
-	}
-	type movedFootprint struct {
-		world string
-		footprint
-	}
-	moved := make([]movedFootprint, 0, len(unit.Worlds)*len(footprints))
-	for _, world := range unit.Worlds {
-		for _, current := range footprints {
-			if _, err := supervisor.coordinator.MoveFootprint(ctx, world, current.x, current.z, targetOwner,
-				coordinator.PlacementActive); err != nil {
-				for index := len(moved) - 1; index >= 0; index-- {
-					if _, rollbackErr := supervisor.coordinator.MoveFootprint(ctx, moved[index].world,
-						moved[index].x, moved[index].z, previousOwner, coordinator.PlacementActive); rollbackErr != nil {
-						supervisor.logf("rollback of unit %s world %s footprint %d,%d to %s failed: %v", unit.Name,
-							moved[index].world, moved[index].x, moved[index].z, previousOwner, rollbackErr)
-					}
-				}
-				return fmt.Errorf("move unit %s world %s footprint %d,%d to %s: %w", unit.Name, world,
-					current.x, current.z, targetOwner, err)
-			}
-			moved = append(moved, movedFootprint{world: world, footprint: current})
+type movedPlacement struct {
+	world     string
+	footprint ExtraFootprint
+	state     coordinator.PlacementState
+}
+
+// rollbackMoved restores previously moved footprints in reverse order, including each
+// footprint's pre-failover placement state.
+func (supervisor *Supervisor) rollbackMoved(ctx context.Context, unit UnitConfig, previousOwner string,
+	moved []movedPlacement) error {
+	var failures []string
+	for index := len(moved) - 1; index >= 0; index-- {
+		rollbackState := moved[index].state
+		if rollbackState == "" {
+			rollbackState = coordinator.PlacementActive
+		}
+		if _, err := supervisor.coordinator.MoveFootprint(ctx, moved[index].world, moved[index].footprint.X,
+			moved[index].footprint.Z, previousOwner, rollbackState); err != nil {
+			supervisor.logf("rollback of unit %s world %s footprint %d,%d to %s failed: %v", unit.Name,
+				moved[index].world, moved[index].footprint.X, moved[index].footprint.Z, previousOwner, err)
+			failures = append(failures, err.Error())
 		}
 	}
+	if len(failures) > 0 {
+		return fmt.Errorf("rollback unit %s to %s failed: %s", unit.Name, previousOwner, strings.Join(failures, "; "))
+	}
 	return nil
+}
+
+// moveUnit moves every configured footprint of the unit to targetOwner and returns the
+// pre-move state of each moved footprint so a later start/readiness failure can roll the
+// whole unit back without losing planned/draining state. A failure while moving rolls back
+// everything moved so far.
+func (supervisor *Supervisor) moveUnit(ctx context.Context, unit UnitConfig, targetOwner,
+	previousOwner string) ([]movedPlacement, error) {
+	footprints := configuredFootprints(unit)
+	previousStates := make(map[string]coordinator.PlacementState)
+	if metadata, err := coordinator.LoadMetadata(supervisor.config.MetadataPath); err == nil {
+		for _, world := range unit.Worlds {
+			for _, current := range footprints {
+				state := coordinator.PlacementActive
+				for _, placement := range metadata.Placements {
+					if placement.World == world && placement.X == current.X && placement.Z == current.Z {
+						state = placement.State
+						break
+					}
+				}
+				previousStates[fmt.Sprintf("%s/%d/%d", world, current.X, current.Z)] = state
+			}
+		}
+	}
+	moved := make([]movedPlacement, 0, len(unit.Worlds)*len(footprints))
+	for _, world := range unit.Worlds {
+		for _, current := range footprints {
+			previousState := previousStates[fmt.Sprintf("%s/%d/%d", world, current.X, current.Z)]
+			if previousState == "" {
+				previousState = coordinator.PlacementActive
+			}
+			if _, err := supervisor.coordinator.MoveFootprint(ctx, world, current.X, current.Z, targetOwner,
+				coordinator.PlacementActive); err != nil {
+				if rollbackErr := supervisor.rollbackMoved(ctx, unit, previousOwner, moved); rollbackErr != nil {
+					supervisor.logf("unit %s: %v", unit.Name, rollbackErr)
+				}
+				return nil, fmt.Errorf("move unit %s world %s footprint %d,%d to %s: %w", unit.Name, world,
+					current.X, current.Z, targetOwner, err)
+			}
+			moved = append(moved, movedPlacement{world: world, footprint: current, state: previousState})
+		}
+	}
+	return moved, nil
 }
 
 func (supervisor *Supervisor) checkNode(ctx context.Context, node NodeConfig) error {
@@ -297,7 +371,8 @@ func (supervisor *Supervisor) failover(ctx context.Context, unit UnitConfig, cur
 	for step := 1; step < len(unit.Nodes); step++ {
 		candidate := unit.Nodes[(currentIndex+step)%len(unit.Nodes)]
 		supervisor.logf("unit %s: trying standby %s (current %s)", unit.Name, candidate.ID, currentID)
-		if err := supervisor.moveUnit(ctx, unit, candidate.ID, currentID); err != nil {
+		moved, err := supervisor.moveUnit(ctx, unit, candidate.ID, currentID)
+		if err != nil {
 			supervisor.logf("unit %s: placement move to %s failed: %v", unit.Name, candidate.ID, err)
 			continue
 		}
@@ -305,7 +380,7 @@ func (supervisor *Supervisor) failover(ctx context.Context, unit UnitConfig, cur
 		if len(candidate.Start) > 0 {
 			if err := supervisor.commandRunner(ctx, candidate.Start, timeout); err != nil {
 				supervisor.logf("unit %s: start command for %s failed: %v", unit.Name, candidate.ID, err)
-				if rollbackErr := supervisor.moveUnit(ctx, unit, currentID, candidate.ID); rollbackErr != nil {
+				if rollbackErr := supervisor.rollbackMoved(ctx, unit, currentID, moved); rollbackErr != nil {
 					supervisor.logf("unit %s: rollback to %s failed: %v", unit.Name, currentID, rollbackErr)
 				}
 				continue
@@ -313,7 +388,7 @@ func (supervisor *Supervisor) failover(ctx context.Context, unit UnitConfig, cur
 		}
 		if err := supervisor.waitReady(ctx, candidate); err != nil {
 			supervisor.logf("unit %s: standby %s not ready: %v", unit.Name, candidate.ID, err)
-			if rollbackErr := supervisor.moveUnit(ctx, unit, currentID, candidate.ID); rollbackErr != nil {
+			if rollbackErr := supervisor.rollbackMoved(ctx, unit, currentID, moved); rollbackErr != nil {
 				supervisor.logf("unit %s: rollback to %s failed: %v", unit.Name, currentID, rollbackErr)
 			}
 			continue
