@@ -31,6 +31,14 @@ standby 启动命令耗时；`ready_observed` 给出就绪轮询耗时；`failed
 ready_ms` 从“达到失败门限、决定 failover”起算，不含故障发现本身。这些字段只做观测，不改变健康
 检查、placement 事务、回滚或就绪语义。
 
+## standby 激活 token
+
+当 standby 运行 Loom standby JVM（ShreddedPaper 的 `loom.standby-enabled`）时，supervisor 可在 placement 迁移与可选 `start` 命令之后、就绪轮询之前，为 standby 发放激活 token。在 failover 配置的节点项中设置：
+
+- `activation_file`：本地激活 token 文件路径（临时文件 + fsync + rename 原子写入，权限 0600）。token 绑定 `protocol_version=1`、候选 `node_id`/`owner_node_id`、`unit`、迁移后的 unit main/extra footprints 最大 `placement_generation`、随机 `activation_nonce`、`issued_at_ms` 与 `ttl_ms`（配置 `activation_ttl_millis`，默认 30000；1000..3600000）。`expected_lease_epoch=0` 表示 epoch 校验仍交给激活后的 authority。
+- 就绪失败时 supervisor 在回滚 placement 之前删除 token，避免未就绪的 standby 留下可用 token。
+- token 只负责打开 standby 激活门；placement/lease 授权仍由激活后的 restore/acquire/ForceHandoff 路径强制。
+
 ## WorldData 锚点前置步骤
 
 在已有部署上启用 `extra_footprints: [{"x": 0, "z": 0}]` 前，必须先在 coordinator metadata 中

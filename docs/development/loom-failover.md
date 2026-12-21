@@ -73,6 +73,14 @@ parsing wall-clock timestamps:
 These fields are observational only; they do not change health checks, placement transactions,
 rollback, or readiness semantics.
 
+## Standby activation token
+
+When the standby runs a Loom standby JVM (`loom.standby-enabled` in ShreddedPaper), the supervisor can issue its activation token after the placement move and the optional `start` command, immediately before readiness polling. Configure it per standby node in the failover config:
+
+- `activation_file`: path of the local activation token file (written atomically with temp file + fsync + rename, mode 0600). The token binds `protocol_version=1`, candidate `node_id`/`owner_node_id`, `unit`, the maximum `placement_generation` across the moved unit main/extra footprints, a random `activation_nonce`, `issued_at_ms` and `ttl_ms` (config `activation_ttl_millis`, default 30000; 1000..3600000). `expected_lease_epoch=0` leaves epoch checking to the authority after activation.
+- On readiness failure the supervisor removes the token before rolling placement back, so a standby that never became ready does not keep a usable token.
+- The token only opens the standby gate; placement and lease authority are still enforced by the standby's restore/acquire/ForceHandoff path after activation.
+
 ## WorldData anchor prerequisite
 
 Before enabling `extra_footprints: [{"x": 0, "z": 0}]` on an existing deployment, initialise the

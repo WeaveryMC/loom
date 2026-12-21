@@ -562,3 +562,77 @@ func TestSupervisorLogsPhase0TimingFields(t *testing.T) {
 		}
 	}
 }
+
+func TestSupervisorWritesStandbyActivationToken(t *testing.T) {
+	directory := t.TempDir()
+	metadataPath := setupTestMetadata(t, directory, "node-a")
+	bFile := filepath.Join(directory, "node-b.up")
+	tokenFile := filepath.Join(directory, "standby.activation")
+	config := testConfig(metadataPath, directory, 1, NodeConfig{
+		ID: "node-b", Check: checkFile(bFile), Start: touchFile(bFile), ActivationFile: tokenFile,
+	})
+	supervisor, err := newSupervisor(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.logf = func(format string, args ...any) { t.Logf(format, args...) }
+	if err := supervisor.tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(tokenFile)
+	if err != nil {
+		t.Fatalf("activation token was not written: %v", err)
+	}
+	fields := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			t.Fatalf("malformed activation token line %q", line)
+		}
+		fields[key] = value
+	}
+	for key, want := range map[string]string{
+		"protocol_version": "1", "node_id": "node-b", "owner_node_id": "node-b",
+		"unit": "spawn-unit", "expected_lease_epoch": "0", "ttl_ms": "30000",
+	} {
+		if fields[key] != want {
+			t.Fatalf("activation token %s=%q, want %q\n%s", key, fields[key], want, raw)
+		}
+	}
+	if len(fields["placement_generation"]) == 0 || fields["placement_generation"] == "0" {
+		t.Fatalf("activation token placement_generation missing/zero: %q", fields["placement_generation"])
+	}
+	if len(fields["activation_nonce"]) != 32 {
+		t.Fatalf("activation token nonce=%q, want 32 hex characters", fields["activation_nonce"])
+	}
+	if fields["issued_at_ms"] == "" || fields["issued_at_ms"] == "0" {
+		t.Fatalf("activation token issued_at_ms missing: %q", fields["issued_at_ms"])
+	}
+}
+
+func TestSupervisorRemovesActivationTokenWhenStandbyNotReady(t *testing.T) {
+	directory := t.TempDir()
+	metadataPath := setupTestMetadata(t, directory, "node-a")
+	tokenFile := filepath.Join(directory, "standby.activation")
+	config := testConfig(metadataPath, directory, 1, NodeConfig{
+		ID: "node-b", Check: checkFile(filepath.Join(directory, "node-b.up")), Start: []string{"true"},
+		ActivationFile: tokenFile,
+	})
+	config.ReadyTimeoutMillis = 50
+	supervisor, err := newSupervisor(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor.logf = func(format string, args ...any) { t.Logf(format, args...) }
+	if err := supervisor.tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(tokenFile); !os.IsNotExist(err) {
+		t.Fatalf("activation token was not removed after readiness failure: %v", err)
+	}
+	for _, world := range testWorlds {
+		if owner := unitOwner(t, metadataPath, world); owner != "node-a" {
+			t.Fatalf("world %s was not rolled back to node-a: owner=%s", world, owner)
+		}
+	}
+}
