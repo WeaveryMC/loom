@@ -782,3 +782,31 @@ func TestSupervisorWritesSignedActivationToken(t *testing.T) {
 		t.Fatalf("signed activation token signature did not verify for canonical payload: %q", canonical)
 	}
 }
+
+func TestValidateActivationSigning(t *testing.T) {
+	directory := t.TempDir()
+	badKey := filepath.Join(directory, "bad.key")
+	if err := os.WriteFile(badKey, []byte("AAAA\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateActivationSigning(Config{ActivationSigningKey: badKey}); err == nil {
+		t.Fatal("invalid signing key was accepted at startup")
+	}
+	seed := make([]byte, ed25519.SeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		t.Fatal(err)
+	}
+	goodKey := filepath.Join(directory, "good.key")
+	if err := os.WriteFile(goodKey, []byte(base64.StdEncoding.EncodeToString(seed)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateActivationSigning(Config{ActivationSigningKey: goodKey, ActivationSigningKeyID: "key-1"}); err != nil {
+		t.Fatalf("valid signing key/config was rejected: %v", err)
+	}
+	if err := validateActivationSigning(Config{ActivationSigningKeyID: "bad id"}); err == nil {
+		t.Fatal("invalid activation_signing_key_id was accepted")
+	}
+	if err := validateActivationSigning(Config{}); err != nil {
+		t.Fatalf("empty signing config must stay valid (v1 compatibility): %v", err)
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -78,6 +79,22 @@ type Supervisor struct {
 	firstFailure  map[string]time.Time
 }
 
+var activationSigningKeyIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+
+// validateActivationSigning fails fast at startup when a configured signing key cannot be
+// loaded or the key ID cannot be represented in the key=value token line.
+func validateActivationSigning(config Config) error {
+	if config.ActivationSigningKey != "" {
+		if _, err := loadActivationSigningKey(config.ActivationSigningKey); err != nil {
+			return err
+		}
+	}
+	if config.ActivationSigningKeyID != "" && !activationSigningKeyIDPattern.MatchString(config.ActivationSigningKeyID) {
+		return fmt.Errorf("activation_signing_key_id must match [A-Za-z0-9_.-]{1,64}")
+	}
+	return nil
+}
+
 func loadConfig(path string) (Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -91,6 +108,9 @@ func loadConfig(path string) (Config, error) {
 	}
 	applyDefaults(&config)
 	if err := validateConfig(config); err != nil {
+		return Config{}, err
+	}
+	if err := validateActivationSigning(config); err != nil {
 		return Config{}, err
 	}
 	return config, nil
@@ -225,6 +245,9 @@ func validateConfig(config Config) error {
 
 func newSupervisor(ctx context.Context, config Config) (*Supervisor, error) {
 	if err := validateConfig(config); err != nil {
+		return nil, err
+	}
+	if err := validateActivationSigning(config); err != nil {
 		return nil, err
 	}
 	store, err := coordinator.NewFileStore(config.MetadataPath)
