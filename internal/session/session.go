@@ -188,10 +188,11 @@ func (e *PlayerDataVersionConflictError) Unwrap() error { return ErrPlayerDataVe
 
 // Store owns one bbolt file. mu excludes Close from every transaction.
 type Store struct {
-	mu   sync.RWMutex
-	db   *bolt.DB
-	path string
-	lock *os.File
+	mu     sync.RWMutex
+	db     *bolt.DB
+	path   string
+	lock   *os.File
+	shared bool
 }
 
 // Open opens or creates root/sessions.db and both independent buckets.
@@ -702,6 +703,11 @@ func (record PlayerDataRecord) validate() error {
 func (store *Store) Close() error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	// OpenAtDB attaches the store to an authority-owned database. The facade
+	// must not close a shared DB; the authority owns lifecycle (W0 §7).
+	if store.shared {
+		return nil
+	}
 	if store.db == nil {
 		return nil
 	}

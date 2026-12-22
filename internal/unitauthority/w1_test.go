@@ -1,6 +1,7 @@
 package unitauthority
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -151,5 +152,30 @@ func TestW1ErrorCodes(t *testing.T) {
 	}
 	if ErrorCode(errors.New("x")) != "UNKNOWN" {
 		t.Fatal("unknown code")
+	}
+}
+
+func TestFacadeCloseSharedDBAuthorityOwned(t *testing.T) {
+	s, c, _ := openTest(t)
+	if _, err := s.CreateUnit("authority", "create-u1", mustPlan(t, c)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BootstrapUnit("authority", "boot-u1", "U1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AcquirePlayer("node-a", "acq-p1", "U1", "node-a", Player1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SessionStore().Close(); err != nil {
+		t.Fatalf("facade Close on shared DB must be no-op: %v", err)
+	}
+	if _, err := s.SessionStore().Query(context.Background(), "node-a", Player1); err != nil {
+		t.Fatalf("authority DB closed by facade Close: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SessionStore().Query(context.Background(), "node-a", Player1); err == nil {
+		t.Fatal("facade still usable after authority Close")
 	}
 }

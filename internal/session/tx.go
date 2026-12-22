@@ -29,7 +29,7 @@ func OpenAtDB(db *bolt.DB) (*Store, error) {
 	}); err != nil {
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, shared: true}, nil
 }
 
 func putRecordTx(tx *bolt.Tx, record Record) error {
