@@ -3,6 +3,7 @@ package unitauthority
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -29,6 +30,8 @@ var (
 	ledgerBucket       = []byte("handoff_ledger")
 	entitiesBucket     = []byte("entity_fences")
 	regionFencesBucket = []byte("region_fences")
+	eventsBucket       = []byte("events")
+	metaBucket         = []byte("meta")
 	idemBucket         = []byte("idempotency")
 )
 
@@ -68,7 +71,7 @@ func Open(root string, seed []byte, opts Options) (*Store, error) {
 		return nil, err
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{unitsBucket, leasesBucket, transfersBucket, ledgerBucket, entitiesBucket, regionFencesBucket, idemBucket} {
+		for _, b := range [][]byte{unitsBucket, leasesBucket, transfersBucket, ledgerBucket, entitiesBucket, regionFencesBucket, eventsBucket, metaBucket, idemBucket} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}
@@ -161,6 +164,7 @@ func (s *Store) Recover() error {
 			{ledgerBucket, func(v []byte) error { var l LedgerRecord; return json.Unmarshal(v, &l) }},
 			{entitiesBucket, func(v []byte) error { var e EntityFence; return json.Unmarshal(v, &e) }},
 			{regionFencesBucket, func(v []byte) error { var f RegionFence; return json.Unmarshal(v, &f) }},
+			{eventsBucket, func(v []byte) error { var e AuthorityEvent; return json.Unmarshal(v, &e) }},
 		} {
 			bkt := tx.Bucket(b.name)
 			if bkt == nil {
@@ -201,6 +205,33 @@ func getJSON(b *bolt.Bucket, key []byte, v any) (bool, error) {
 	return true, nil
 }
 
+func nextEventSequence(tx *bolt.Tx) (uint64, error) {
+	b := tx.Bucket(metaBucket)
+	var seq uint64
+	if v := b.Get([]byte("event_seq")); len(v) == 8 {
+		seq = binary.BigEndian.Uint64(v)
+	}
+	seq++
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], seq)
+	if err := b.Put([]byte("event_seq"), buf[:]); err != nil {
+		return 0, err
+	}
+	return seq, nil
+}
+
+func appendEvent(tx *bolt.Tx, ev AuthorityEvent) error {
+	seq, err := nextEventSequence(tx)
+	if err != nil {
+		return err
+	}
+	ev.Sequence = seq
+	ev.AtMs = time.Now().UnixMilli()
+	var key [8]byte
+	binary.BigEndian.PutUint64(key[:], seq)
+	return putJSON(tx.Bucket(eventsBucket), key[:], ev)
+}
+
 func getUnit(tx *bolt.Tx, id string) (Unit, error) {
 	var u Unit
 	ok, err := getJSON(tx.Bucket(unitsBucket), []byte(id), &u)
@@ -212,7 +243,12 @@ func getUnit(tx *bolt.Tx, id string) (Unit, error) {
 	}
 	return u, nil
 }
-func putUnit(tx *bolt.Tx, u Unit) error { return putJSON(tx.Bucket(unitsBucket), []byte(u.UnitID), u) }
+func putUnit(tx *bolt.Tx, u Unit) error {
+	if err := putJSON(tx.Bucket(unitsBucket), []byte(u.UnitID), u); err != nil {
+		return err
+	}
+	return appendEvent(tx, AuthorityEvent{Kind: "ownership", UnitID: u.UnitID, Owner: u.Owner, State: u.State, OwnershipEpoch: u.OwnershipEpoch, AuthorityVersion: u.AuthorityVersion})
+}
 func getLease(tx *bolt.Tx, id string) (Lease, error) {
 	var l Lease
 	ok, err := getJSON(tx.Bucket(leasesBucket), []byte(id), &l)
@@ -225,7 +261,14 @@ func getLease(tx *bolt.Tx, id string) (Lease, error) {
 	return l, nil
 }
 func putLease(tx *bolt.Tx, l Lease) error {
-	return putJSON(tx.Bucket(leasesBucket), []byte(l.LeaseID), l)
+	if err := putJSON(tx.Bucket(leasesBucket), []byte(l.LeaseID), l); err != nil {
+		return err
+	}
+	state := "ACTIVE"
+	if l.Revoked {
+		state = "REVOKED"
+	}
+	return appendEvent(tx, AuthorityEvent{Kind: "lease", UnitID: l.UnitID, LeaseID: l.LeaseID, Owner: l.Owner, State: state, OwnershipEpoch: l.Epoch, AuthorityVersion: l.AuthorityVersion})
 }
 func getTransfer(tx *bolt.Tx, id string) (Transfer, error) {
 	var t Transfer
@@ -239,7 +282,10 @@ func getTransfer(tx *bolt.Tx, id string) (Transfer, error) {
 	return t, nil
 }
 func putTransfer(tx *bolt.Tx, t Transfer) error {
-	return putJSON(tx.Bucket(transfersBucket), []byte(t.TransferID), t)
+	if err := putJSON(tx.Bucket(transfersBucket), []byte(t.TransferID), t); err != nil {
+		return err
+	}
+	return appendEvent(tx, AuthorityEvent{Kind: "transfer", UnitID: t.UnitID, TransferID: t.TransferID, Owner: t.Target, State: t.Phase, OwnershipEpoch: t.TargetEpoch, AuthorityVersion: t.AuthorityVersion})
 }
 func ledgerKey(kind, uuid, opID string) []byte { return []byte(kind + "|" + uuid + "|" + opID) }
 func getLedger(tx *bolt.Tx, key []byte) (LedgerRecord, error) {

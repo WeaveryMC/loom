@@ -12,10 +12,12 @@ import (
 )
 
 type signingKey struct {
-	priv   ed25519.PrivateKey
-	pub    ed25519.PublicKey
-	status string // active | verify_only | revoked
-	seed   []byte
+	priv        ed25519.PrivateKey
+	pub         ed25519.PublicKey
+	status      string // active | verify_only | revoked
+	seed        []byte
+	notBeforeMs int64
+	notAfterMs  int64
 }
 
 // TokenSigner implements the W0 token format: key_id is the lower-case hex
@@ -28,13 +30,18 @@ type TokenSigner struct {
 	keys          map[string]*signingKey
 	keysetVersion uint64
 	root          string // empty for in-memory test signer; non-empty persists keyring/keyset
+	rootPriv      ed25519.PrivateKey
+	rootPub       ed25519.PublicKey
+	rootKeyID     string
+	rootSeed      []byte
 }
 
 func NewTokenSigner(authorityID string, seed []byte) (*TokenSigner, error) {
 	if authorityID == "" {
 		authorityID = "b1-w05-authority"
 	}
-	s := &TokenSigner{authorityID: authorityID, keys: map[string]*signingKey{}}
+	rootPriv, rootPub, rootID := deriveRoot(seed)
+	s := &TokenSigner{authorityID: authorityID, keys: map[string]*signingKey{}, rootPriv: rootPriv, rootPub: rootPub, rootKeyID: rootID, rootSeed: append([]byte(nil), seed...)}
 	if err := s.addKey(seed, true); err != nil {
 		return nil, err
 	}
@@ -46,11 +53,7 @@ func (s *TokenSigner) addKey(seed []byte, current bool) error {
 		sum := sha256.Sum256([]byte(time.Now().String()))
 		seed = sum[:]
 	}
-	keySeed := sha256.Sum256(append([]byte("b1-w05-token-key:"), seed...))
-	priv := ed25519.NewKeyFromSeed(keySeed[:])
-	pub := priv.Public().(ed25519.PublicKey)
-	sum := sha256.Sum256(pub)
-	id := hex.EncodeToString(sum[:])
+	priv, pub, id := deriveKey(seed)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if current {
@@ -60,12 +63,13 @@ func (s *TokenSigner) addKey(seed []byte, current bool) error {
 			}
 		}
 	}
+	now := time.Now()
 	s.keys[id] = &signingKey{priv: priv, pub: pub, status: func() string {
 		if current {
 			return "active"
 		}
 		return "verify_only"
-	}(), seed: append([]byte(nil), seed...)}
+	}(), seed: append([]byte(nil), seed...), notBeforeMs: now.Add(-24 * time.Hour).UnixMilli(), notAfterMs: now.Add(365 * 24 * time.Hour).UnixMilli()}
 	if current {
 		s.current = id
 	}
@@ -188,6 +192,10 @@ func (s *TokenSigner) Verify(token string, now time.Time) (TokenClaims, error) {
 	authorityID := s.authorityID
 	s.mu.Unlock()
 	if !ok || key.status == "revoked" || authorityID != claims.AuthorityID {
+		return claims, ErrTokenInvalid
+	}
+	nowMs := now.UnixMilli()
+	if (key.notBeforeMs > 0 && nowMs < key.notBeforeMs) || (key.notAfterMs > 0 && nowMs > key.notAfterMs) {
 		return claims, ErrTokenInvalid
 	}
 	sig, err := hex.DecodeString(claims.SignatureHex)

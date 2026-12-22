@@ -411,8 +411,46 @@ func (s *Store) RevokeUnitLease(caller, opID, leaseID string) (Lease, error) {
 	return out, err
 }
 
+// validateLeaseTx validates lease/token/unit/fence bindings in one caller tx.
+// It never opens a second transaction; all ownership/epoch/high-water checks
+// use the same snapshot as lease revocation/expiry checks.
+func (s *Store) validateLeaseTx(tx *bolt.Tx, leaseID, node string) (Lease, Unit, error) {
+	l, err := getLease(tx, leaseID)
+	if err != nil {
+		return Lease{}, Unit{}, err
+	}
+	if l.Revoked {
+		return Lease{}, Unit{}, ErrLeaseRevoked
+	}
+	u, err := getUnit(tx, l.UnitID)
+	if err != nil {
+		return Lease{}, Unit{}, err
+	}
+	if l.Owner != node || l.Epoch != u.OwnershipEpoch || u.Owner != node || u.State != StateActive || u.LeaseID != leaseID || u.HighWaterEpoch != l.Epoch {
+		return Lease{}, Unit{}, ErrOldEpoch
+	}
+	claims, err := s.signer.Verify(l.Token, s.nowTime())
+	if err != nil {
+		return Lease{}, Unit{}, err
+	}
+	if claims.LeaseID != leaseID || claims.UnitID != u.UnitID || claims.OwnerNode != node || claims.OwnershipEpoch != u.OwnershipEpoch ||
+		claims.ExpiresAtMs != l.ExpiresAt.UnixMilli() || claims.AuthorityVersion != l.AuthorityVersion {
+		return Lease{}, Unit{}, ErrTokenInvalid
+	}
+	if !s.nowTime().Before(l.ExpiresAt) || !s.nowTime().Add(s.safetyMargin).Before(l.ExpiresAt) {
+		return Lease{}, Unit{}, ErrLeaseExpired
+	}
+	for _, r := range u.CoreRegions {
+		f, err := getRegionFence(tx, u.World, r)
+		if err != nil || f.UnitID != u.UnitID || f.Owner != node || f.OwnershipEpoch != u.OwnershipEpoch || f.HighWaterEpoch != u.HighWaterEpoch {
+			return Lease{}, Unit{}, ErrOldEpoch
+		}
+	}
+	return l, u, nil
+}
+
 // ValidateLease verifies the authority-issued token, expiry, revocation,
-// owner/epoch and unit current lease binding.
+// owner/epoch and unit current lease binding in one read transaction.
 func (s *Store) ValidateLease(leaseID, node string) (Lease, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -421,30 +459,9 @@ func (s *Store) ValidateLease(leaseID, node string) (Lease, error) {
 	}
 	var out Lease
 	err := s.db.View(func(tx *bolt.Tx) error {
-		l, err := getLease(tx, leaseID)
+		l, _, err := s.validateLeaseTx(tx, leaseID, node)
 		if err != nil {
 			return err
-		}
-		if l.Revoked {
-			return ErrLeaseRevoked
-		}
-		u, err := getUnit(tx, l.UnitID)
-		if err != nil {
-			return err
-		}
-		if l.Owner != node || l.Epoch != u.OwnershipEpoch || u.Owner != node || u.State != StateActive || u.LeaseID != leaseID {
-			return ErrOldEpoch
-		}
-		claims, err := s.signer.Verify(l.Token, s.nowTime())
-		if err != nil {
-			return err
-		}
-		if claims.LeaseID != leaseID || claims.UnitID != u.UnitID || claims.OwnerNode != node || claims.OwnershipEpoch != u.OwnershipEpoch ||
-			claims.ExpiresAtMs != l.ExpiresAt.UnixMilli() || claims.AuthorityVersion != l.AuthorityVersion {
-			return ErrTokenInvalid
-		}
-		if !s.nowTime().Before(l.ExpiresAt) || !s.nowTime().Add(s.safetyMargin).Before(l.ExpiresAt) {
-			return ErrLeaseExpired
 		}
 		out = l
 		return nil
@@ -452,37 +469,35 @@ func (s *Store) ValidateLease(leaseID, node string) (Lease, error) {
 	return out, err
 }
 
-// AuthorizeUnitWrite is the boundary write check (not a per-tick RPC).
+// AuthorizeUnitWrite is the boundary write check (not a per-tick RPC). It runs
+// as a single write transaction so lease revocation/ownership changes cannot
+// race between the lease and unit/fence checks, and it requires the lease to
+// belong to the requested unit (same-owner U1/U2 leases are not fungible).
 func (s *Store) AuthorizeUnitWrite(unitID, node string, epoch uint64, leaseID string) error {
-	if _, err := s.ValidateLease(leaseID, node); err != nil {
-		return err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.requireReady(); err != nil {
 		return err
 	}
-	var u Unit
-	if err := s.db.View(func(tx *bolt.Tx) error {
-		var err error
-		u, err = getUnit(tx, unitID)
+	return s.db.Update(func(tx *bolt.Tx) error {
+		l, u, err := s.validateLeaseTx(tx, leaseID, node)
 		if err != nil {
 			return err
 		}
-		if u.State != StateActive || u.Owner != node || u.OwnershipEpoch != epoch || u.HighWaterEpoch != epoch {
+		if l.UnitID != unitID || u.UnitID != unitID {
+			return ErrOldEpoch
+		}
+		if u.State != StateActive || u.Owner != node || u.OwnershipEpoch != epoch || u.HighWaterEpoch != epoch || l.Epoch != epoch {
 			return ErrOldEpoch
 		}
 		for _, r := range u.CoreRegions {
 			f, err := getRegionFence(tx, u.World, r)
-			if err != nil || f.Owner != node || f.OwnershipEpoch != epoch || f.HighWaterEpoch != epoch {
+			if err != nil || f.UnitID != u.UnitID || f.Owner != node || f.OwnershipEpoch != epoch || f.HighWaterEpoch != epoch {
 				return ErrOldEpoch
 			}
 		}
 		return nil
-	}); err != nil {
-		return err
-	}
-	return nil
+	})
 }
 
 func (s *Store) SealUnitBoundary(caller, opID, unitID string, epoch, seq uint64, checksum string) (Unit, error) {

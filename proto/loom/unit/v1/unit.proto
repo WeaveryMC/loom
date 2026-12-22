@@ -34,6 +34,8 @@ service UnitAuthorityService {
   rpc GetRegionFence(GetRegionFenceRequest) returns (RegionFence);
   rpc GetTransfer(GetTransferRequest) returns (UnitTransfer);
   rpc GetLedger(GetLedgerRequest) returns (LedgerRecord);
+  rpc GetEvents(GetEventsRequest) returns (GetEventsResponse);
+  rpc WatchOwnership(WatchOwnershipRequest) returns (stream AuthorityEvent);
 }
 
 message Region { int32 x = 1; int32 z = 2; }
@@ -82,6 +84,7 @@ message RegionFence {
   uint64 ownership_epoch = 5; uint64 high_water_epoch = 6; uint64 authority_version = 7;
 }
 message LedgerRecord {
+  reserved 11;
   string kind = 1; string uuid = 2; string op_id = 3; string source_unit = 4; string source_owner = 5;
   uint64 source_epoch = 6; string target_unit = 7; string target_owner = 8; uint64 target_epoch = 9;
   string state = 10; string checksum = 12; uint64 version = 13;
@@ -108,8 +111,17 @@ message AuthorizeUnitWriteResponse { bool allowed = 1; }
 message GetRegionFenceRequest { string world = 1; Region region = 2; }
 message GetTransferRequest { string transfer_id = 1; }
 message GetLedgerRequest { string kind = 1; string uuid = 2; string op_id = 3; }
+message AuthorityEvent {
+  uint64 sequence = 1; string kind = 2; string unit_id = 3; string lease_id = 4; string transfer_id = 5;
+  string owner = 6; string state = 7; uint64 ownership_epoch = 8; uint64 authority_version = 9; int64 at_ms = 10;
+}
+message GetEventsRequest { uint64 after_sequence = 1; }
+message GetEventsResponse { repeated AuthorityEvent events = 1; }
+message WatchOwnershipRequest { uint64 after_sequence = 1; }
 
 // Stable W0/W1 error codes (Status details code); success is OK.
+// request_id in requests is the W0 idempotency_id (Go opID alias); both names
+// are frozen as the same idempotency key.
 enum UnitErrorCode {
   UNIT_ERROR_CODE_UNSPECIFIED = 0;
   OK = 1;
@@ -121,4 +133,10 @@ enum UnitErrorCode {
   IDEMPOTENCY_CONFLICT = 7;
   OUT_OF_RANGE = 8;
   UNAVAILABLE = 9;
+  UNAUTHENTICATED = 10;
+  RESOURCE_EXHAUSTED = 11;
+  ABORTED = 12;
+  INTERNAL = 13;
+  UNKNOWN = 14;
+  ALREADY_EXISTS = 15;
 }

@@ -49,7 +49,26 @@ var (
 	ErrHEpoch              = errors.New("H baseline epoch mismatch")
 	ErrHOutOfRange         = errors.New("H read outside H\\T footprint")
 	ErrHWriteDenied        = errors.New("H is read-only; writes are not allowed")
+	ErrUnauthenticated     = errors.New("unauthenticated authority caller/token")
+	ErrResourceExhausted   = errors.New("authority resource exhausted")
+	ErrAborted             = errors.New("authority operation aborted")
 )
+
+// AuthorityEvent is the W1 watch/event projection for W2/W5. It is appended
+// in the same authority transaction as ownership/lease/transfer mutations
+// (keyset changes use store key-rotation methods).
+type AuthorityEvent struct {
+	Sequence         uint64 `json:"sequence"`
+	Kind             string `json:"kind"` // ownership | lease | transfer | keyset
+	UnitID           string `json:"unit_id,omitempty"`
+	LeaseID          string `json:"lease_id,omitempty"`
+	TransferID       string `json:"transfer_id,omitempty"`
+	Owner            string `json:"owner,omitempty"`
+	State            string `json:"state,omitempty"`
+	OwnershipEpoch   uint64 `json:"ownership_epoch,omitempty"`
+	AuthorityVersion uint64 `json:"authority_version,omitempty"`
+	AtMs             int64  `json:"at_ms"`
+}
 
 type Region struct {
 	X int `json:"x"`
