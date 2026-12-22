@@ -30,6 +30,7 @@ type request struct {
 	kind     string
 	records  []Record
 	payload  []byte
+	size     int
 	response chan response
 }
 
@@ -124,6 +125,16 @@ func Open(dir string, identity Identity, options ...Options) (*Store, error) {
 			return nil, ErrEpochMismatch
 		}
 	} else if os.IsNotExist(statErr) {
+		// A missing manifest with existing WAL/checkpoint data is corruption, not a
+		// fresh store. Never initialize a new committed_seq=0 manifest and then
+		// truncate committed WAL as if it were an uncommitted tail.
+		if existing, dataErr := existingUnitData(dir); dataErr != nil {
+			cleanupLock()
+			return nil, dataErr
+		} else if existing {
+			cleanupLock()
+			return nil, fmt.Errorf("%w: manifest missing but WAL/checkpoint data exists", ErrCorrupt)
+		}
 		s.manifest = Manifest{FormatVersion: FormatVersion, UnitID: identity.UnitID, World: identity.World, OwnershipEpoch: identity.OwnershipEpoch}
 		if err := persist.WriteJSON(s.manifestPath, s.manifest); err != nil {
 			cleanupLock()
@@ -133,12 +144,21 @@ func Open(dir string, identity Identity, options ...Options) (*Store, error) {
 		cleanupLock()
 		return nil, statErr
 	}
+	_, walStatErr := os.Stat(s.walPath)
+	walExisted := walStatErr == nil
 	wal, err := os.OpenFile(s.walPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		cleanupLock()
 		return nil, err
 	}
 	s.wal = wal
+	if !walExisted {
+		if err := syncDir(filepath.Join(dir, walDir)); err != nil {
+			_ = wal.Close()
+			cleanupLock()
+			return nil, err
+		}
+	}
 	recovery, err := s.recover()
 	if err != nil {
 		_ = s.wal.Close()
@@ -208,12 +228,12 @@ func (s *Store) Commit(records []Record) (CommitResult, error) {
 		n.Seq = uint64(i + 1)
 		norm[i] = n
 	}
-	if raw, _, err := EncodeBatch(s.identity, norm); err != nil {
+	raw, _, err := EncodeBatch(s.identity, norm)
+	if err != nil {
 		// total batch size / per-record validation; reject before queueing
-		_ = raw
 		return CommitResult{}, ErrInvalid
 	}
-	req := &request{kind: reqCommit, records: norm, response: make(chan response, 1)}
+	req := &request{kind: reqCommit, records: norm, size: len(raw), response: make(chan response, 1)}
 	resp, err := s.enqueue(req)
 	if err != nil {
 		return CommitResult{}, err
@@ -266,8 +286,15 @@ func (s *Store) Close() error {
 
 func (s *Store) writerLoop() {
 	defer close(s.doneCh)
+	var carry *request
 	for {
-		first := <-s.reqCh
+		var first *request
+		if carry != nil {
+			first = carry
+			carry = nil
+		} else {
+			first = <-s.reqCh
+		}
 		if first.kind != reqCommit {
 			s.handleControl(first)
 			if first.kind == reqClose {
@@ -279,13 +306,19 @@ func (s *Store) writerLoop() {
 			time.Sleep(s.hooks.GroupWindow)
 		}
 		group := []*request{first}
+		groupBytes := first.size
 		var control *request
 	drain:
 		for len(group) < s.opts.MaxGroup {
 			select {
 			case next := <-s.reqCh:
 				if next.kind == reqCommit {
+					if groupBytes+next.size > MaxGroupBytes {
+						carry = next
+						break drain
+					}
 					group = append(group, next)
+					groupBytes += next.size
 				} else {
 					control = next
 					break drain
@@ -494,13 +527,43 @@ func writeAtomicFile(path string, data []byte) error {
 	if err := os.Rename(temp, path); err != nil {
 		return err
 	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	} else {
+	return syncDir(dir)
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
 		return err
 	}
-	return nil
+	defer d.Close()
+	return d.Sync()
+}
+
+func existingUnitData(dir string) (bool, error) {
+	walEntries, err := os.ReadDir(filepath.Join(dir, walDir))
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	for _, e := range walEntries {
+		if e.IsDir() {
+			continue
+		}
+		info, ierr := e.Info()
+		if ierr != nil {
+			return false, ierr
+		}
+		if info.Size() > 0 {
+			return true, nil
+		}
+	}
+	cpEntries, err := os.ReadDir(filepath.Join(dir, checkpointDir))
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	if len(cpEntries) > 0 {
+		return true, nil
+	}
+	return false, nil
 }
 
 // RecoveryResult is the durable committed view plus uncommitted tail truncation

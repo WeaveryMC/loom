@@ -25,6 +25,7 @@ const (
 	MaxGroupDefault = 64
 	MaxBatchRecords = 100000
 	MaxBatchBytes   = 64 << 20
+	MaxGroupBytes   = 64 << 20
 
 	walMagic        = "LOOMUWAL"
 	trailerMagic    = "LOOMTRL1"

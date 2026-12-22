@@ -423,3 +423,76 @@ func TestCheckpointManifestFailureFailsClosed(t *testing.T) {
 		t.Fatalf("recovery after checkpoint failure: %+v", rec)
 	}
 }
+
+func TestMissingManifestWithExistingWALFailsClosedNoDataLoss(t *testing.T) {
+	dir := t.TempDir()
+	id := testID(1)
+	s := mustOpen(t, dir, id)
+	if _, err := s.Commit([]Record{record(0, "committed")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	walPath := filepath.Join(dir, walDir, walFile)
+	before, err := os.ReadFile(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(dir, manifestFile)
+	if err := os.Remove(manifestPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir, id); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("Open with missing manifest err=%v want ErrCorrupt", err)
+	}
+	if _, err := os.Stat(manifestPath); !os.IsNotExist(err) {
+		t.Fatalf("Open recreated manifest despite existing WAL: %v", err)
+	}
+	after, err := os.ReadFile(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatalf("WAL changed on failed Open: before=%d after=%d", len(before), len(after))
+	}
+	if len(after) == 0 {
+		t.Fatal("committed WAL data was lost")
+	}
+	// A fresh empty directory still has the normal create path.
+	empty := t.TempDir()
+	fresh := mustOpen(t, empty, id)
+	if _, err := fresh.Commit([]Record{record(0, "fresh")}); err != nil {
+		t.Fatal(err)
+	}
+	_ = fresh.Close()
+}
+
+func TestMissingManifestWithCheckpointOnlyFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	id := testID(1)
+	s := mustOpen(t, dir, id)
+	if _, err := s.Commit([]Record{record(0, "committed")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Checkpoint([]byte("snapshot")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(dir, manifestFile)
+	if err := os.Remove(manifestPath); err != nil {
+		t.Fatal(err)
+	}
+	// Even with an empty WAL, a checkpoint without a manifest is not a fresh store.
+	if err := os.Truncate(filepath.Join(dir, walDir, walFile), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir, id); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("missing manifest + checkpoint err=%v want ErrCorrupt", err)
+	}
+	if _, err := os.Stat(manifestPath); !os.IsNotExist(err) {
+		t.Fatalf("manifest created despite checkpoint: %v", err)
+	}
+}

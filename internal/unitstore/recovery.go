@@ -136,6 +136,9 @@ func (s *Store) recover() (recoveryInternal, error) {
 		if err := s.wal.Sync(); err != nil {
 			return recoveryInternal{}, err
 		}
+		if err := syncDir(filepath.Dir(s.walPath)); err != nil {
+			return recoveryInternal{}, err
+		}
 	}
 	rec := Recovery{Identity: s.identity, CommittedSeq: manifest.CommittedSeq, CommittedChecksum: manifest.CommittedChecksum,
 		CheckpointSeq: manifest.CheckpointSeq, CheckpointChecksum: manifest.CheckpointChecksum,
