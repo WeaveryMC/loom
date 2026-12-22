@@ -35,7 +35,7 @@ func From(ctx context.Context) *Trace {
 	return trace
 }
 
-// Set records a bounded metadata value; payers are never recorded here.
+// Set records a bounded metadata value; payloads are never recorded here.
 func (trace *Trace) Set(key, value string) {
 	if trace == nil {
 		return

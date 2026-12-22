@@ -69,6 +69,7 @@ type UpstreamObserver struct {
 	nodeID          string
 	timeout         time.Duration
 	connectionPaths func() []string
+	pathMu          sync.RWMutex
 	selectedPath    func() string
 	logf            func(string, ...any)
 	slowThreshold   time.Duration
@@ -127,7 +128,15 @@ func (observer *UpstreamObserver) SetSelectedPath(provider func() string) {
 	if observer == nil {
 		return
 	}
+	observer.pathMu.Lock()
 	observer.selectedPath = provider
+	observer.pathMu.Unlock()
+}
+
+func (observer *UpstreamObserver) hasSelectedPath() bool {
+	observer.pathMu.RLock()
+	defer observer.pathMu.RUnlock()
+	return observer.selectedPath != nil
 }
 
 func (observer *UpstreamObserver) beginCall() {
@@ -145,8 +154,11 @@ func (observer *UpstreamObserver) endCall() {
 }
 
 func (observer *UpstreamObserver) selectedPathText() string {
-	if observer.selectedPath != nil {
-		if path := observer.selectedPath(); path != "" {
+	observer.pathMu.RLock()
+	provider := observer.selectedPath
+	observer.pathMu.RUnlock()
+	if provider != nil {
+		if path := provider(); path != "" {
 			return path
 		}
 	}
@@ -279,7 +291,7 @@ func callUpstream[R any](ctx context.Context, timeout time.Duration, observer *U
 // observePathChange emits a transport event when the actual path selected for
 // this connection changes (for example direct -> relay after a reconnect).
 func (observer *UpstreamObserver) observePathChange() {
-	if observer == nil || observer.selectedPath == nil {
+	if observer == nil || !observer.hasSelectedPath() {
 		return
 	}
 	path := observer.selectedPathText()
@@ -304,7 +316,7 @@ func (observer *UpstreamObserver) observePathChange() {
 // use (the production sidecar wires one per upstream connection). The existing
 // LOOM_SIDECAR_AUTHORITY event remains rate-limited for abnormal/slow calls.
 func (observer *UpstreamObserver) observeRPC(operation string, started time.Time, err error, deadlineSource string) {
-	if observer == nil || observer.selectedPath == nil {
+	if observer == nil || !observer.hasSelectedPath() {
 		return
 	}
 	code := codes.OK

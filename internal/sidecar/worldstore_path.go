@@ -55,10 +55,11 @@ func MaintainWorldStorePath(
 	node transport.Transport,
 	address string,
 	proxy *WorldStoreProxy,
+	observer *UpstreamObserver,
 	tracker *authority.PathTracker,
 	current *grpc.ClientConn,
-	dial func() (*grpc.ClientConn, worldstorev1.WorldStoreServiceClient, error),
-	interval, readyTimeout, grace time.Duration,
+	dial func() (*grpc.ClientConn, *authority.PathTracker, worldstorev1.WorldStoreServiceClient, error),
+	interval, readyTimeout, grace, retryCooldown time.Duration,
 	logf func(string, ...any),
 ) {
 	if node == nil || proxy == nil || tracker == nil || current == nil || dial == nil {
@@ -73,9 +74,13 @@ func MaintainWorldStorePath(
 	if grace <= 0 {
 		grace = 60 * time.Second
 	}
+	if retryCooldown <= 0 {
+		retryCooldown = 30 * time.Second
+	}
 	if logf == nil {
 		logf = log.Printf
 	}
+	currentTracker := tracker
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	var retryAfter time.Time
@@ -94,26 +99,37 @@ func MaintainWorldStorePath(
 			continue
 		}
 		paths, err := node.ConnectionPaths(address)
-		if err != nil || !shouldRebuildWorldStorePath(tracker.Path(), paths) {
+		if err != nil || !shouldRebuildWorldStorePath(currentTracker.Path(), paths) {
 			continue
 		}
-		logf("LOOM_SIDECAR_TRANSPORT event=path_switch_begin node=%s current=%s direct_available=true", proxy.nodeID, tracker.Path())
-		next, client, err := dial()
+		logf("LOOM_SIDECAR_TRANSPORT event=path_switch_begin node=%s current=%s direct_available=true", proxy.nodeID, currentTracker.Path())
+		next, nextTracker, client, err := dial()
 		if err != nil {
 			logf("LOOM_SIDECAR_TRANSPORT event=path_switch_failed node=%s error=%q", proxy.nodeID, err.Error())
-			retryAfter = time.Now().Add(30 * time.Second)
+			retryAfter = time.Now().Add(retryCooldown)
 			continue
 		}
-		if !waitForConnectionReady(ctx, next, readyTimeout) || tracker.Path() != "direct" {
-			logf("LOOM_SIDECAR_TRANSPORT event=path_switch_declined node=%s selected=%s direct_available=true", proxy.nodeID, tracker.Path())
+		if nextTracker == nil || !waitForConnectionReady(ctx, next, readyTimeout) || nextTracker.Path() != "direct" {
+			selected := "unknown"
+			if nextTracker != nil {
+				selected = nextTracker.Path()
+			}
+			logf("LOOM_SIDECAR_TRANSPORT event=path_switch_declined node=%s selected=%s direct_available=true", proxy.nodeID, selected)
 			_ = next.Close()
-			retryAfter = time.Now().Add(30 * time.Second)
+			retryAfter = time.Now().Add(retryCooldown)
 			continue
 		}
 		proxy.SetUpstream(client)
+		if observer != nil {
+			observer.SetSelectedPath(nextTracker.Path)
+		}
 		old := current
 		current = next
+		currentTracker = nextTracker
 		logf("LOOM_SIDECAR_TRANSPORT event=path_switch_complete node=%s path=direct grace=%s", proxy.nodeID, grace)
+		if observer != nil {
+			observer.observePathChange()
+		}
 		go func(retired *grpc.ClientConn) {
 			timer := time.NewTimer(grace)
 			defer timer.Stop()

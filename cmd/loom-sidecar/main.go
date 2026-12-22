@@ -51,16 +51,19 @@ const (
 	authorityKeepaliveTimeout = 5 * time.Second
 )
 
-func authorityConnectionOptions(tracker *authority.PathTracker) []authority.DialOption {
-	return []authority.DialOption{
-		authority.WithClientKeepalive(keepalive.ClientParameters{
-			Time: authorityKeepaliveTime, Timeout: authorityKeepaliveTimeout, PermitWithoutStream: true,
-		}),
+func authorityConnectionOptions(tracker *authority.PathTracker, keepaliveEnabled bool) []authority.DialOption {
+	options := []authority.DialOption{
 		authority.WithPathTracker(tracker),
 		authority.WithReconnectBackoff(backoff.Config{
 			BaseDelay: time.Second, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 15 * time.Second,
 		}),
 	}
+	if keepaliveEnabled {
+		options = append(options, authority.WithClientKeepalive(keepalive.ClientParameters{
+			Time: authorityKeepaliveTime, Timeout: authorityKeepaliveTimeout, PermitWithoutStream: true,
+		}))
+	}
+	return options
 }
 
 // authorityTimeoutWarning warns when the sidecar proxy timeout is shorter than
@@ -105,6 +108,7 @@ func run(arguments []string) error {
 	holePunch := flags.Bool("hole-punch", false, "enable DCUtR hole punching")
 	waitForRelay := flags.Duration("wait-for-relay", 30*time.Second, "maximum time to wait for the first relay address when --relay is set; 0 skips waiting")
 	authorityTimeout := flags.Duration("authority-timeout", sidecar.DefaultAuthorityTimeout, "maximum time per RPC forwarded to the shared authority/coordinator; keep it >= the JVM rpc-timeout-millis (default 30s; previously fixed at 5s)")
+	authorityKeepalive := flags.Bool("authority-keepalive", false, "enable client HTTP/2 keepalive for authority/WorldStore connections; requires the coordinator to be upgraded first with matching EnforcementPolicy (default off for rolling compatibility)")
 	var listen addressFlags
 	var relays addressFlags
 	workers := make(workerFlags)
@@ -188,7 +192,11 @@ func run(arguments []string) error {
 		authorityObserver.SetSelectedPath(authorityTracker.Path)
 		dataObserver = sidecar.NewUpstreamObserver(*nodeID, *authorityTimeout, paths, nil)
 		dataObserver.SetSelectedPath(dataTracker.Path)
-		fmt.Fprintf(os.Stderr, "authority timeout: %s; keepalive=%s/%s\n", *authorityTimeout, authorityKeepaliveTime, authorityKeepaliveTimeout)
+		keepaliveState := "off (coordinator-first compatibility)"
+		if *authorityKeepalive {
+			keepaliveState = fmt.Sprintf("on time=%s/%s", authorityKeepaliveTime, authorityKeepaliveTimeout)
+		}
+		fmt.Fprintf(os.Stderr, "authority timeout: %s; keepalive=%s\n", *authorityTimeout, keepaliveState)
 	}
 	listener, err := net.Listen("tcp", *grpcAddress)
 	if err != nil {
@@ -222,7 +230,7 @@ func run(arguments []string) error {
 		}
 	}
 	if *sharedAuthority != "" {
-		connection, err := authority.DialWithOptions(node, *sharedAuthority, authorityConnectionOptions(authorityTracker)...)
+		connection, err := authority.DialWithOptions(node, *sharedAuthority, authorityConnectionOptions(authorityTracker, *authorityKeepalive)...)
 		if err != nil {
 			return err
 		}
@@ -241,7 +249,7 @@ func run(arguments []string) error {
 			}
 			playerv1.RegisterPlayerSessionServiceServer(server, playerProxy)
 		}
-		dataConnection, err := authority.DialProtocolWithOptions(node, *sharedAuthority, sidecar.WorldStoreProtocol, authorityConnectionOptions(dataTracker)...)
+		dataConnection, err := authority.DialProtocolWithOptions(node, *sharedAuthority, sidecar.WorldStoreProtocol, authorityConnectionOptions(dataTracker, *authorityKeepalive)...)
 		if err != nil {
 			return err
 		}
@@ -252,14 +260,15 @@ func run(arguments []string) error {
 			return err
 		}
 		worldstorev1.RegisterWorldStoreServiceServer(server, worldStore)
-		go sidecar.MaintainWorldStorePath(ctx, node, *sharedAuthority, worldStore, dataTracker, dataConnection,
-			func() (*grpc.ClientConn, worldstorev1.WorldStoreServiceClient, error) {
-				next, err := authority.DialProtocolWithOptions(node, *sharedAuthority, sidecar.WorldStoreProtocol, authorityConnectionOptions(dataTracker)...)
+		go sidecar.MaintainWorldStorePath(ctx, node, *sharedAuthority, worldStore, dataObserver, dataTracker, dataConnection,
+			func() (*grpc.ClientConn, *authority.PathTracker, worldstorev1.WorldStoreServiceClient, error) {
+				nextTracker := authority.NewPathTracker()
+				next, err := authority.DialProtocolWithOptions(node, *sharedAuthority, sidecar.WorldStoreProtocol, authorityConnectionOptions(nextTracker, *authorityKeepalive)...)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
-				return next, worldstorev1.NewWorldStoreServiceClient(next), nil
-			}, 5*time.Second, 5*time.Second, 60*time.Second, nil)
+				return next, nextTracker, worldstorev1.NewWorldStoreServiceClient(next), nil
+			}, 5*time.Second, 5*time.Second, 60*time.Second, 30*time.Second, nil)
 	} else if *regionStore != "" {
 		store, err := region.NewFileStore(*regionStore)
 		if err != nil {

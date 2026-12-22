@@ -7,6 +7,7 @@ import (
 	"log"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,8 +26,15 @@ type Observer struct {
 	server        string
 	slowThreshold time.Duration
 	logf          func(string, ...any)
+	logMu         sync.Mutex
 	active        atomic.Int64
 	maxActive     atomic.Int64
+}
+
+func (observer *Observer) logLine(format string, args ...any) {
+	observer.logMu.Lock()
+	observer.logf(format, args...)
+	observer.logMu.Unlock()
 }
 
 func New(server string, slowThreshold time.Duration, logf func(string, ...any)) *Observer {
@@ -59,24 +67,36 @@ func (observer *Observer) UnaryInterceptor() grpc.UnaryServerInterceptor {
 		}
 		path, caller := requestPath(ctx)
 		started := time.Now()
-		observer.logf("LOOM_COORDINATOR_RPC event=start server=%s method=%s peer=%s path=%s active=%d max_active=%d",
+		observer.logLine("LOOM_COORDINATOR_RPC event=start server=%s method=%s peer=%s path=%s active=%d max_active=%d",
 			observer.server, info.FullMethod, caller, path, active, observer.maxActive.Load())
+		done := make(chan struct{})
+		var closeOnce sync.Once
+		closeDone := func() { closeOnce.Do(func() { close(done) }) }
+		defer closeDone()
+		go func() {
+			timer := time.NewTimer(observer.slowThreshold)
+			defer timer.Stop()
+			select {
+			case <-done:
+				return
+			case <-timer.C:
+				buffer := make([]byte, 512<<10)
+				n := runtime.Stack(buffer, true)
+				observer.logLine("LOOM_COORDINATOR_SLOW_STACK server=%s method=%s peer=%s path=%s in_flight=true elapsed_ms=%d threshold_ms=%d stack=%s",
+					observer.server, info.FullMethod, caller, path, time.Since(started).Milliseconds(), observer.slowThreshold.Milliseconds(),
+					strings.TrimSpace(string(buffer[:n])))
+			}
+		}()
 		response, err := handler(ctx, request)
+		closeDone()
 		duration := time.Since(started)
 		remaining := observer.active.Add(-1)
 		code := codes.OK
 		if err != nil {
 			code = status.Code(err)
 		}
-		observer.logf("LOOM_COORDINATOR_RPC event=end server=%s method=%s peer=%s path=%s code=%s duration_ms=%d active=%d max_active=%d",
+		observer.logLine("LOOM_COORDINATOR_RPC event=end server=%s method=%s peer=%s path=%s code=%s duration_ms=%d active=%d max_active=%d",
 			observer.server, info.FullMethod, caller, path, code.String(), duration.Milliseconds(), remaining, observer.maxActive.Load())
-		if duration >= observer.slowThreshold {
-			buffer := make([]byte, 512<<10)
-			n := runtime.Stack(buffer, true)
-			observer.logf("LOOM_COORDINATOR_SLOW_STACK server=%s method=%s peer=%s path=%s duration_ms=%d threshold_ms=%d stack=%s",
-				observer.server, info.FullMethod, caller, path, duration.Milliseconds(), observer.slowThreshold.Milliseconds(),
-				strings.TrimSpace(string(buffer[:n])))
-		}
 		return response, err
 	}
 }

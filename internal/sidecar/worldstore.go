@@ -302,13 +302,16 @@ func (proxy *WorldStoreProxy) recordCommitResult(err error) {
 		proxy.commitCircuitUntil.Store(0)
 		return
 	}
-	switch status.Code(err) {
-	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
-		until := time.Now().Add(commitCircuitCooldown).UnixNano()
-		previous := proxy.commitCircuitUntil.Swap(until)
-		if previous == 0 || previous < time.Now().UnixNano() {
-			log.Printf("LOOM_SIDECAR_WORLDSTORE_CIRCUIT node=%s event=open cooldown_ms=%d code=%s", proxy.nodeID, commitCircuitCooldown.Milliseconds(), status.Code(err).String())
-		}
+	// Only an explicit transport failure opens the circuit. Handler slowness or
+	// a caller-side deadline/cancel must not fail-fast unrelated regions; the
+	// JVM's bounded deadline already limits that call.
+	if status.Code(err) != codes.Unavailable {
+		return
+	}
+	until := time.Now().Add(commitCircuitCooldown).UnixNano()
+	previous := proxy.commitCircuitUntil.Swap(until)
+	if previous == 0 || previous < time.Now().UnixNano() {
+		log.Printf("LOOM_SIDECAR_WORLDSTORE_CIRCUIT node=%s event=open cooldown_ms=%d code=%s", proxy.nodeID, commitCircuitCooldown.Milliseconds(), status.Code(err).String())
 	}
 }
 
@@ -372,7 +375,11 @@ func (proxy *WorldStoreProxy) CommitChunk(ctx context.Context, request *worldsto
 			return receipt, err
 		case <-timer.C:
 		}
-		return client.CommitChunk(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreChunkMessageLimit))
+		retryClient := proxy.upstreamClient()
+		if retryClient == nil {
+			return nil, status.Error(codes.Unavailable, "WorldStore upstream is not configured")
+		}
+		return retryClient.CommitChunk(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreChunkMessageLimit))
 	})
 	proxy.recordCommitResult(err)
 	return receipt, err

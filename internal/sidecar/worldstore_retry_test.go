@@ -19,13 +19,27 @@ type retryChunkClient struct {
 	calls      int
 	err        error
 	failAlways bool
+	onFirst    func()
 }
 
 func (client *retryChunkClient) CommitChunk(_ context.Context, _ *worldstorev1.CommitChunkRequest, _ ...grpc.CallOption) (*worldstorev1.ChunkReceipt, error) {
 	client.calls++
+	if client.calls == 1 && client.onFirst != nil {
+		client.onFirst()
+	}
 	if client.err != nil && (client.failAlways || client.calls == 1) {
 		return nil, client.err
 	}
+	return &worldstorev1.ChunkReceipt{}, nil
+}
+
+type successChunkClient struct {
+	worldstorev1.WorldStoreServiceClient
+	calls int
+}
+
+func (client *successChunkClient) CommitChunk(_ context.Context, _ *worldstorev1.CommitChunkRequest, _ ...grpc.CallOption) (*worldstorev1.ChunkReceipt, error) {
+	client.calls++
 	return &worldstorev1.ChunkReceipt{}, nil
 }
 
@@ -49,6 +63,42 @@ func TestCommitChunkRetriesUnavailableWithSameRequest(t *testing.T) {
 	}
 	if client.calls != 2 {
 		t.Fatalf("CommitChunk calls = %d, want 2 (same operation ID retry)", client.calls)
+	}
+}
+
+func TestCommitCircuitDoesNotOpenOnDeadlineOrCanceled(t *testing.T) {
+	for _, code := range []codes.Code{codes.DeadlineExceeded, codes.Canceled} {
+		client := &retryChunkClient{err: status.Error(code, "caller deadline"), failAlways: true}
+		proxy, err := NewWorldStoreProxy("node-a", client, WithAuthorityTimeout(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 2; i++ {
+			if _, err := proxy.CommitChunk(context.Background(), chunkRequest()); err == nil {
+				t.Fatalf("CommitChunk succeeded with %s upstream", code)
+			}
+		}
+		if client.calls != 2 {
+			t.Fatalf("%s opened the circuit: upstream calls = %d, want 2", code, client.calls)
+		}
+	}
+}
+
+func TestCommitChunkRetryUsesSwappedUpstream(t *testing.T) {
+	newClient := &successChunkClient{}
+	oldClient := &retryChunkClient{err: status.Error(codes.Unavailable, "old path closed")}
+	var proxy *WorldStoreProxy
+	oldClient.onFirst = func() { proxy.SetUpstream(newClient) }
+	var err error
+	proxy, err = NewWorldStoreProxy("node-a", oldClient, WithAuthorityTimeout(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proxy.CommitChunk(context.Background(), chunkRequest()); err != nil {
+		t.Fatalf("CommitChunk returned %v", err)
+	}
+	if oldClient.calls != 1 || newClient.calls != 1 {
+		t.Fatalf("calls old=%d new=%d, want old=1 new=1", oldClient.calls, newClient.calls)
 	}
 }
 
