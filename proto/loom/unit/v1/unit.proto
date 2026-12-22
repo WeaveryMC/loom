@@ -138,5 +138,4 @@ enum UnitErrorCode {
   ABORTED = 12;
   INTERNAL = 13;
   UNKNOWN = 14;
-  ALREADY_EXISTS = 15;
 }
