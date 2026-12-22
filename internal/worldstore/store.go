@@ -26,6 +26,7 @@ import (
 
 	bolt "go.etcd.io/bbolt"
 
+	"github.com/WeaveryMC/loom/internal/committrace"
 	"github.com/WeaveryMC/loom/internal/region"
 )
 
@@ -418,27 +419,42 @@ func (store *Store) Append(ctx context.Context, write Write, authorize func() er
 		return Receipt{}, err
 	}
 
+	trace := committrace.From(ctx)
+	muStarted := time.Now()
 	store.mu.RLock()
+	trace.RecordSince("store_mu_wait", muStarted)
 	defer store.mu.RUnlock()
 	if store.closed {
 		return Receipt{}, errClosed
 	}
 
 	var receipt Receipt
+	updateStarted := time.Now()
+	var callbackEnded time.Time
 	err := store.db.Update(func(tx *bolt.Tx) error {
+		trace.RecordSince("bbolt_tx_start_wait", updateStarted)
+		authorizeStarted := time.Now()
 		if err := authorize(); err != nil {
 			return err
 		}
+		trace.RecordSince("authorize", authorizeStarted)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		appendStarted := time.Now()
 		committed, err := store.appendTx(tx, write)
+		trace.RecordSince("append_tx", appendStarted)
 		if err != nil {
 			return err
 		}
 		receipt = committed
+		callbackEnded = time.Now()
 		return nil
 	})
+	trace.RecordSince("bbolt_update_total", updateStarted)
+	if !callbackEnded.IsZero() {
+		trace.RecordSince("bbolt_commit_tail", callbackEnded)
+	}
 	if err != nil {
 		return Receipt{}, err
 	}

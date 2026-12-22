@@ -19,6 +19,8 @@ import (
 	"github.com/WeaveryMC/loom/internal/sidecar"
 	"github.com/WeaveryMC/loom/internal/transport"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/keepalive"
 
 	playerv1 "github.com/WeaveryMC/loom/proto/loom/player/v1"
 	regionv1 "github.com/WeaveryMC/loom/proto/loom/region/v1"
@@ -40,6 +42,26 @@ func (addresses *addressFlags) Set(value string) error {
 type workerFlags map[string]string
 
 const minRecommendedAuthorityTimeout = 15 * time.Second
+
+// Authority connections use HTTP/2 keepalive so a silently stalled direct QUIC
+// path is detected well before the JVM's 60s parent deadline. Coordinator
+// servers configure a matching EnforcementPolicy.
+const (
+	authorityKeepaliveTime    = 10 * time.Second
+	authorityKeepaliveTimeout = 5 * time.Second
+)
+
+func authorityConnectionOptions(tracker *authority.PathTracker) []authority.DialOption {
+	return []authority.DialOption{
+		authority.WithClientKeepalive(keepalive.ClientParameters{
+			Time: authorityKeepaliveTime, Timeout: authorityKeepaliveTimeout, PermitWithoutStream: true,
+		}),
+		authority.WithPathTracker(tracker),
+		authority.WithReconnectBackoff(backoff.Config{
+			BaseDelay: time.Second, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 15 * time.Second,
+		}),
+	}
+}
 
 // authorityTimeoutWarning warns when the sidecar proxy timeout is shorter than
 // the typical JVM rpc-timeout-millis (15s in the M3 acceptance), which would
@@ -150,16 +172,23 @@ func run(arguments []string) error {
 	if err != nil {
 		return err
 	}
-	var upstreamObserver *sidecar.UpstreamObserver
+	var authorityObserver, dataObserver *sidecar.UpstreamObserver
+	var authorityTracker, dataTracker *authority.PathTracker
 	if *sharedAuthority != "" {
-		upstreamObserver = sidecar.NewUpstreamObserver(*nodeID, *authorityTimeout, func() []string {
-			paths, err := node.ConnectionPaths(*sharedAuthority)
+		paths := func() []string {
+			observed, err := node.ConnectionPaths(*sharedAuthority)
 			if err != nil {
 				return nil
 			}
-			return paths
-		}, nil)
-		fmt.Fprintf(os.Stderr, "authority timeout: %s\n", *authorityTimeout)
+			return observed
+		}
+		authorityTracker = authority.NewPathTracker()
+		dataTracker = authority.NewPathTracker()
+		authorityObserver = sidecar.NewUpstreamObserver(*nodeID, *authorityTimeout, paths, nil)
+		authorityObserver.SetSelectedPath(authorityTracker.Path)
+		dataObserver = sidecar.NewUpstreamObserver(*nodeID, *authorityTimeout, paths, nil)
+		dataObserver.SetSelectedPath(dataTracker.Path)
+		fmt.Fprintf(os.Stderr, "authority timeout: %s; keepalive=%s/%s\n", *authorityTimeout, authorityKeepaliveTime, authorityKeepaliveTimeout)
 	}
 	listener, err := net.Listen("tcp", *grpcAddress)
 	if err != nil {
@@ -193,36 +222,44 @@ func run(arguments []string) error {
 		}
 	}
 	if *sharedAuthority != "" {
-		connection, err := authority.Dial(node, *sharedAuthority)
+		connection, err := authority.DialWithOptions(node, *sharedAuthority, authorityConnectionOptions(authorityTracker)...)
 		if err != nil {
 			return err
 		}
 		defer connection.Close()
 		proxy, err := sidecar.NewRegionProxy(*nodeID, regionv1.NewRegionServiceClient(connection), checkpoints, members,
-			sidecar.WithAuthorityTimeout(*authorityTimeout), sidecar.WithUpstreamObserver(upstreamObserver))
+			sidecar.WithAuthorityTimeout(*authorityTimeout), sidecar.WithUpstreamObserver(authorityObserver))
 		if err != nil {
 			return err
 		}
 		regionv1.RegisterRegionServiceServer(server, proxy)
 		if *playerSessions {
 			playerProxy, err := sidecar.NewPlayerSessionProxy(*nodeID, playerv1.NewPlayerSessionServiceClient(connection),
-				sidecar.WithAuthorityTimeout(*authorityTimeout), sidecar.WithUpstreamObserver(upstreamObserver))
+				sidecar.WithAuthorityTimeout(*authorityTimeout), sidecar.WithUpstreamObserver(authorityObserver))
 			if err != nil {
 				return err
 			}
 			playerv1.RegisterPlayerSessionServiceServer(server, playerProxy)
 		}
-		dataConnection, err := authority.DialProtocol(node, *sharedAuthority, sidecar.WorldStoreProtocol)
+		dataConnection, err := authority.DialProtocolWithOptions(node, *sharedAuthority, sidecar.WorldStoreProtocol, authorityConnectionOptions(dataTracker)...)
 		if err != nil {
 			return err
 		}
 		defer dataConnection.Close()
 		worldStore, err := sidecar.NewWorldStoreProxy(*nodeID, worldstorev1.NewWorldStoreServiceClient(dataConnection),
-			sidecar.WithAuthorityTimeout(*authorityTimeout), sidecar.WithUpstreamObserver(upstreamObserver))
+			sidecar.WithAuthorityTimeout(*authorityTimeout), sidecar.WithUpstreamObserver(dataObserver))
 		if err != nil {
 			return err
 		}
 		worldstorev1.RegisterWorldStoreServiceServer(server, worldStore)
+		go sidecar.MaintainWorldStorePath(ctx, node, *sharedAuthority, worldStore, dataTracker, dataConnection,
+			func() (*grpc.ClientConn, worldstorev1.WorldStoreServiceClient, error) {
+				next, err := authority.DialProtocolWithOptions(node, *sharedAuthority, sidecar.WorldStoreProtocol, authorityConnectionOptions(dataTracker)...)
+				if err != nil {
+					return nil, nil, err
+				}
+				return next, worldstorev1.NewWorldStoreServiceClient(next), nil
+			}, 5*time.Second, 5*time.Second, 60*time.Second, nil)
 	} else if *regionStore != "" {
 		store, err := region.NewFileStore(*regionStore)
 		if err != nil {
@@ -281,7 +318,7 @@ func run(arguments []string) error {
 		RelayAddress       string   `json:"relay_address,omitempty"`
 		AuthorityTimeoutMS int64    `json:"authority_timeout_ms,omitempty"`
 	}{NodeID: node.NodeID(), GRPCAddress: listener.Addr().String(), ListenAddresses: node.ListenAddresses(), RelayAddress: relayAddress}
-	if upstreamObserver != nil {
+	if dataObserver != nil {
 		startup.AuthorityTimeoutMS = authorityTimeout.Milliseconds()
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(startup); err != nil {

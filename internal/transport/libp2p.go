@@ -658,6 +658,14 @@ type authenticatedStream struct{ network.Stream }
 
 func (stream authenticatedStream) RemotePeerID() string { return stream.Conn().RemotePeer().String() }
 
+// Path reports whether this stream is carried over a circuit-relay connection or a direct connection.
+func (stream authenticatedStream) Path() string {
+	if strings.Contains(stream.Conn().RemoteMultiaddr().String(), "/p2p-circuit") {
+		return "relay"
+	}
+	return "direct"
+}
+
 func (transport *libp2pTransport) SetStreamHandler(protocol string, handler func(Stream)) {
 	transport.host.SetStreamHandler(coreprotocol.ID(protocol), func(stream network.Stream) {
 		handler(authenticatedStream{stream})

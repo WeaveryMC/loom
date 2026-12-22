@@ -3,9 +3,11 @@ package worldstore
 import (
 	"context"
 	"fmt"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 
+	"github.com/WeaveryMC/loom/internal/committrace"
 	"github.com/WeaveryMC/loom/internal/region"
 )
 
@@ -82,17 +84,26 @@ func (store *Store) AppendBatch(ctx context.Context, regionID region.ID, writer 
 		return nil, err
 	}
 
+	trace := committrace.From(ctx)
+	muStarted := time.Now()
 	store.mu.RLock()
+	trace.RecordSince("store_mu_wait", muStarted)
 	defer store.mu.RUnlock()
 	if store.closed {
 		return nil, errClosed
 	}
 
 	receipts := make([]Receipt, len(writes))
+	updateStarted := time.Now()
+	var callbackEnded time.Time
 	err := store.db.Update(func(tx *bolt.Tx) error {
+		trace.RecordSince("bbolt_tx_start_wait", updateStarted)
+		authorizeStarted := time.Now()
 		if err := authorize(); err != nil {
 			return err
 		}
+		trace.RecordSince("authorize", authorizeStarted)
+		appendStarted := time.Now()
 		for i := range writes {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -103,8 +114,14 @@ func (store *Store) AppendBatch(ctx context.Context, regionID region.ID, writer 
 			}
 			receipts[i] = receipt
 		}
+		trace.RecordSince("append_tx", appendStarted)
+		callbackEnded = time.Now()
 		return nil
 	})
+	trace.RecordSince("bbolt_update_total", updateStarted)
+	if !callbackEnded.IsZero() {
+		trace.RecordSince("bbolt_commit_tail", callbackEnded)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -128,7 +128,7 @@ func (proxy *WorldStoreProxy) CommitWorldData(ctx context.Context, request *worl
 		return nil, worldStoreError(err)
 	}
 	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.CommitWorldData", func(ctx context.Context) (*worldstorev1.WorldDataReceipt, error) {
-		return proxy.upstream.CommitWorldData(ctx, request, grpc.MaxCallSendMsgSize(WorldDataMessageLimit))
+		return proxy.upstreamClient().CommitWorldData(ctx, request, grpc.MaxCallSendMsgSize(WorldDataMessageLimit))
 	})
 }
 
@@ -140,7 +140,7 @@ func (proxy *WorldStoreProxy) ReadWorldData(ctx context.Context, request *worlds
 		return nil, worldStoreError(worldstore.ErrInvalid)
 	}
 	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.ReadWorldData", func(ctx context.Context) (*worldstorev1.StoredWorldData, error) {
-		return proxy.upstream.ReadWorldData(ctx, request, grpc.MaxCallRecvMsgSize(WorldDataMessageLimit))
+		return proxy.upstreamClient().ReadWorldData(ctx, request, grpc.MaxCallRecvMsgSize(WorldDataMessageLimit))
 	})
 }
 
@@ -152,7 +152,7 @@ func (proxy *WorldStoreProxy) ReadWorldHead(ctx context.Context, request *worlds
 		return nil, worldStoreError(worldstore.ErrInvalid)
 	}
 	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.ReadWorldHead", func(ctx context.Context) (*worldstorev1.WorldHead, error) {
-		return proxy.upstream.ReadWorldHead(ctx, request, grpc.MaxCallRecvMsgSize(WorldDataMessageLimit))
+		return proxy.upstreamClient().ReadWorldHead(ctx, request, grpc.MaxCallRecvMsgSize(WorldDataMessageLimit))
 	})
 }
 

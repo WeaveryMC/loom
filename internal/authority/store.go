@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/WeaveryMC/loom/internal/committrace"
 	"github.com/WeaveryMC/loom/internal/persist"
 	"github.com/WeaveryMC/loom/internal/region"
 )
@@ -103,7 +105,10 @@ func (store *Store) withOrder(ctx context.Context, id region.ID, use func(snapsh
 		return err
 	}
 	defer release()
+	trace := committrace.From(ctx)
+	orderStarted := time.Now()
 	authority.order.RLock()
+	trace.RecordSince("authority_order_rlock_wait", orderStarted)
 	defer authority.order.RUnlock()
 	if err := ctx.Err(); err != nil {
 		return err
