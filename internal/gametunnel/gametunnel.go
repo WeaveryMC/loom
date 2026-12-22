@@ -711,7 +711,7 @@ type ReadinessFile struct {
 // ReadReadinessFile reads a readiness file fail-closed: missing, malformed, mismatched,
 // unobserved or stale files all return not ready.
 func ReadReadinessFile(path, nodeID, unit string, maxAge time.Duration, now time.Time) (bool, int64) {
-	if path == "" || maxAge <= 0 {
+	if path == "" || nodeID == "" || unit == "" || maxAge <= 0 {
 		return false, 0
 	}
 	raw, err := readFileLimited(path, 16<<10)
