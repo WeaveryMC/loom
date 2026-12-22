@@ -152,18 +152,19 @@ type Transfer struct {
 }
 
 type LedgerRecord struct {
-	Kind        string `json:"kind"`
-	UUID        string `json:"uuid"`
-	OpID        string `json:"op_id"`
-	SourceUnit  string `json:"source_unit"`
-	SourceOwner string `json:"source_owner"`
-	SourceEpoch uint64 `json:"source_epoch"`
-	TargetUnit  string `json:"target_unit"`
-	TargetOwner string `json:"target_owner"`
-	TargetEpoch uint64 `json:"target_epoch"`
-	State       string `json:"state"`
-	Checksum    string `json:"checksum"`
-	Version     uint64 `json:"version"`
+	Kind                 string `json:"kind"`
+	UUID                 string `json:"uuid"`
+	OpID                 string `json:"op_id"`
+	SourceUnit           string `json:"source_unit"`
+	SourceOwner          string `json:"source_owner"`
+	SourceEpoch          uint64 `json:"source_epoch"`
+	TargetUnit           string `json:"target_unit"`
+	TargetOwner          string `json:"target_owner"`
+	TargetEpoch          uint64 `json:"target_epoch"`
+	State                string `json:"state"`
+	Checksum             string `json:"checksum"`
+	Version              uint64 `json:"version"`
+	ExpectedSessionEpoch uint64 `json:"expected_session_epoch,omitempty"`
 }
 
 type EntityFence struct {

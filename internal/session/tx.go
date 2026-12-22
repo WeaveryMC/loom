@@ -1,6 +1,8 @@
 package session
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 
@@ -230,6 +232,120 @@ func (store *Store) ForceTakeoverTx(tx *bolt.Tx, playerUUID, sourceNode, targetN
 	next.TargetNodeID = ""
 	next.TransferID = ""
 	next.TransferSourceEpoch = 0
+	next.TransferSent = false
+	if err := putRecordTx(tx, next); err != nil {
+		return Record{}, err
+	}
+	return next, nil
+}
+
+// HandoffTransferID derives the 32-hex transfer token used by a cross-unit
+// handoff session fence from the caller op_id. W5 handoff op ids may be any
+// stable operation id; the session record requires a 32-hex transfer id.
+func HandoffTransferID(opID string) string {
+	sum := sha256.Sum256([]byte("loom.handoff:" + opID))
+	return hex.EncodeToString(sum[:16])
+}
+
+// HandoffPrepareTx fences an ACTIVE source session for a cross-unit handoff in
+// the caller's authority transaction. The source owner/epoch is checked; the
+// session moves to SEALING with the source/target/handoff fence, so old-owner
+// writes stop at this commit.
+func (store *Store) HandoffPrepareTx(tx *bolt.Tx, playerUUID, sourceNode, targetNode, opID string, expectedEpoch uint64) (Record, error) {
+	if tx == nil {
+		return Record{}, ErrInvalidRequest
+	}
+	if err := validatePlayer(sourceNode, playerUUID); err != nil || !validNodeID(targetNode) || targetNode == sourceNode || opID == "" || !validEpoch(expectedEpoch) || expectedEpoch == maxEpoch {
+		return Record{}, ErrInvalidRequest
+	}
+	current, found, err := loadRecord(tx.Bucket(recordsBucket), []byte(playerUUID))
+	if err != nil {
+		return Record{}, err
+	}
+	if !found {
+		return Record{}, ErrNotFound
+	}
+	if current.State != Active || current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch {
+		return Record{}, ErrConflict
+	}
+	next := current
+	next.State = Sealing
+	next.SourceNodeID = sourceNode
+	next.TargetNodeID = targetNode
+	next.TransferID = HandoffTransferID(opID)
+	next.TransferSourceEpoch = expectedEpoch
+	next.SnapshotChecksum = ""
+	next.SnapshotSize = 0
+	next.TransferSent = false
+	if err := putRecordTx(tx, next); err != nil {
+		return Record{}, err
+	}
+	return next, nil
+}
+
+// HandoffCommitTx commits a prepared cross-unit handoff session to the target
+// owner with session_epoch+1, ACTIVE, and cleared transfer fence in the same
+// authority transaction as the handoff ledger. It accepts only the exact
+// SEALING source/target/handoff state.
+func (store *Store) HandoffCommitTx(tx *bolt.Tx, playerUUID, sourceNode, targetNode, opID string, expectedEpoch uint64) (Record, error) {
+	if tx == nil {
+		return Record{}, ErrInvalidRequest
+	}
+	current, found, err := loadRecord(tx.Bucket(recordsBucket), []byte(playerUUID))
+	if err != nil {
+		return Record{}, err
+	}
+	if !found {
+		return Record{}, ErrNotFound
+	}
+	if current.State != Sealing || current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch ||
+		current.SourceNodeID != sourceNode || current.TargetNodeID != targetNode || current.TransferID != HandoffTransferID(opID) {
+		return Record{}, ErrConflict
+	}
+	next := current
+	next.State = Active
+	next.OwnerNodeID = targetNode
+	next.SessionEpoch = expectedEpoch + 1
+	next.SourceNodeID = ""
+	next.TargetNodeID = ""
+	next.TransferID = ""
+	next.TransferSourceEpoch = 0
+	next.SnapshotChecksum = ""
+	next.SnapshotSize = 0
+	next.TransferSent = false
+	if err := putRecordTx(tx, next); err != nil {
+		return Record{}, err
+	}
+	return next, nil
+}
+
+// HandoffAbortTx restores a prepared cross-unit handoff session to its source
+// with session_epoch+1 so old source tokens cannot be replayed.
+func (store *Store) HandoffAbortTx(tx *bolt.Tx, playerUUID, sourceNode, targetNode, opID string, expectedEpoch uint64) (Record, error) {
+	if tx == nil {
+		return Record{}, ErrInvalidRequest
+	}
+	current, found, err := loadRecord(tx.Bucket(recordsBucket), []byte(playerUUID))
+	if err != nil {
+		return Record{}, err
+	}
+	if !found {
+		return Record{}, ErrNotFound
+	}
+	if current.State != Sealing || current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch ||
+		current.SourceNodeID != sourceNode || current.TargetNodeID != targetNode || current.TransferID != HandoffTransferID(opID) {
+		return Record{}, ErrConflict
+	}
+	next := current
+	next.State = Active
+	next.OwnerNodeID = sourceNode
+	next.SessionEpoch = expectedEpoch + 1
+	next.SourceNodeID = ""
+	next.TargetNodeID = ""
+	next.TransferID = ""
+	next.TransferSourceEpoch = 0
+	next.SnapshotChecksum = ""
+	next.SnapshotSize = 0
 	next.TransferSent = false
 	if err := putRecordTx(tx, next); err != nil {
 		return Record{}, err
