@@ -176,7 +176,10 @@ func Open(dir string, identity Identity, options ...Options) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) Identity() Identity   { return s.identity }
+func (s *Store) Identity() Identity { return s.identity }
+
+// Dir returns the per-unit store directory for replication snapshots (W4).
+func (s *Store) Dir() string          { return s.dir }
 func (s *Store) FsyncCount() uint64   { return s.fsyncCount.Load() }
 func (s *Store) GroupCount() uint64   { return s.groupCount.Load() }
 func (s *Store) MaxGroupSize() uint64 { return s.maxGroupSize.Load() }
