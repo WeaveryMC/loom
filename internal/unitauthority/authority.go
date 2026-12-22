@@ -75,7 +75,7 @@ func (s *Store) CreateUnit(caller, opID string, p UnitPlan) (Unit, error) {
 				return err
 			}
 			if _, err := getUnit(tx, p.UnitID); err == nil {
-				return ErrConflict
+				return ErrAlreadyExists
 			} else if err != ErrNotFound {
 				return err
 			}

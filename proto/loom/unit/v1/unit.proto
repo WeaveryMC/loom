@@ -35,6 +35,7 @@ service UnitAuthorityService {
   rpc GetTransfer(GetTransferRequest) returns (UnitTransfer);
   rpc GetLedger(GetLedgerRequest) returns (LedgerRecord);
   rpc GetEvents(GetEventsRequest) returns (GetEventsResponse);
+  rpc GetAuthorityHead(GetAuthorityHeadRequest) returns (GetAuthorityHeadResponse);
   rpc WatchOwnership(WatchOwnershipRequest) returns (stream AuthorityEvent);
 }
 
@@ -67,7 +68,17 @@ message HManifest {
   repeated HManifestEntry entries = 8;
 }
 message AuthorityKeyInfo { string key_id = 1; string public_key_hex = 2; string status = 3; int64 not_before_ms = 4; int64 not_after_ms = 5; }
-message AuthorityKeySet { uint64 version = 1; string authority_id = 2; repeated AuthorityKeyInfo keys = 3; }
+// Signed keyset: signature_hex covers canonical JSON of this message with
+// signature_hex empty. root_key_id identifies the pinned trust root (public
+// root key distributed/verified separately from the keyset itself).
+message AuthorityKeySet {
+  uint64 version = 1;
+  string authority_id = 2;
+  repeated AuthorityKeyInfo keys = 3;
+  string root_key_id = 4;
+  int64 signed_at_ms = 5;
+  string signature_hex = 6;
+}
 message UnitLease {
   string lease_id = 1; string unit_id = 2; string owner = 3; uint64 ownership_epoch = 4;
   int64 issued_at_ms = 5; int64 expires_at_ms = 6; int64 ttl_ms = 7; string key_id = 8; string token = 9;
@@ -117,6 +128,8 @@ message AuthorityEvent {
 }
 message GetEventsRequest { uint64 after_sequence = 1; }
 message GetEventsResponse { repeated AuthorityEvent events = 1; }
+message GetAuthorityHeadRequest {}
+message GetAuthorityHeadResponse { uint64 head_sequence = 1; }
 message WatchOwnershipRequest { uint64 after_sequence = 1; }
 
 // Stable W0/W1 error codes (Status details code); success is OK.

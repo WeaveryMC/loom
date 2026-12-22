@@ -141,9 +141,9 @@ func ErrorCode(err error) string {
 		return "ABORTED"
 	case errors.Is(err, ErrInvalid), errors.Is(err, ErrHUnavailable), errors.Is(err, ErrHExpired), errors.Is(err, ErrHEpoch):
 		return "INVALID_ARGUMENT"
-	case errors.Is(err, ErrConflict):
+	case errors.Is(err, ErrAlreadyExists):
 		return "ALREADY_EXISTS"
-	case errors.Is(err, ErrOldEpoch), errors.Is(err, ErrLeaseExpired), errors.Is(err, ErrLeaseHeld), errors.Is(err, ErrTransferPhase), errors.Is(err, ErrTargetNotJoined), errors.Is(err, ErrRequiredBoundary), errors.Is(err, ErrUnresolvedHandoff):
+	case errors.Is(err, ErrConflict), errors.Is(err, ErrOldEpoch), errors.Is(err, ErrLeaseExpired), errors.Is(err, ErrLeaseHeld), errors.Is(err, ErrTransferPhase), errors.Is(err, ErrTargetNotJoined), errors.Is(err, ErrRequiredBoundary), errors.Is(err, ErrUnresolvedHandoff):
 		return "FAILED_PRECONDITION"
 	case errors.Is(err, ErrInjected):
 		return "INTERNAL"

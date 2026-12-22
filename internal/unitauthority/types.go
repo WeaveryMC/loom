@@ -31,6 +31,7 @@ var (
 	ErrInvalid             = errors.New("invalid unit authority request")
 	ErrNotFound            = errors.New("unit authority record not found")
 	ErrConflict            = errors.New("unit authority conflict")
+	ErrAlreadyExists       = errors.New("unit authority object already exists")
 	ErrOverlap             = errors.New("unit T/H overlaps an existing unit (including same owner)")
 	ErrNotOwner            = errors.New("caller is not the current unit owner")
 	ErrOldEpoch            = errors.New("ownership epoch is stale")

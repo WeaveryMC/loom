@@ -152,7 +152,7 @@ func TestRegionFencesHighWaterReadAPIsAndIsolation(t *testing.T) {
 }
 
 func TestW1ErrorCodes(t *testing.T) {
-	cases := map[error]string{ErrNotReady: "UNAVAILABLE", ErrIdempotencyConflict: "IDEMPOTENCY_CONFLICT", ErrOverlap: "OUT_OF_RANGE", ErrNotOwner: "PERMISSION_DENIED", ErrOldEpoch: "FAILED_PRECONDITION", ErrInvalid: "INVALID_ARGUMENT", ErrNotFound: "NOT_FOUND", ErrConflict: "ALREADY_EXISTS", ErrTokenInvalid: "UNAUTHENTICATED", ErrInjected: "INTERNAL", ErrResourceExhausted: "RESOURCE_EXHAUSTED", ErrAborted: "ABORTED"}
+	cases := map[error]string{ErrNotReady: "UNAVAILABLE", ErrIdempotencyConflict: "IDEMPOTENCY_CONFLICT", ErrOverlap: "OUT_OF_RANGE", ErrNotOwner: "PERMISSION_DENIED", ErrOldEpoch: "FAILED_PRECONDITION", ErrInvalid: "INVALID_ARGUMENT", ErrNotFound: "NOT_FOUND", ErrConflict: "FAILED_PRECONDITION", ErrAlreadyExists: "ALREADY_EXISTS", ErrTokenInvalid: "UNAUTHENTICATED", ErrInjected: "INTERNAL", ErrResourceExhausted: "RESOURCE_EXHAUSTED", ErrAborted: "ABORTED"}
 	for err, want := range cases {
 		if got := ErrorCode(err); got != want {
 			t.Fatalf("ErrorCode(%v)=%s want %s", err, got, want)
@@ -382,5 +382,19 @@ func TestWatchOwnershipEventsAndKeysetEvent(t *testing.T) {
 	}
 	if all[len(all)-1].Kind != "keyset" {
 		t.Fatalf("last event: %+v", all[len(all)-1])
+	}
+}
+
+func TestCreateUnitDuplicateReturnsAlreadyExists(t *testing.T) {
+	s, c, _ := openTest(t)
+	p := mustPlan(t, c)
+	if _, err := s.CreateUnit("authority", "create-a", p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateUnit("authority", "create-b", p); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("duplicate unit error=%v", err)
+	}
+	if code := ErrorCode(ErrAlreadyExists); code != "ALREADY_EXISTS" {
+		t.Fatalf("duplicate code=%s", code)
 	}
 }
