@@ -159,8 +159,8 @@ func (f *Follower) ResyncFrom(src *Source) (Ack, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.dir == src.Dir() {
-		return Ack{}, ErrInvalid
+	if err := rejectStorePathOverlap(src.Dir(), f.dir); err != nil {
+		return Ack{}, err
 	}
 	src.mu.Lock()
 	srcIdentity := src.identity
@@ -215,15 +215,60 @@ func (f *Follower) ResyncFrom(src *Source) (Ack, error) {
 	return Ack{Identity: f.identity, Seq: f.seq, Checksum: f.checksum, Applied: true}, nil
 }
 
+// rejectStorePathOverlap rejects equal paths and either nesting direction
+// (dst inside src OR src inside dst). It checks both cleaned/absolute paths
+// and symlink-resolved paths; source and destination are validated before any
+// file/directory is removed. Directories cannot be hard-linked on supported
+// platforms; symlink aliasing is resolved here. Raw-path overlap is checked
+// as well (conservative) even if a symlink would redirect RemoveAll.
+func rejectStorePathOverlap(srcDir, dstDir string) error {
+	if srcDir == "" || dstDir == "" {
+		return ErrInvalid
+	}
+	srcAbs, err := filepath.Abs(srcDir)
+	if err != nil {
+		return ErrInvalid
+	}
+	dstAbs, err := filepath.Abs(dstDir)
+	if err != nil {
+		return ErrInvalid
+	}
+	srcClean := filepath.Clean(srcAbs)
+	dstClean := filepath.Clean(dstAbs)
+	if storePathsOverlap(srcClean, dstClean) {
+		return ErrInvalid
+	}
+	srcResolved := srcClean
+	if p, err := filepath.EvalSymlinks(srcClean); err == nil {
+		srcResolved = filepath.Clean(p)
+	}
+	dstResolved := dstClean
+	if p, err := filepath.EvalSymlinks(dstClean); err == nil {
+		dstResolved = filepath.Clean(p)
+	}
+	if storePathsOverlap(srcResolved, dstResolved) || storePathsOverlap(srcClean, dstResolved) || storePathsOverlap(srcResolved, dstClean) {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func storePathsOverlap(a, b string) bool {
+	if a == b {
+		return true
+	}
+	sep := string(filepath.Separator)
+	return strings.HasPrefix(a, b+sep) || strings.HasPrefix(b, a+sep)
+}
+
 func copyStoreSnapshot(srcDir, dstDir string) error {
 	if srcDir == "" || dstDir == "" {
 		return ErrInvalid
 	}
+	if err := rejectStorePathOverlap(srcDir, dstDir); err != nil {
+		return err
+	}
 	srcClean := filepath.Clean(srcDir)
 	dstClean := filepath.Clean(dstDir)
-	if srcClean == dstClean || strings.HasPrefix(dstClean, srcClean+string(filepath.Separator)) {
-		return ErrInvalid
-	}
 	parent := filepath.Dir(dstClean)
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return err

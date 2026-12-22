@@ -1,8 +1,10 @@
 package unitreplication
 
 import (
+	"bytes"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -420,4 +422,94 @@ func TestFollowerPartialApplyAcksCommittedPrefixAndRequiresResync(t *testing.T) 
 	}
 	_ = f.Close()
 	_ = srcStore.Close()
+}
+
+func TestResyncRejectsPathOverlapAndNormalSiblingWorks(t *testing.T) {
+	// Case 1: follower dir is a parent of the source dir (reported deletion bug).
+	base := t.TempDir()
+	id := testID(1, 1)
+	srcDir := filepath.Join(base, "unit", "src")
+	followParent := filepath.Join(base, "unit")
+	src, srcStore := newSource(t, srcDir, id)
+	if _, err := src.Commit([]unitstore.Record{rec("a")}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(srcDir, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := OpenFollower(followParent, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ResyncFrom(src); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("source-inside-follower resync err=%v want ErrInvalid", err)
+	}
+	after, err := os.ReadFile(filepath.Join(srcDir, "manifest.json"))
+	if err != nil {
+		t.Fatalf("source manifest deleted: %v", err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("source manifest changed on rejected resync")
+	}
+	if f.Seq() != 0 {
+		t.Fatalf("follower advanced on rejected resync: %d", f.Seq())
+	}
+	_ = f.Close()
+	// Source still works after rejected resync.
+	if _, err := src.Commit([]unitstore.Record{rec("b")}); err != nil {
+		t.Fatalf("source unusable after rejected resync: %v", err)
+	}
+	_ = srcStore.Close()
+
+	// Case 2: destination inside source must also reject before any deletion.
+	base2 := t.TempDir()
+	srcDir2 := filepath.Join(base2, "src")
+	src2, srcStore2 := newSource(t, srcDir2, id)
+	if _, err := src2.Commit([]unitstore.Record{rec("a")}); err != nil {
+		t.Fatal(err)
+	}
+	before2, _ := os.ReadFile(filepath.Join(srcDir2, "manifest.json"))
+	f2, err := OpenFollower(filepath.Join(srcDir2, "child-follower"), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f2.ResyncFrom(src2); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("follower-inside-source resync err=%v", err)
+	}
+	after2, err := os.ReadFile(filepath.Join(srcDir2, "manifest.json"))
+	if err != nil {
+		t.Fatalf("source manifest deleted in nested dest case: %v", err)
+	}
+	if !bytes.Equal(before2, after2) {
+		t.Fatal("source manifest changed in nested dest case")
+	}
+	_ = f2.Close()
+	_ = srcStore2.Close()
+
+	// Case 3: equal paths rejected directly before deletion.
+	eqDir := t.TempDir()
+	if err := copyStoreSnapshot(eqDir, eqDir); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("equal path copy err=%v", err)
+	}
+
+	// Case 4: normal sibling directories still resync successfully and preserve source.
+	base3 := t.TempDir()
+	src3, srcStore3 := newSource(t, filepath.Join(base3, "src"), id)
+	if _, err := src3.Commit([]unitstore.Record{rec("x")}); err != nil {
+		t.Fatal(err)
+	}
+	f3, err := OpenFollower(filepath.Join(base3, "follower"), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack, err := f3.ResyncFrom(src3)
+	if err != nil || !ack.Applied || ack.Seq != 1 {
+		t.Fatalf("sibling resync: %+v %v", ack, err)
+	}
+	if _, err := os.Stat(filepath.Join(base3, "src", "manifest.json")); err != nil {
+		t.Fatalf("source removed by sibling resync: %v", err)
+	}
+	_ = f3.Close()
+	_ = srcStore3.Close()
 }
