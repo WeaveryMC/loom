@@ -14,6 +14,7 @@ import (
 	"github.com/WeaveryMC/loom/internal/authority"
 	"github.com/WeaveryMC/loom/internal/coordinator"
 	"github.com/WeaveryMC/loom/internal/region"
+	"github.com/WeaveryMC/loom/internal/serverobs"
 	"github.com/WeaveryMC/loom/internal/session"
 	"github.com/WeaveryMC/loom/internal/sidecar"
 	"github.com/WeaveryMC/loom/internal/transport"
@@ -22,6 +23,7 @@ import (
 	regionv1 "github.com/WeaveryMC/loom/proto/loom/region/v1"
 	worldstorev1 "github.com/WeaveryMC/loom/proto/loom/worldstore/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 )
 
 type multiaddrs []string
@@ -217,7 +219,11 @@ func runRegionAuthority(arguments []string) error {
 		return err
 	}
 	defer listener.Close()
-	serverOptions := []grpc.ServerOption{grpc.ConnectionTimeout(5 * time.Second), grpc.MaxConcurrentStreams(32), grpc.MaxRecvMsgSize(64 << 10)}
+	serverOptions := []grpc.ServerOption{
+		grpc.ConnectionTimeout(5 * time.Second), grpc.MaxConcurrentStreams(32), grpc.MaxRecvMsgSize(64 << 10),
+		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 5 * time.Second, PermitWithoutStream: true}),
+	}
 	if playerSessions != nil {
 		serverOptions = append(serverOptions, grpc.MaxRecvMsgSize(session.MaxSnapshotBytes+64<<10),
 			grpc.MaxSendMsgSize(session.MaxSnapshotBytes+64<<10))
@@ -247,9 +253,14 @@ func runRegionAuthority(arguments []string) error {
 			return err
 		}
 		defer dataListener.Close()
-		dataServer = grpc.NewServer(grpc.ConnectionTimeout(5*time.Second), grpc.MaxConcurrentStreams(8),
+		dataServer = grpc.NewServer(
+			grpc.ConnectionTimeout(5*time.Second), grpc.MaxConcurrentStreams(8),
 			grpc.MaxRecvMsgSize(sidecar.WorldStoreMessageLimit), grpc.MaxSendMsgSize(sidecar.WorldStoreMessageLimit),
-			grpc.WaitForHandlers(true))
+			grpc.WaitForHandlers(true),
+			grpc.KeepaliveParams(keepalive.ServerParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
+			grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 5 * time.Second, PermitWithoutStream: true}),
+			grpc.UnaryInterceptor(serverobs.New("worldstore-data", 5*time.Second, nil).UnaryInterceptor()),
+		)
 		defer dataServer.Stop()
 		worldstorev1.RegisterWorldStoreServiceServer(dataServer, dataService)
 	}

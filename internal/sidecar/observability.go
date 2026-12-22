@@ -69,10 +69,13 @@ type UpstreamObserver struct {
 	nodeID          string
 	timeout         time.Duration
 	connectionPaths func() []string
+	pathMu          sync.RWMutex
+	selectedPath    func() string
 	logf            func(string, ...any)
 	slowThreshold   time.Duration
 	logMu           sync.Mutex
 	lastLog         map[string]time.Time
+	lastPath        string
 	suppressed      uint64
 
 	calls            atomic.Uint64
@@ -81,6 +84,8 @@ type UpstreamObserver struct {
 	unavailable      atomic.Uint64
 	slow             atomic.Uint64
 	maxDurationNanos atomic.Int64
+	active           atomic.Int64
+	maxActive        atomic.Int64
 }
 
 // NewUpstreamObserver creates an observer for one sidecar node and timeout.
@@ -114,6 +119,50 @@ func (observer *UpstreamObserver) Timeout() time.Duration {
 		return 0
 	}
 	return observer.timeout
+}
+
+// SetSelectedPath supplies the actual direct/relay path of the connection used
+// by this observer's ClientConn. It is intentionally separate from
+// connectionPaths, which is only a peer-level connection snapshot.
+func (observer *UpstreamObserver) SetSelectedPath(provider func() string) {
+	if observer == nil {
+		return
+	}
+	observer.pathMu.Lock()
+	observer.selectedPath = provider
+	observer.pathMu.Unlock()
+}
+
+func (observer *UpstreamObserver) hasSelectedPath() bool {
+	observer.pathMu.RLock()
+	defer observer.pathMu.RUnlock()
+	return observer.selectedPath != nil
+}
+
+func (observer *UpstreamObserver) beginCall() {
+	active := observer.active.Add(1)
+	for {
+		max := observer.maxActive.Load()
+		if active <= max || observer.maxActive.CompareAndSwap(max, active) {
+			return
+		}
+	}
+}
+
+func (observer *UpstreamObserver) endCall() {
+	observer.active.Add(-1)
+}
+
+func (observer *UpstreamObserver) selectedPathText() string {
+	observer.pathMu.RLock()
+	provider := observer.selectedPath
+	observer.pathMu.RUnlock()
+	if provider != nil {
+		if path := provider(); path != "" {
+			return path
+		}
+	}
+	return ""
 }
 
 // Observe records one upstream call. It logs timeouts, transport/internal
@@ -199,9 +248,13 @@ func (observer *UpstreamObserver) emit(event, operation string, code codes.Code,
 	if pathText == "" {
 		pathText = "none"
 	}
-	observer.logf("LOOM_SIDECAR_AUTHORITY event=%s operation=%s node=%s code=%s duration_ms=%d timeout_ms=%d deadline_source=%s paths=%s calls=%d failures=%d timeouts=%d unavailable=%d slow=%d max_ms=%d suppressed=%d",
+	selected := observer.selectedPathText()
+	if selected == "" {
+		selected = pathText
+	}
+	observer.logf("LOOM_SIDECAR_AUTHORITY event=%s operation=%s node=%s code=%s duration_ms=%d timeout_ms=%d deadline_source=%s paths=%s path=%s active=%d max_active=%d calls=%d failures=%d timeouts=%d unavailable=%d slow=%d max_ms=%d suppressed=%d",
 		event, operation, observer.nodeID, code.String(), duration.Milliseconds(), observer.timeout.Milliseconds(),
-		deadlineSource, pathText, observer.calls.Load(), observer.failures.Load(), observer.timeouts.Load(),
+		deadlineSource, pathText, selected, observer.active.Load(), observer.maxActive.Load(), observer.calls.Load(), observer.failures.Load(), observer.timeouts.Load(),
 		observer.unavailable.Load(), observer.slow.Load(), time.Duration(observer.maxDurationNanos.Load()).Milliseconds(), suppressed)
 }
 
@@ -222,7 +275,64 @@ func callUpstream[R any](ctx context.Context, timeout time.Duration, observer *U
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
+	if observer != nil {
+		observer.beginCall()
+		defer observer.endCall()
+	}
 	result, err := call(ctx)
-	observer.Observe(operation, started, err, deadlineSource)
+	if observer != nil {
+		observer.observePathChange()
+		observer.Observe(operation, started, err, deadlineSource)
+		observer.observeRPC(operation, started, err, deadlineSource)
+	}
 	return result, err
+}
+
+// observePathChange emits a transport event when the actual path selected for
+// this connection changes (for example direct -> relay after a reconnect).
+func (observer *UpstreamObserver) observePathChange() {
+	if observer == nil || !observer.hasSelectedPath() {
+		return
+	}
+	path := observer.selectedPathText()
+	if path == "" {
+		return
+	}
+	observer.logMu.Lock()
+	previous := observer.lastPath
+	if previous == path {
+		observer.logMu.Unlock()
+		return
+	}
+	observer.lastPath = path
+	observer.logMu.Unlock()
+	if previous == "" {
+		previous = "none"
+	}
+	observer.logf("LOOM_SIDECAR_TRANSPORT event=path_change node=%s previous=%s current=%s", observer.nodeID, previous, path)
+}
+
+// observeRPC emits one per-RPC end event when a selected-path provider is in
+// use (the production sidecar wires one per upstream connection). The existing
+// LOOM_SIDECAR_AUTHORITY event remains rate-limited for abnormal/slow calls.
+func (observer *UpstreamObserver) observeRPC(operation string, started time.Time, err error, deadlineSource string) {
+	if observer == nil || !observer.hasSelectedPath() {
+		return
+	}
+	code := codes.OK
+	if err != nil {
+		code = status.Code(err)
+		if errors.Is(err, context.DeadlineExceeded) {
+			code = codes.DeadlineExceeded
+		} else if errors.Is(err, context.Canceled) {
+			code = codes.Canceled
+		}
+	}
+	path := observer.selectedPathText()
+	if path == "" {
+		path = "unknown"
+	}
+	observer.logf("LOOM_SIDECAR_RPC event=end operation=%s node=%s code=%s duration_ms=%d timeout_ms=%d deadline_source=%s path=%s active=%d max_active=%d calls=%d failures=%d",
+		operation, observer.nodeID, code.String(), time.Since(started).Milliseconds(), observer.timeout.Milliseconds(), deadlineSource,
+		path, observer.active.Load(), observer.maxActive.Load(), observer.calls.Load(), observer.failures.Load())
 }

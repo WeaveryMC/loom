@@ -3,10 +3,15 @@ package sidecar
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/WeaveryMC/loom/internal/authority"
+	"github.com/WeaveryMC/loom/internal/committrace"
 	"github.com/WeaveryMC/loom/internal/region"
 	"github.com/WeaveryMC/loom/internal/worldstore"
 	worldstorev1 "github.com/WeaveryMC/loom/proto/loom/worldstore/v1"
@@ -64,12 +69,18 @@ func (service *WorldStoreAuthority) CommitChunk(ctx context.Context, request *wo
 	if err != nil {
 		return nil, worldStoreError(err)
 	}
+	trace := committrace.New()
+	trace.Set("region", fmt.Sprintf("%s/%d,%d", write.Chunk.Region.World, write.Chunk.Region.X, write.Chunk.Region.Z))
+	trace.Set("epoch", strconv.FormatUint(write.Epoch, 10))
+	ctx = committrace.With(ctx, trace)
+	started := time.Now()
 	var receipt worldstore.Receipt
 	err = service.authority.WithWritableLease(ctx, nodeID, write.Chunk.Region, write.Epoch, func(authorize func() error) error {
 		var err error
 		receipt, err = service.store.Append(ctx, write, authorize)
 		return err
 	})
+	logCommitTrace("WorldStore.CommitChunk", nodeID, started, len(write.Payload), trace, err)
 	if err != nil {
 		return nil, worldStoreError(err)
 	}
@@ -90,12 +101,22 @@ func (service *WorldStoreAuthority) CommitBatch(ctx context.Context, request *wo
 	if err != nil {
 		return nil, worldStoreError(err)
 	}
+	trace := committrace.New()
+	trace.Set("region", fmt.Sprintf("%s/%d,%d", regionID.World, regionID.X, regionID.Z))
+	trace.Set("epoch", strconv.FormatUint(epoch, 10))
+	ctx = committrace.With(ctx, trace)
+	started := time.Now()
 	var receipts []worldstore.Receipt
 	err = service.authority.WithWritableLease(ctx, nodeID, regionID, epoch, func(authorize func() error) error {
 		var err error
 		receipts, err = service.store.AppendBatch(ctx, regionID, nodeID, epoch, writes, authorize)
 		return err
 	})
+	payloadBytes := 0
+	for i := range writes {
+		payloadBytes += len(writes[i].Payload)
+	}
+	logCommitTrace("WorldStore.CommitBatch", nodeID, started, payloadBytes, trace, err)
 	if err != nil {
 		return nil, worldStoreError(err)
 	}
@@ -107,6 +128,26 @@ func (service *WorldStoreAuthority) CommitBatch(ctx context.Context, request *wo
 		response.Receipts[i] = chunkReceipt(writes[i], receipts[i])
 	}
 	return response, nil
+}
+
+func logCommitTrace(operation, nodeID string, started time.Time, payloadBytes int, trace *committrace.Trace, err error) {
+	if trace == nil {
+		return
+	}
+	meta, stages := trace.Snapshot()
+	stageOrder := []string{"authority_order_rlock_wait", "store_mu_wait", "bbolt_tx_start_wait", "authorize", "append_tx", "bbolt_commit_tail", "bbolt_update_total"}
+	parts := make([]string, 0, len(stageOrder))
+	for _, name := range stageOrder {
+		if duration, ok := stages[name]; ok {
+			parts = append(parts, name+"="+strconv.FormatInt(duration.Milliseconds(), 10))
+		}
+	}
+	code := "OK"
+	if err != nil {
+		code = status.Code(err).String()
+	}
+	log.Printf("LOOM_WORLDSTORE_COMMIT operation=%s node=%s region=%s epoch=%s bytes=%d code=%s duration_ms=%d stages=%s",
+		operation, nodeID, meta["region"], meta["epoch"], payloadBytes, code, time.Since(started).Milliseconds(), strings.Join(parts, ","))
 }
 
 func (service *WorldStoreAuthority) ReadChunk(ctx context.Context, request *worldstorev1.ReadChunkRequest) (*worldstorev1.StoredChunk, error) {
@@ -242,10 +283,53 @@ func (service *WorldStoreAuthority) ReadLatestRegionSnapshot(ctx context.Context
 // WorldStoreProxy serves only the JVM loopback interface. It never stores data.
 type WorldStoreProxy struct {
 	worldstorev1.UnimplementedWorldStoreServiceServer
-	nodeID   string
-	upstream worldstorev1.WorldStoreServiceClient
-	timeout  time.Duration
-	observer *UpstreamObserver
+	nodeID             string
+	upstream           atomic.Pointer[worldstorev1.WorldStoreServiceClient]
+	timeout            time.Duration
+	observer           *UpstreamObserver
+	commitCircuitUntil atomic.Int64
+}
+
+const commitCircuitCooldown = 5 * time.Second
+
+func (proxy *WorldStoreProxy) commitCircuitOpen() bool {
+	until := proxy.commitCircuitUntil.Load()
+	return until != 0 && time.Now().UnixNano() < until
+}
+
+func (proxy *WorldStoreProxy) recordCommitResult(err error) {
+	if err == nil {
+		proxy.commitCircuitUntil.Store(0)
+		return
+	}
+	// Only an explicit transport failure opens the circuit. Handler slowness or
+	// a caller-side deadline/cancel must not fail-fast unrelated regions; the
+	// JVM's bounded deadline already limits that call.
+	if status.Code(err) != codes.Unavailable {
+		return
+	}
+	until := time.Now().Add(commitCircuitCooldown).UnixNano()
+	previous := proxy.commitCircuitUntil.Swap(until)
+	if previous == 0 || previous < time.Now().UnixNano() {
+		log.Printf("LOOM_SIDECAR_WORLDSTORE_CIRCUIT node=%s event=open cooldown_ms=%d code=%s", proxy.nodeID, commitCircuitCooldown.Milliseconds(), status.Code(err).String())
+	}
+}
+
+func (proxy *WorldStoreProxy) upstreamClient() worldstorev1.WorldStoreServiceClient {
+	if current := proxy.upstream.Load(); current != nil {
+		return *current
+	}
+	return nil
+}
+
+// SetUpstream swaps the shared upstream client without closing in-flight RPCs.
+// It supports make-before-break transport rebinding (for example relay to direct).
+func (proxy *WorldStoreProxy) SetUpstream(client worldstorev1.WorldStoreServiceClient) {
+	if client == nil {
+		return
+	}
+	proxy.upstream.Store(&client)
+	proxy.commitCircuitUntil.Store(0)
 }
 
 func NewWorldStoreProxy(nodeID string, upstream worldstorev1.WorldStoreServiceClient, options ...ProxyOption) (*WorldStoreProxy, error) {
@@ -256,7 +340,9 @@ func NewWorldStoreProxy(nodeID string, upstream worldstorev1.WorldStoreServiceCl
 	if err != nil {
 		return nil, err
 	}
-	return &WorldStoreProxy{nodeID: nodeID, upstream: upstream, timeout: resolved.timeout, observer: resolved.observer}, nil
+	proxy := &WorldStoreProxy{nodeID: nodeID, timeout: resolved.timeout, observer: resolved.observer}
+	proxy.upstream.Store(&upstream)
+	return proxy, nil
 }
 
 func (proxy *WorldStoreProxy) CommitChunk(ctx context.Context, request *worldstorev1.CommitChunkRequest) (*worldstorev1.ChunkReceipt, error) {
@@ -266,9 +352,37 @@ func (proxy *WorldStoreProxy) CommitChunk(ctx context.Context, request *worldsto
 	if _, err := parseChunkWrite(proxy.nodeID, request); err != nil {
 		return nil, worldStoreError(err)
 	}
-	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.CommitChunk", func(ctx context.Context) (*worldstorev1.ChunkReceipt, error) {
-		return proxy.upstream.CommitChunk(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreChunkMessageLimit))
+	if proxy.commitCircuitOpen() {
+		return nil, status.Error(codes.Unavailable, "WorldStore data path temporarily unavailable (circuit open)")
+	}
+	receipt, err := callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.CommitChunk", func(ctx context.Context) (*worldstorev1.ChunkReceipt, error) {
+		client := proxy.upstreamClient()
+		if client == nil {
+			return nil, status.Error(codes.Unavailable, "WorldStore upstream is not configured")
+		}
+		receipt, err := client.CommitChunk(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreChunkMessageLimit))
+		if status.Code(err) != codes.Unavailable || ctx.Err() != nil {
+			return receipt, err
+		}
+		// A transport failure can leave the outcome unknown. The authority
+		// commits idempotently by (Region, Writer, OperationID), so one bounded
+		// retry with the exact same request is safe and can recover transparently
+		// after a reconnect. All other errors are returned unchanged.
+		timer := time.NewTimer(100 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return receipt, err
+		case <-timer.C:
+		}
+		retryClient := proxy.upstreamClient()
+		if retryClient == nil {
+			return nil, status.Error(codes.Unavailable, "WorldStore upstream is not configured")
+		}
+		return retryClient.CommitChunk(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreChunkMessageLimit))
 	})
+	proxy.recordCommitResult(err)
+	return receipt, err
 }
 
 func (proxy *WorldStoreProxy) CommitBatch(ctx context.Context, request *worldstorev1.CommitBatchRequest) (*worldstorev1.CommitBatchResponse, error) {
@@ -282,9 +396,14 @@ func (proxy *WorldStoreProxy) CommitBatch(ctx context.Context, request *worldsto
 	if _, err := parseChunkBatch(proxy.nodeID, regionID, request.GetEpoch(), request); err != nil {
 		return nil, worldStoreError(err)
 	}
-	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.CommitBatch", func(ctx context.Context) (*worldstorev1.CommitBatchResponse, error) {
-		return proxy.upstream.CommitBatch(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreBatchMessageLimit))
+	if proxy.commitCircuitOpen() {
+		return nil, status.Error(codes.Unavailable, "WorldStore data path temporarily unavailable (circuit open)")
+	}
+	response, err := callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.CommitBatch", func(ctx context.Context) (*worldstorev1.CommitBatchResponse, error) {
+		return proxy.upstreamClient().CommitBatch(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreBatchMessageLimit))
 	})
+	proxy.recordCommitResult(err)
+	return response, err
 }
 
 func (proxy *WorldStoreProxy) ReadChunk(ctx context.Context, request *worldstorev1.ReadChunkRequest) (*worldstorev1.StoredChunk, error) {
@@ -295,7 +414,7 @@ func (proxy *WorldStoreProxy) ReadChunk(ctx context.Context, request *worldstore
 		return nil, worldStoreError(err)
 	}
 	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.ReadChunk", func(ctx context.Context) (*worldstorev1.StoredChunk, error) {
-		return proxy.upstream.ReadChunk(ctx, request, grpc.MaxCallRecvMsgSize(WorldStoreChunkMessageLimit))
+		return proxy.upstreamClient().ReadChunk(ctx, request, grpc.MaxCallRecvMsgSize(WorldStoreChunkMessageLimit))
 	})
 }
 
@@ -307,7 +426,7 @@ func (proxy *WorldStoreProxy) ReadRegionHead(ctx context.Context, request *world
 		return nil, worldStoreError(worldstore.ErrInvalid)
 	}
 	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.ReadRegionHead", func(ctx context.Context) (*worldstorev1.RegionHead, error) {
-		return proxy.upstream.ReadRegionHead(ctx, request)
+		return proxy.upstreamClient().ReadRegionHead(ctx, request)
 	})
 }
 
@@ -319,7 +438,7 @@ func (proxy *WorldStoreProxy) ListRegionChunkHeads(ctx context.Context, request 
 		return nil, worldStoreError(worldstore.ErrInvalid)
 	}
 	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.ListRegionChunkHeads", func(ctx context.Context) (*worldstorev1.ListRegionChunkHeadsResponse, error) {
-		return proxy.upstream.ListRegionChunkHeads(ctx, request)
+		return proxy.upstreamClient().ListRegionChunkHeads(ctx, request)
 	})
 }
 
@@ -331,7 +450,7 @@ func (proxy *WorldStoreProxy) CommitRegionSnapshot(ctx context.Context, request 
 		return nil, worldStoreError(err)
 	}
 	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.CommitRegionSnapshot", func(ctx context.Context) (*worldstorev1.RegionSnapshotReceipt, error) {
-		return proxy.upstream.CommitRegionSnapshot(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreMessageLimit))
+		return proxy.upstreamClient().CommitRegionSnapshot(ctx, request, grpc.MaxCallSendMsgSize(WorldStoreMessageLimit))
 	})
 }
 
@@ -343,7 +462,7 @@ func (proxy *WorldStoreProxy) ReadLatestRegionSnapshot(ctx context.Context, requ
 		return nil, worldStoreError(worldstore.ErrInvalid)
 	}
 	return callUpstream(ctx, proxy.timeout, proxy.observer, "WorldStore.ReadLatestRegionSnapshot", func(ctx context.Context) (*worldstorev1.StoredRegionSnapshot, error) {
-		return proxy.upstream.ReadLatestRegionSnapshot(ctx, request, grpc.MaxCallRecvMsgSize(WorldStoreMessageLimit))
+		return proxy.upstreamClient().ReadLatestRegionSnapshot(ctx, request, grpc.MaxCallRecvMsgSize(WorldStoreMessageLimit))
 	})
 }
 

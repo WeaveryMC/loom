@@ -16,6 +16,13 @@ type Stream interface {
 	Reset() error
 }
 
+// PathStream optionally reports the selected underlying path ("direct" or "relay").
+// Callers must type-assert; fake transports in tests need not implement it.
+type PathStream interface {
+	Stream
+	Path() string
+}
+
 // PeerStream carries the identity verified by the transport handshake, not by the application payload.
 type PeerStream interface {
 	Stream
