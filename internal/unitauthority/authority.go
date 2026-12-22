@@ -131,6 +131,11 @@ func (s *Store) BootstrapUnit(caller, opID, unitID, owner string) (Unit, error) 
 			u.HighWaterEpoch = 1
 			u.State = StateActive
 			u.AuthorityVersion++
+			m, err := GenerateHManifest(u, u.HBaseline, s.nowTime())
+			if err != nil {
+				return err
+			}
+			u.HManifest = &m
 			out = u
 			return putUnit(tx, u)
 		})
@@ -256,8 +261,8 @@ func (s *Store) AcquireUnitLease(caller, opID, unitID, node string, ttl time.Dur
 			}
 			issued := s.nowTime()
 			expiry := issued.Add(ttl)
-			claims := TokenClaims{Version: 1, LeaseID: leaseID, UnitID: u.UnitID, Owner: node, Epoch: u.OwnershipEpoch,
-				IssuedAtMs: issued.UnixMilli(), ExpiresAtMs: expiry.UnixMilli(), AuthorityVersion: u.AuthorityVersion + 1}
+			claims := TokenClaims{FormatVersion: 1, LeaseID: leaseID, UnitID: u.UnitID, OwnerNode: node, OwnershipEpoch: u.OwnershipEpoch,
+				IssuedAtMs: issued.UnixMilli(), ExpiresAtMs: expiry.UnixMilli(), TTLMs: ttl.Milliseconds(), AuthorityVersion: u.AuthorityVersion + 1}
 			token, err := s.signer.Sign(claims)
 			if err != nil {
 				return err
@@ -313,8 +318,8 @@ func (s *Store) RenewUnitLease(caller, opID, leaseID, node string, ttl time.Dura
 				return ErrOldEpoch
 			}
 			expiry := s.nowTime().Add(ttl)
-			claims := TokenClaims{Version: 1, LeaseID: leaseID, UnitID: u.UnitID, Owner: node, Epoch: u.OwnershipEpoch,
-				IssuedAtMs: s.nowTime().UnixMilli(), ExpiresAtMs: expiry.UnixMilli(), AuthorityVersion: u.AuthorityVersion + 1}
+			claims := TokenClaims{FormatVersion: 1, LeaseID: leaseID, UnitID: u.UnitID, OwnerNode: node, OwnershipEpoch: u.OwnershipEpoch,
+				IssuedAtMs: s.nowTime().UnixMilli(), ExpiresAtMs: expiry.UnixMilli(), TTLMs: ttl.Milliseconds(), AuthorityVersion: u.AuthorityVersion + 1}
 			token, err := s.signer.Sign(claims)
 			if err != nil {
 				return err
@@ -431,11 +436,11 @@ func (s *Store) ValidateLease(leaseID, node string) (Lease, error) {
 		if err != nil {
 			return err
 		}
-		if claims.LeaseID != leaseID || claims.UnitID != u.UnitID || claims.Owner != node || claims.Epoch != u.OwnershipEpoch ||
+		if claims.LeaseID != leaseID || claims.UnitID != u.UnitID || claims.OwnerNode != node || claims.OwnershipEpoch != u.OwnershipEpoch ||
 			claims.ExpiresAtMs != l.ExpiresAt.UnixMilli() || claims.AuthorityVersion != l.AuthorityVersion {
 			return ErrTokenInvalid
 		}
-		if !s.nowTime().Before(l.ExpiresAt) {
+		if !s.nowTime().Before(l.ExpiresAt) || !s.nowTime().Add(s.safetyMargin).Before(l.ExpiresAt) {
 			return ErrLeaseExpired
 		}
 		out = l

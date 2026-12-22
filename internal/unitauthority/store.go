@@ -84,7 +84,7 @@ func Open(root string, seed []byte, opts Options) (*Store, error) {
 		_ = lock.Close()
 		return nil, err
 	}
-	signer, err := NewTokenSigner(seed)
+	signer, err := NewTokenSigner("b1-w05-authority", seed)
 	if err != nil {
 		_ = db.Close()
 		_ = lock.Close()
@@ -328,11 +328,11 @@ func withIdem(tx *bolt.Tx, caller, method, opID string, req any, out any, fn fun
 }
 
 func newLeaseID(unitID string, epoch uint64) (string, error) {
-	var b [12]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("lease-%s-e%d-%s", unitID, epoch, hex.EncodeToString(b[:])), nil
+	return hex.EncodeToString(b[:]), nil
 }
 func newTransferID() (string, error) {
 	var b [12]byte

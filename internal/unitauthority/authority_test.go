@@ -518,3 +518,46 @@ func TestOverlapSameOwnerRejected(t *testing.T) {
 	}
 	_ = context.Background()
 }
+
+func TestBootstrapGeneratesHManifestAndFacadeQuery(t *testing.T) {
+	s, c, _ := openTest(t)
+	u1p, _ := FixedPlans(c.Now())
+	if _, err := s.CreateUnit("authority", "create-u1", u1p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BootstrapUnit("authority", "boot-u1", "U1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AcquirePlayer("node-a", "acq-p1", "U1", "node-a", Player1); err != nil {
+		t.Fatal(err)
+	}
+	u, err := s.getUnitForTest("U1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.HManifest == nil {
+		t.Fatal("bootstrap did not generate H manifest")
+	}
+	if err := u.HManifest.Verify(); err != nil {
+		t.Fatalf("generated H manifest: %v", err)
+	}
+	if len(u.HManifest.Entries) != 8 {
+		t.Fatalf("H manifest entries=%d", len(u.HManifest.Entries))
+	}
+	if err := ValidateHManifestRead(*u.HManifest, u, c.Now(), Region{X: 99, Z: 99}); err != nil {
+		t.Fatalf("valid H manifest read: %v", err)
+	}
+	rec, err := s.SessionStore().Query(context.Background(), "node-a", Player1)
+	if err != nil || rec.OwnerNodeID != "node-a" || rec.SessionEpoch != 1 || rec.State != session.Active {
+		t.Fatalf("facade Query: %+v %v", rec, err)
+	}
+	_ = c
+}
+
+func TestTokenNearExpiryMarginRejected(t *testing.T) {
+	s, c, l1, _ := setupUnits(t)
+	c.Advance(26 * time.Second) // TTL 30s, margin 5s: 26s is within the stop margin
+	if _, err := s.ValidateLease(l1.LeaseID, "node-a"); !errors.Is(err, ErrLeaseExpired) {
+		t.Fatalf("near-expiry lease must fail closed, got %v", err)
+	}
+}

@@ -3,6 +3,7 @@ package unitauthority
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -103,4 +104,170 @@ func HWrite(region Region) error {
 func (b HBaseline) String() string {
 	return fmt.Sprintf("source=%s epoch=%d seq=%d checksum=%s snapshot=%s max_staleness=%s available=%v",
 		b.Source, b.Epoch, b.Sequence, b.Checksum, b.SnapshotRef, b.MaxStaleness, b.Available)
+}
+
+// HManifest follows the W0 fixture manifest shape: one entry per H\\T Region,
+// fixed fields, and a checksum over the canonical manifest entries.
+type HManifestEntry struct {
+	Region         Region `json:"region"`
+	Available      bool   `json:"available"`
+	Source         string `json:"source"`
+	Epoch          uint64 `json:"epoch"`
+	Sequence       uint64 `json:"sequence"`
+	Checksum       string `json:"checksum"`
+	SnapshotRef    string `json:"snapshot_ref"`
+	AcquiredAtMs   int64  `json:"acquired_at_ms"`
+	MaxStalenessMs int64  `json:"max_staleness_ms"`
+}
+
+type HManifest struct {
+	FixtureVersion      string           `json:"fixture_version"`
+	UnitID              string           `json:"unit_id"`
+	World               string           `json:"world"`
+	OwnershipEpoch      uint64           `json:"ownership_epoch"`
+	PlacementGeneration uint64           `json:"placement_generation"`
+	ManifestChecksum    string           `json:"manifest_checksum"`
+	GeneratedAtMs       int64            `json:"generated_at_ms"`
+	Entries             []HManifestEntry `json:"entries"`
+}
+
+const W0FixtureVersion = "t110-b1-h-fixture-v1"
+
+func manifestEntries(unit Unit, baseline HBaseline, now time.Time) ([]HManifestEntry, error) {
+	core := regionSet(unit.CoreRegions)
+	entries := []HManifestEntry{}
+	for _, r := range unit.HaloRegions {
+		if core[r] {
+			continue
+		}
+		sum := sha256.Sum256([]byte("b1-w05-h-entry:" + baseline.Checksum + ":" + fmt.Sprintf("%d,%d", r.X, r.Z)))
+		entries = append(entries, HManifestEntry{Region: r, Available: baseline.Available, Source: baseline.Source, Epoch: baseline.Epoch,
+			Sequence: baseline.Sequence, Checksum: hex.EncodeToString(sum[:]), SnapshotRef: baseline.SnapshotRef,
+			AcquiredAtMs: baseline.AcquiredAt.UnixMilli(), MaxStalenessMs: baseline.MaxStaleness.Milliseconds()})
+	}
+	// stable sort by x then z
+	for i := 1; i < len(entries); i++ {
+		for j := i; j > 0 && (entries[j].Region.X < entries[j-1].Region.X || (entries[j].Region.X == entries[j-1].Region.X && entries[j].Region.Z < entries[j-1].Region.Z)); j-- {
+			entries[j], entries[j-1] = entries[j-1], entries[j]
+		}
+	}
+	if len(entries) != 8 {
+		return nil, ErrHOutOfRange
+	}
+	_ = now
+	return entries, nil
+}
+
+func manifestChecksum(m HManifest) (string, error) {
+	copyM := m
+	copyM.ManifestChecksum = ""
+	b, err := json.Marshal(copyM)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// GenerateHManifest fixes the H baseline manifest at authority reservation/handoff.
+func GenerateHManifest(unit Unit, baseline HBaseline, now time.Time) (HManifest, error) {
+	if unit.World != FixtureWorld || len(unit.CoreRegions) != 1 || len(unit.HaloRegions) != 9 {
+		return HManifest{}, ErrHOutOfRange
+	}
+	entries, err := manifestEntries(unit, baseline, now)
+	if err != nil {
+		return HManifest{}, err
+	}
+	m := HManifest{FixtureVersion: W0FixtureVersion, UnitID: unit.UnitID, World: unit.World, OwnershipEpoch: unit.OwnershipEpoch,
+		PlacementGeneration: unit.PlacementGeneration, GeneratedAtMs: now.UnixMilli(), Entries: entries}
+	m.ManifestChecksum, err = manifestChecksum(m)
+	if err != nil {
+		return HManifest{}, err
+	}
+	return m, nil
+}
+
+func (m HManifest) Verify() error {
+	if m.FixtureVersion != W0FixtureVersion || m.UnitID == "" || m.World != FixtureWorld || m.OwnershipEpoch == 0 || m.GeneratedAtMs == 0 {
+		return ErrInvalid
+	}
+	if len(m.Entries) != 8 {
+		return ErrHOutOfRange
+	}
+	seen := map[Region]bool{}
+	for _, e := range m.Entries {
+		if seen[e.Region] {
+			return ErrInvalid
+		}
+		seen[e.Region] = true
+		if e.Source == "" || e.Checksum == "" || e.SnapshotRef == "" || e.MaxStalenessMs <= 0 {
+			return ErrHUnavailable
+		}
+	}
+	want, err := manifestChecksum(m)
+	if err != nil || want != m.ManifestChecksum {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// VerifyForUnit additionally checks that the manifest covers exactly the
+// unit's H\T regions and matches its identity/epoch.
+func (m HManifest) VerifyForUnit(unit Unit) error {
+	if err := m.Verify(); err != nil {
+		return err
+	}
+	if m.UnitID != unit.UnitID || m.World != unit.World || m.OwnershipEpoch != unit.OwnershipEpoch {
+		return ErrHEpoch
+	}
+	core := regionSet(unit.CoreRegions)
+	expected := map[Region]bool{}
+	for _, r := range unit.HaloRegions {
+		if !core[r] {
+			expected[r] = true
+		}
+	}
+	seen := map[Region]bool{}
+	for _, e := range m.Entries {
+		if !expected[e.Region] || seen[e.Region] {
+			return ErrHOutOfRange
+		}
+		seen[e.Region] = true
+	}
+	if len(seen) != len(expected) || len(seen) != 8 {
+		return ErrHOutOfRange
+	}
+	return nil
+}
+
+// ValidateHManifestRead validates a manifest entry for an H\\T read.
+func ValidateHManifestRead(m HManifest, unit Unit, now time.Time, requested Region) error {
+	if err := m.VerifyForUnit(unit); err != nil {
+		return err
+	}
+	if m.UnitID != unit.UnitID || m.World != unit.World || m.OwnershipEpoch != unit.OwnershipEpoch {
+		return ErrHEpoch
+	}
+	if regionSet(unit.CoreRegions)[requested] {
+		return ErrHOutOfRange
+	}
+	if !regionSet(unit.HaloRegions)[requested] {
+		return ErrHOutOfRange
+	}
+	for _, e := range m.Entries {
+		if e.Region != requested {
+			continue
+		}
+		if !e.Available {
+			return ErrHUnavailable
+		}
+		if e.MaxStalenessMs <= 0 || now.Sub(time.UnixMilli(e.AcquiredAtMs)) > time.Duration(e.MaxStalenessMs)*time.Millisecond {
+			return ErrHExpired
+		}
+		if e.Epoch != unit.OwnershipEpoch || e.Sequence == 0 {
+			return ErrHEpoch
+		}
+		return nil
+	}
+	return ErrHOutOfRange
 }

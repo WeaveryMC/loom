@@ -81,25 +81,26 @@ type UnitPlan struct {
 }
 
 type Unit struct {
-	UnitID              string    `json:"unit_id"`
-	World               string    `json:"world"`
-	Shape               string    `json:"shape"`
-	CoreRegions         []Region  `json:"core_regions"`
-	HaloRegions         []Region  `json:"halo_regions"`
-	Owner               string    `json:"owner"`
-	OwnershipEpoch      uint64    `json:"ownership_epoch"`
-	PlacementGeneration uint64    `json:"placement_generation"`
-	State               string    `json:"state"`
-	LeaseID             string    `json:"lease_id,omitempty"`
-	LeaseExpiresAt      time.Time `json:"lease_expires_at,omitempty"`
-	HighWaterEpoch      uint64    `json:"high_water_epoch"`
-	AuthorityVersion    uint64    `json:"authority_version"`
-	TransferID          string    `json:"transfer_id,omitempty"`
-	SealedSeq           uint64    `json:"sealed_seq"`
-	SealedChecksum      string    `json:"sealed_checksum,omitempty"`
-	Players             []string  `json:"players"`
-	Entities            []string  `json:"entities"`
-	HBaseline           HBaseline `json:"h_baseline"`
+	UnitID              string     `json:"unit_id"`
+	World               string     `json:"world"`
+	Shape               string     `json:"shape"`
+	CoreRegions         []Region   `json:"core_regions"`
+	HaloRegions         []Region   `json:"halo_regions"`
+	Owner               string     `json:"owner"`
+	OwnershipEpoch      uint64     `json:"ownership_epoch"`
+	PlacementGeneration uint64     `json:"placement_generation"`
+	State               string     `json:"state"`
+	LeaseID             string     `json:"lease_id,omitempty"`
+	LeaseExpiresAt      time.Time  `json:"lease_expires_at,omitempty"`
+	HighWaterEpoch      uint64     `json:"high_water_epoch"`
+	AuthorityVersion    uint64     `json:"authority_version"`
+	TransferID          string     `json:"transfer_id,omitempty"`
+	SealedSeq           uint64     `json:"sealed_seq"`
+	SealedChecksum      string     `json:"sealed_checksum,omitempty"`
+	Players             []string   `json:"players"`
+	Entities            []string   `json:"entities"`
+	HBaseline           HBaseline  `json:"h_baseline"`
+	HManifest           *HManifest `json:"h_manifest,omitempty"`
 }
 
 type Lease struct {
@@ -155,13 +156,16 @@ type EntityFence struct {
 }
 
 type TokenClaims struct {
-	Version          int    `json:"version"`
-	KeyID            string `json:"key_id"`
+	FormatVersion    int    `json:"format_version"`
+	AuthorityID      string `json:"authority_id"`
 	LeaseID          string `json:"lease_id"`
 	UnitID           string `json:"unit_id"`
-	Owner            string `json:"owner"`
-	Epoch            uint64 `json:"epoch"`
+	OwnerNode        string `json:"owner_node"`
+	OwnershipEpoch   uint64 `json:"ownership_epoch"`
+	AuthorityVersion uint64 `json:"authority_version"`
 	IssuedAtMs       int64  `json:"issued_at_ms"`
 	ExpiresAtMs      int64  `json:"expires_at_ms"`
-	AuthorityVersion uint64 `json:"authority_version"`
+	TTLMs            int64  `json:"ttl_ms"`
+	KeyID            string `json:"key_id"`
+	SignatureHex     string `json:"signature_hex"`
 }
