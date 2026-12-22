@@ -160,7 +160,7 @@ func TestNodeProxiesToLoopbackBackendAndAudit(t *testing.T) {
 	if err := node.Register(nodeTransport); err != nil {
 		t.Fatal(err)
 	}
-	stream, err := OpenDataStream(ctx, ingress, nodeTransport.ListenAddresses()[0], DataHeader{ProtocolVersion: 1, RouteID: "main-region", NodeID: "node-b", ConnectionID: "conn-1"})
+	stream, err := OpenDataStream(ctx, ingress, nodeTransport.ListenAddresses()[0], DataHeader{ProtocolVersion: 1, RouteID: "main-region", NodeID: "node-b", ConnectionID: "conn-1", ObservedAtMillis: time.Now().UnixMilli()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,9 +240,12 @@ func TestNodeRejectsUnauthorizedPeersAndBadHeaders(t *testing.T) {
 		}
 		_ = stream.Close()
 	}
-	attempt("unauthorized peer", unauthorized, DataHeader{ProtocolVersion: 1, RouteID: "main-region", NodeID: "node-b", ConnectionID: "conn-peer"})
-	attempt("wrong node", ingress, DataHeader{ProtocolVersion: 1, RouteID: "main-region", NodeID: "node-x", ConnectionID: "conn-node"})
-	attempt("wrong route", ingress, DataHeader{ProtocolVersion: 1, RouteID: "other", NodeID: "node-b", ConnectionID: "conn-route"})
+	attempt("unauthorized peer", unauthorized, DataHeader{ProtocolVersion: 1, RouteID: "main-region", NodeID: "node-b", ConnectionID: "conn-peer", ObservedAtMillis: time.Now().UnixMilli()})
+	attempt("wrong node", ingress, DataHeader{ProtocolVersion: 1, RouteID: "main-region", NodeID: "node-x", ConnectionID: "conn-node", ObservedAtMillis: time.Now().UnixMilli()})
+	attempt("wrong route", ingress, DataHeader{ProtocolVersion: 1, RouteID: "other", NodeID: "node-b", ConnectionID: "conn-route", ObservedAtMillis: time.Now().UnixMilli()})
+	attempt("missing observed_at", ingress, DataHeader{ProtocolVersion: 1, RouteID: "main-region", NodeID: "node-b", ConnectionID: "conn-time-zero"})
+	attempt("future observed_at", ingress, DataHeader{ProtocolVersion: 1, RouteID: "main-region", NodeID: "node-b", ConnectionID: "conn-time-future", ObservedAtMillis: time.Now().Add(time.Minute).UnixMilli()})
+	attempt("stale observed_at", ingress, DataHeader{ProtocolVersion: 1, RouteID: "main-region", NodeID: "node-b", ConnectionID: "conn-time-stale", ObservedAtMillis: time.Now().Add(-10 * time.Minute).UnixMilli()})
 	stream, err := ingress.OpenStream(ctx, address, DataProtocol)
 	if err != nil {
 		t.Fatal(err)
@@ -343,9 +346,17 @@ func TestReadReadinessFileFailClosed(t *testing.T) {
 	if ready, _ := ReadReadinessFile(path, "node-b", "main-region", 5*time.Second, now); ready {
 		t.Fatal("not-ready file was accepted")
 	}
-	write(ReadinessFile{Ready: true, ObservedAtMillis: now.Add(time.Minute).UnixMilli()})
+	write(ReadinessFile{Ready: true, NodeID: "node-b", Unit: "main-region", ObservedAtMillis: now.Add(time.Minute).UnixMilli()})
 	if ready, _ := ReadReadinessFile(path, "node-b", "main-region", 5*time.Second, now); ready {
 		t.Fatal("future observed_at was accepted")
+	}
+	write(ReadinessFile{Ready: true, NodeID: "", Unit: "main-region", ObservedAtMillis: now.UnixMilli()})
+	if ready, _ := ReadReadinessFile(path, "node-b", "main-region", 5*time.Second, now); ready {
+		t.Fatal("missing node_id was accepted")
+	}
+	write(ReadinessFile{Ready: true, NodeID: "node-b", Unit: "", ObservedAtMillis: now.UnixMilli()})
+	if ready, _ := ReadReadinessFile(path, "node-b", "main-region", 5*time.Second, now); ready {
+		t.Fatal("missing unit was accepted")
 	}
 	if ready, _ := ReadReadinessFile(filepath.Join(directory, "missing.json"), "node-b", "main-region", 5*time.Second, now); ready {
 		t.Fatal("missing readiness file was accepted")
@@ -416,7 +427,7 @@ func TestDataStreamThroughStaticRelay(t *testing.T) {
 	if err := node.Register(nodeTransport); err != nil {
 		t.Fatal(err)
 	}
-	stream, err := OpenDataStream(ctx, ingress, nodeRelayAddress, DataHeader{ProtocolVersion: 1, RouteID: "main-region", NodeID: "node-b", ConnectionID: "conn-relay"})
+	stream, err := OpenDataStream(ctx, ingress, nodeRelayAddress, DataHeader{ProtocolVersion: 1, RouteID: "main-region", NodeID: "node-b", ConnectionID: "conn-relay", ObservedAtMillis: time.Now().UnixMilli()})
 	if err != nil {
 		t.Fatalf("open relayed data stream: %v", err)
 	}

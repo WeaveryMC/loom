@@ -54,13 +54,13 @@ func newResidentHarness(t *testing.T, nodeNames []string, requireSignature bool)
 		t.Fatalf("generate ed25519 key: %v", err)
 	}
 	options := Options{
-		Routes:                   []Route{{ID: "main-region", ListenAddr: "127.0.0.1:0"}},
-		Nodes:                    make(map[string]string, len(nodes)),
-		ResidentPeer:             resident.NodeID(),
-		ResidentKeys:             map[string]ed25519.PublicKey{testResidentKeyID: publicKey},
-		ResidentRequireSignature: requireSignature,
-		ResidentStateDir:         filepath.Join(dir, "placement-state"),
-		Logger:                   log.New(io.Discard, "", 0),
+		Routes:                []Route{{ID: "main-region", ListenAddr: "127.0.0.1:0"}},
+		Nodes:                 make(map[string]string, len(nodes)),
+		ResidentPeer:          resident.NodeID(),
+		ResidentKeys:          map[string]ed25519.PublicKey{testResidentKeyID: publicKey},
+		ResidentAllowUnsigned: !requireSignature,
+		ResidentStateDir:      filepath.Join(dir, "placement-state"),
+		Logger:                log.New(io.Discard, "", 0),
 	}
 	for name, node := range nodes {
 		options.Nodes[name] = node.NodeID()
@@ -261,5 +261,19 @@ func TestLoadResidentSequenceState(t *testing.T) {
 	}
 	if sequence, err := loadResidentSequence(filepath.Join(directory, "missing.json"), "peer-a"); err != nil || sequence != 0 {
 		t.Fatalf("missing sequence = %d, %v", sequence, err)
+	}
+}
+
+func TestResidentStateMissingAfterInitializationFailsClosed(t *testing.T) {
+	directory := t.TempDir()
+	if _, err := newResidentPlacement("peer-a", nil, false, directory, nil); err != nil {
+		t.Fatalf("initialize resident placement: %v", err)
+	}
+	statePath := filepath.Join(directory, ResidentSequenceFileName)
+	if err := os.Remove(statePath); err != nil {
+		t.Fatalf("remove sequence state: %v", err)
+	}
+	if _, err := newResidentPlacement("peer-a", nil, false, directory, nil); err == nil {
+		t.Fatal("missing sequence state after initialization was silently recreated")
 	}
 }

@@ -118,6 +118,18 @@ func NewRegistry(config RegistryConfig) (*Registry, error) {
 // are rejected while the previous state is fresh; an expired registration accepts a new
 // sequence (node restart).
 func (registry *Registry) HandleRegister(peerID string, request Registration) RegistrationAck {
+	return registry.handleRegister(peerID, request, false)
+}
+
+// HandleRegisterNewStream validates and accepts the first registration on a new
+// authenticated control stream. It permits a lower sequence because a new stream
+// may represent a node restart, but state is replaced only after all policy,
+// route and field validation succeeds.
+func (registry *Registry) HandleRegisterNewStream(peerID string, request Registration) RegistrationAck {
+	return registry.handleRegister(peerID, request, true)
+}
+
+func (registry *Registry) handleRegister(peerID string, request Registration, allowSequenceReset bool) RegistrationAck {
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
 	now := registry.now().UTC()
@@ -160,9 +172,11 @@ func (registry *Registry) HandleRegister(peerID string, request Registration) Re
 		ack.Reason = "no_allowed_routes"
 		return ack
 	}
-	if previous, ok := registry.states[request.NodeID]; ok && registry.freshLocked(previous, now) && request.Sequence <= previous.Sequence {
-		ack.Reason = "stale_sequence"
-		return ack
+	if !allowSequenceReset {
+		if previous, ok := registry.states[request.NodeID]; ok && registry.freshLocked(previous, now) && request.Sequence <= previous.Sequence {
+			ack.Reason = "stale_sequence"
+			return ack
+		}
 	}
 	state := NodeState{
 		NodeID: request.NodeID, Unit: request.Unit, PeerID: peerID, RouteIDs: accepted,
@@ -304,11 +318,16 @@ func ServeControl(ctx context.Context, node transport.Transport, registry *Regis
 				}
 				return
 			}
+			var ack RegistrationAck
 			if first {
-				registry.ResetNode(request.NodeID)
-				first = false
+				// Sequence reset is allowed only if full validation succeeds.
+				ack = registry.HandleRegisterNewStream(peerStream.RemotePeerID(), request)
+				if ack.OK {
+					first = false
+				}
+			} else {
+				ack = registry.HandleRegister(peerStream.RemotePeerID(), request)
 			}
-			ack := registry.HandleRegister(peerStream.RemotePeerID(), request)
 			if err := WriteRegistrationAck(stream, ack); err != nil {
 				_ = stream.Reset()
 				return
@@ -569,6 +588,12 @@ func (tunnel *Node) handle(stream transport.Stream) {
 		_ = stream.Reset()
 		return
 	}
+	nowMillis := time.Now().UnixMilli()
+	if header.ObservedAtMillis <= 0 || header.ObservedAtMillis > nowMillis+5000 || header.ObservedAtMillis < nowMillis-(5*60*1000) {
+		tunnel.audit(AuditEvent{Phase: "rejected_header", NodeID: tunnel.config.NodeID, RouteID: header.RouteID, ConnectionID: header.ConnectionID, PeerID: peerID, Error: "header_observed_at"})
+		_ = stream.Reset()
+		return
+	}
 	backendAddr, allowed := tunnel.config.Routes[header.RouteID]
 	if !allowed {
 		tunnel.audit(AuditEvent{Phase: "rejected_route", NodeID: tunnel.config.NodeID, RouteID: header.RouteID, ConnectionID: header.ConnectionID, PeerID: peerID})
@@ -599,6 +624,13 @@ func proxyStream(stream transport.Stream, clientReader io.Reader, backend net.Co
 		err       error
 	}
 	results := make(chan result, 2)
+	var abortOnce sync.Once
+	abort := func() {
+		abortOnce.Do(func() {
+			_ = backend.Close()
+			_ = stream.Reset()
+		})
+	}
 	go func() {
 		n, err := io.Copy(backend, clientReader)
 		if tcp, ok := backend.(*net.TCPConn); ok {
@@ -622,8 +654,14 @@ func proxyStream(stream transport.Stream, clientReader io.Reader, backend net.Co
 		} else {
 			downstream = outcome.bytes
 		}
-		if outcome.err != nil && firstErr == nil && !isClosedProxyError(outcome.err) {
-			firstErr = outcome.err
+		if outcome.err != nil {
+			if firstErr == nil && !isClosedProxyError(outcome.err) {
+				firstErr = outcome.err
+			}
+			// Any copy error (player/ingress reset, backend reset, stream error)
+			// aborts both directions so backend and the node concurrency slot are
+			// released. Clean EOF/CloseWrite above keeps normal half-close intact.
+			abort()
 		}
 	}
 	_ = stream.Close()
@@ -690,10 +728,10 @@ func ReadReadinessFile(path, nodeID, unit string, maxAge time.Duration, now time
 	if now.Sub(time.UnixMilli(file.ObservedAtMillis)) > maxAge {
 		return false, 0
 	}
-	if file.NodeID != "" && file.NodeID != nodeID {
+	if file.NodeID != nodeID {
 		return false, 0
 	}
-	if file.Unit != "" && file.Unit != unit {
+	if file.Unit != unit {
 		return false, 0
 	}
 	return true, file.ObservedAtMillis

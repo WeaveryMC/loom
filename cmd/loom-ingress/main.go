@@ -218,7 +218,7 @@ func parseOptions(arguments []string) (options, error) {
 	}
 	if err := gameingress.Validate(gameingress.Options{
 		Routes: parsed.routes, Nodes: parsed.nodes, PlacementViewFile: parsed.placementViewFile,
-		ResidentPeer: parsed.residentPeer, ResidentKeys: parsed.residentKeys, ResidentRequireSignature: parsed.residentRequireSignature, ResidentStateDir: parsed.placementStateDir,
+		ResidentPeer: parsed.residentPeer, ResidentKeys: parsed.residentKeys, ResidentAllowUnsigned: !parsed.residentRequireSignature, ResidentStateDir: parsed.placementStateDir,
 		ReadyTTL: parsed.readyTTL, ClockSkew: parsed.clockSkew, StreamOpenTimeout: parsed.streamOpenTimeout,
 		MaxConnections: parsed.maxConnections, MaxConnectionsPerIP: parsed.maxConnectionsPerIP,
 		MaxConnectionsPerRoute: parsed.maxConnectionsPerRoute, MaxConnectionsPerNode: parsed.maxConnectionsPerNode,
@@ -242,7 +242,7 @@ func (parsed options) transportConfig() transport.Config {
 func (parsed options) ingressOptions(logger *log.Logger) gameingress.Options {
 	return gameingress.Options{
 		Routes: parsed.routes, Nodes: parsed.nodes, PlacementViewFile: parsed.placementViewFile,
-		ResidentPeer: parsed.residentPeer, ResidentKeys: parsed.residentKeys, ResidentRequireSignature: parsed.residentRequireSignature, ResidentStateDir: parsed.placementStateDir,
+		ResidentPeer: parsed.residentPeer, ResidentKeys: parsed.residentKeys, ResidentAllowUnsigned: !parsed.residentRequireSignature, ResidentStateDir: parsed.placementStateDir,
 		ReadyTTL: parsed.readyTTL, ClockSkew: parsed.clockSkew, StreamOpenTimeout: parsed.streamOpenTimeout,
 		MaxConnections: parsed.maxConnections, MaxConnectionsPerIP: parsed.maxConnectionsPerIP,
 		MaxConnectionsPerRoute: parsed.maxConnectionsPerRoute, MaxConnectionsPerNode: parsed.maxConnectionsPerNode,

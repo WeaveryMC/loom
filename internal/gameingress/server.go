@@ -76,7 +76,7 @@ func NewServer(node transport.Transport, options Options) (*Server, error) {
 	var placement PlacementSource
 	var resident *residentPlacement
 	if normalized.ResidentPeer != "" {
-		resident, err = newResidentPlacement(normalized.ResidentPeer, normalized.ResidentKeys, normalized.ResidentRequireSignature, normalized.ResidentStateDir, normalized.Logger)
+		resident, err = newResidentPlacement(normalized.ResidentPeer, normalized.ResidentKeys, !normalized.ResidentAllowUnsigned, normalized.ResidentStateDir, normalized.Logger)
 		if err != nil {
 			return nil, err
 		}

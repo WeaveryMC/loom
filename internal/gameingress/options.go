@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -73,22 +74,22 @@ type RouteStatus struct {
 // read-only t37/t42 PlacementView JSON projection; it is read for every new
 // player connection and must be fresh. Zero Max* fields disable that cap.
 type Options struct {
-	Routes                   []Route
-	Nodes                    map[string]string
-	PlacementViewFile        string
-	PlacementSource          PlacementSource
-	ResidentPeer             string
-	ResidentKeys             map[string]ed25519.PublicKey
-	ResidentRequireSignature bool
-	ResidentStateDir         string
-	ReadyTTL                 time.Duration
-	ClockSkew                time.Duration
-	StreamOpenTimeout        time.Duration
-	MaxConnections           int
-	MaxConnectionsPerIP      int
-	MaxConnectionsPerRoute   int
-	MaxConnectionsPerNode    int
-	Logger                   *log.Logger
+	Routes                 []Route
+	Nodes                  map[string]string
+	PlacementViewFile      string
+	PlacementSource        PlacementSource
+	ResidentPeer           string
+	ResidentKeys           map[string]ed25519.PublicKey
+	ResidentAllowUnsigned  bool
+	ResidentStateDir       string
+	ReadyTTL               time.Duration
+	ClockSkew              time.Duration
+	StreamOpenTimeout      time.Duration
+	MaxConnections         int
+	MaxConnectionsPerIP    int
+	MaxConnectionsPerRoute int
+	MaxConnectionsPerNode  int
+	Logger                 *log.Logger
 }
 
 func (options Options) normalized() (Options, map[string]string, map[string]string, error) {
@@ -110,7 +111,7 @@ func (options Options) normalized() (Options, map[string]string, map[string]stri
 		if strings.TrimSpace(options.ResidentStateDir) == "" {
 			return options, nil, nil, errors.New("resident placement requires --placement-state-dir")
 		}
-		if options.ResidentRequireSignature && len(options.ResidentKeys) == 0 {
+		if !options.ResidentAllowUnsigned && len(options.ResidentKeys) == 0 {
 			return options, nil, nil, errors.New("resident signature verification requires at least one --resident-key")
 		}
 		keys := make(map[string]ed25519.PublicKey, len(options.ResidentKeys))
@@ -175,6 +176,16 @@ func (options Options) normalized() (Options, map[string]string, map[string]stri
 		routes = append(routes, route)
 	}
 	options.Routes = routes
+	if options.ResidentPeer == "" {
+		// The P1 file/custom source is an unauthenticated local fixture. It must
+		// never back a public player route; production must use the resident
+		// placement receiver (--resident-peer).
+		for _, route := range routes {
+			if !isLoopbackListenAddress(route.ListenAddr) {
+				return options, nil, nil, fmt.Errorf("P1 placement file/source requires loopback --route addresses, got %q; use --resident-peer for public routes", route.ListenAddr)
+			}
+		}
+	}
 	nodes := make(map[string]string, len(options.Nodes))
 	peerToNode := make(map[string]string, len(options.Nodes))
 	for nodeID, rawPeerID := range options.Nodes {
@@ -195,6 +206,18 @@ func (options Options) normalized() (Options, map[string]string, map[string]stri
 	}
 	options.Nodes = nodes
 	return options, nodes, peerToNode, nil
+}
+
+func isLoopbackListenAddress(address string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(address))
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // Validate checks an Options value without creating a transport.

@@ -24,6 +24,7 @@
 - P1 只用 --placement-view-file 的本地静态/fake 文件（测试 fixture），不读取 node-b metadata，也不代表生产数据来源；任何节点本地文件都不是生产 route 来源。
 - P2 必须来自 resident coordinator 的认证只读投影，ingress 不写 authority，VPS 不暴露 authority 写 API。建议协议 /loom/ingress-placement/0.1.0：常驻机（无公网 IP）通过自身 libp2p/relay 出站连接到 VPS ingress 并维护一条只读快照流，发送 newline-delimited PlacementView JSON（schema_version=1、revision、observed_at_ms、stale_ms、units、placements）；ingress 以 resident peer allowlist 认证、ValidatePlacementView 校验新鲜度/结构并只缓存最新快照；流断开、过期、缺失一律 fail closed。NAT 下优先由 resident 出站；如用 ingress 向 allowlisted resident peer 只读查询，也需同一语义。节点注册 /loom/game-node/0.1.0 不变；常驻机与否不写死在 ingress。
 - ingress 通过 PlacementSource 接入：P1 注入 FilePlacementSource；P2 注入 resident receiver（/loom/ingress-placement/0.1.0，见 §0.2.1；--resident-peer/--resident-key/--resident-require-signature/--placement-state-dir）；P1 文件源不会被生产部署当作真实来源。
+- P1 文件源安全 guard（V68-2）：file/custom PlacementSource 模式下所有 --route 监听地址必须为 loopback（127.0.0.1/::1/localhost）；非 loopback 或公网 route 在 Validate/NewServer 直接拒绝，必须使用 --resident-peer。runbook 禁止生产公网使用 file fixture。
 - 与 runtime 迁移设计一致：node-b 本地 metadata/co-located prototype 属于旧拓扑证据；新拓扑 P2 必须是常驻机认证只读投影（libp2p stream/签名快照或认证只读查询），通过 VPS relay/自有 p2p 通信，不走 EasyTier。
 
 ### 0.2.1 P2 resident placement 推送协议（captain 已确认；runtime publisher + 本 PR receiver 实现）
@@ -31,7 +32,9 @@
 - 通道：resident 常驻机 -> VPS ingress，protocol /loom/ingress-placement/0.1.0；resident 主动出站建立 libp2p stream（优先复用现有 VPS relay 443/allowlist，让 resident 拨 ingress 的 circuit；不暴露常驻机入站；不新增 VPS 端口；若需专用 ingress p2p 监听端口先报 captain）。ingress 只接受 --resident-peer allowlist 中的 libp2p 对端身份。
 - 线上格式：newline-delimited placementpublish.Snapshot（max 1MiB），字段为扁平 PlacementView + envelope：protocol_version=1、sequence、resident_peer、issued_at_ms、ttl_ms、schema_version、revision、observed_at_ms、stale_ms、units、placements、可选 key_id/signature。字段名使用 resident_peer（不是 resident_peer_id）；不是 nested placement。共享包 internal/placementpublish 提供 ReadSnapshot/WriteSnapshot/Validate/Verify/Sign。
 - 签名：可选 Ed25519（生产启用），publisher 使用独立 --signing-key/--signing-key-id（不是 coordinator 私钥）；签名规范按 docs/development/loom-placement-publisher.md（domain loom-ingress-placement-v1、字段行、units_sha256/placements_sha256）。ingress 以 --resident-key key_id=base64-32B-pubkey 配置 trust key；--resident-require-signature 默认 true，启用时 snapshot 必须带已配置 key_id 的有效签名；未配置 key 时 fail closed。
+- 库 API 默认 fail-closed（V68-3）：Options 的零值强制要求 resident 签名/trust key；显式 opt-out 仅通过 --resident-require-signature=false 对应的 ResidentAllowUnsigned 字段。
 - 接收语义（本 PR 实现）：--placement-state-dir 持久保存 per-resident-peer last sequence（状态文件 resident-last-sequence.json，0600 + 原子 rename，启动加载；新流/断流不重置；sequence<=last 拒绝；验签/TTL/placement 校验通过后才持久化并更新缓存）。TTL = issued_at_ms+ttl_ms 且 embedded PlacementView 必须通过 ValidatePlacementView（observed_at_ms/stale_ms/9 region owner）；流断/缺失/畸形/签名失败/过期一律 fail-closed；断流立即清空当前可路由快照；新流先清空快照直到收到新有效 snapshot。ingress 只读，不写 authority/lease；VPS 不暴露 authority 写 API。
+- 状态初始化（V68-6）：--placement-state-dir 首次初始化会写 resident-last-sequence.json(last=0) 与 resident-state-initialized 标记（均为 0600 原子写）；初始化后 sequence 文件缺失则启动 fail-closed，不静默归零。
 - 参数（已实现，与 runtime 同步）：--resident-peer <peerid>（P2 MVP 单一常驻 peer；状态按 peer ID 校验，HA 多 peer 后续扩展）、--resident-key <key_id>=<base64 Ed25519 pub>（可重复）、--resident-require-signature（默认 true）、--placement-state-dir（resident 模式必填；状态文件 resident-last-sequence.json）、--placement-view-file 与 --resident-peer 互斥（P1 用文件，P2 用 resident）。
 - P1 继续 FilePlacementSource fixture；P2 接收实现就在本 PR；真实部署/迁移窗口由 captain 决定。node-b 本地文件/旧 co-located prototype 不用于新拓扑；常驻机可为 coordinator/route 来源（当前默认不跑游戏 worker）。与 runtime 迁移设计对齐，publisher 无 authority 写 API、不暴露入站。
 
@@ -73,8 +76,10 @@
 {"protocol_version":1,"route_id":"main-region","node_id":"node-a","connection_id":"<random>","observed_at_ms":179788...}
 ```
 - 节点校验：ingress peer ∈ 节点 `--allow-ingress` allowlist；`node_id == self`；`route_id` ∈ 本节点配置；header 行长有上限；之后只 dial 本节点配置的 loopback backend（route_id→`127.0.0.1:<port>`），**绝不接受 header 中的端口/地址**。
+- 节点额外校验（V68-5）：header.observed_at_ms 必须 >0、不得超过节点时钟 +5s、不得早于 5 分钟；ReadReadinessFile 的 node_id/unit 必须非空且与期望完全匹配。
 - 只做 TCP 字节流：不解析/改 Minecraft 协议、不代理 UDP/Query/RCON、不终止 Minecraft 加密、默认不注入 Proxy Protocol、不记录 payload。
 - 双向 copy 保留半关闭：玩家 EOF→`stream.CloseWrite()`→节点 backend `CloseWrite`；反向 stream EOF→玩家 TCP `CloseWrite`。错误/超时关闭两端。
+- 节点错误路径（V68-1）：proxyStream 在任一非 EOF copy error（player/ingress reset、backend RST、stream reset）时 once abort（close backend + stream.Reset），等待两个 copy 返回后由 handle defer 释放 sem；正常 EOF 才保留 CloseWrite 半关闭。
 
 ## 3. 路由选择与 B 路线切换
 

@@ -22,7 +22,10 @@ import (
 
 // ResidentSequenceFileName is the persistent last-accepted sequence state file
 // inside --placement-state-dir. It is written 0600 with an atomic rename.
-const ResidentSequenceFileName = "resident-last-sequence.json"
+const (
+	ResidentSequenceFileName    = "resident-last-sequence.json"
+	ResidentInitializedFileName = "resident-state-initialized"
+)
 
 type residentSequenceFile struct {
 	PeerID       string `json:"peer_id"`
@@ -67,9 +70,43 @@ func newResidentPlacement(peerID string, keys map[string]ed25519.PublicKey, requ
 		logger = log.Default()
 	}
 	statePath := filepath.Join(stateDir, ResidentSequenceFileName)
-	lastSequence, err := loadResidentSequence(statePath, peerID)
-	if err != nil {
-		return nil, err
+	markerPath := filepath.Join(stateDir, ResidentInitializedFileName)
+	_, stateErr := os.Stat(statePath)
+	stateExists := stateErr == nil
+	if stateErr != nil && !errors.Is(stateErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat placement sequence state: %w", stateErr)
+	}
+	_, markerErr := os.Stat(markerPath)
+	markerExists := markerErr == nil
+	if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat placement state marker: %w", markerErr)
+	}
+	var lastSequence uint64
+	if !stateExists {
+		if markerExists {
+			return nil, errors.New("placement sequence state missing after initialization")
+		}
+		initialState, err := json.Marshal(residentSequenceFile{PeerID: peerID, LastSequence: 0})
+		if err != nil {
+			return nil, fmt.Errorf("encode initial placement state: %w", err)
+		}
+		if err := atomicWriteFile0600(statePath, initialState); err != nil {
+			return nil, fmt.Errorf("initialize placement sequence state: %w", err)
+		}
+		if err := atomicWriteFile0600(markerPath, []byte("initialized\n")); err != nil {
+			return nil, fmt.Errorf("initialize placement state marker: %w", err)
+		}
+	} else {
+		var err error
+		lastSequence, err = loadResidentSequence(statePath, peerID)
+		if err != nil {
+			return nil, err
+		}
+		if !markerExists {
+			if err := atomicWriteFile0600(markerPath, []byte("initialized\n")); err != nil {
+				return nil, fmt.Errorf("write placement state marker: %w", err)
+			}
+		}
 	}
 	return &residentPlacement{
 		peerID:           peerID,
@@ -112,13 +149,17 @@ func (resident *residentPlacement) persistSequenceLocked(sequence uint64) error 
 	if err != nil {
 		return err
 	}
-	temporary := resident.statePath + ".tmp"
+	return atomicWriteFile0600(resident.statePath, encoded)
+}
+
+func atomicWriteFile0600(path string, data []byte) error {
+	temporary := path + ".tmp"
 	_ = os.Remove(temporary)
 	file, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err := file.Write(encoded); err != nil {
+	if _, err := file.Write(data); err != nil {
 		_ = file.Close()
 		_ = os.Remove(temporary)
 		return err
@@ -132,11 +173,11 @@ func (resident *residentPlacement) persistSequenceLocked(sequence uint64) error 
 		_ = os.Remove(temporary)
 		return err
 	}
-	if err := os.Rename(temporary, resident.statePath); err != nil {
+	if err := os.Rename(temporary, path); err != nil {
 		_ = os.Remove(temporary)
 		return err
 	}
-	if directory, err := os.Open(resident.stateDir); err == nil {
+	if directory, err := os.Open(filepath.Dir(path)); err == nil {
 		_ = directory.Sync()
 		_ = directory.Close()
 	}

@@ -66,3 +66,34 @@ func TestNewControlStreamResetsSequence(t *testing.T) {
 		t.Fatalf("old control stream should be superseded: %+v", oldAck)
 	}
 }
+
+func TestP1FileModeRejectsPublicRoute(t *testing.T) {
+	base := Options{
+		Routes:            []Route{{ID: "main-region", ListenAddr: "0.0.0.0:25565"}},
+		Nodes:             map[string]string{"node-a": "12D3KooWJ6tdCgWi6CQgHBbj82AFy4TD6LAJd4NHHdroTHdoAbLC"},
+		PlacementViewFile: "/tmp/placement.json",
+	}
+	if err := Validate(base); err == nil {
+		t.Fatal("P1 file mode accepted a public route")
+	}
+	base.Routes[0].ListenAddr = "127.0.0.1:25565"
+	if err := Validate(base); err != nil {
+		t.Fatalf("P1 file mode rejected loopback route: %v", err)
+	}
+}
+
+func TestResidentOptionsZeroValueRequiresSignature(t *testing.T) {
+	options := Options{
+		Routes:           []Route{{ID: "main-region", ListenAddr: "0.0.0.0:25565"}},
+		Nodes:            map[string]string{"node-a": "12D3KooWJ6tdCgWi6CQgHBbj82AFy4TD6LAJd4NHHdroTHdoAbLC"},
+		ResidentPeer:     "12D3KooWJ6tdCgWi6CQgHBbj82AFy4TD6LAJd4NHHdroTHdoAbLC",
+		ResidentStateDir: "/tmp/placement-state",
+	}
+	if err := Validate(options); err == nil {
+		t.Fatal("resident options zero-value accepted missing trust keys")
+	}
+	options.ResidentAllowUnsigned = true
+	if err := Validate(options); err != nil {
+		t.Fatalf("explicit unsigned opt-out rejected: %v", err)
+	}
+}
