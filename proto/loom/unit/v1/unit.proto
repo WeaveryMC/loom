@@ -1,0 +1,154 @@
+syntax = "proto3";
+
+package loom.unit.v1;
+
+option go_package = "github.com/WeaveryMC/loom/proto/loom/unit/v1;unitv1";
+option java_package = "mc.weavery.loom.unit.v1";
+option java_multiple_files = true;
+
+// W1 UnitAuthority core contract (W0 §3-§4). The authority is the only
+// lease/token issuer and the only owner of ownership/epoch/fence/idempotency
+// durable state. W2 route/lease-cache and W5 full PlayerSession API build on
+// this interface; W1 does not implement them.
+service UnitAuthorityService {
+  rpc CreateUnit(CreateUnitRequest) returns (UnitOwnership);
+  rpc GetUnit(GetUnitRequest) returns (UnitOwnership);
+  rpc ListUnits(ListUnitsRequest) returns (ListUnitsResponse);
+  rpc BootstrapUnit(BootstrapUnitRequest) returns (UnitOwnership);
+
+  rpc AcquireUnitLease(AcquireUnitLeaseRequest) returns (UnitLease);
+  rpc RenewUnitLease(RenewUnitLeaseRequest) returns (UnitLease);
+  rpc ReleaseUnitLease(ReleaseUnitLeaseRequest) returns (UnitLease);
+  rpc RevokeUnitLease(RevokeUnitLeaseRequest) returns (UnitLease);
+  rpc ValidateUnitLease(ValidateUnitLeaseRequest) returns (UnitLease);
+  rpc GetKeySet(GetKeySetRequest) returns (AuthorityKeySet);
+
+  rpc PrepareUnitTransfer(PrepareUnitTransferRequest) returns (UnitTransfer);
+  rpc JoinUnitTransfer(JoinUnitTransferRequest) returns (UnitTransfer);
+  rpc ActivateUnitTransfer(ActivateUnitTransferRequest) returns (UnitOwnership);
+  rpc CompleteUnitTransfer(CompleteUnitTransferRequest) returns (UnitOwnership);
+  rpc AbortUnitTransfer(AbortUnitTransferRequest) returns (UnitOwnership);
+  rpc ForceTakeover(ForceTakeoverRequest) returns (UnitOwnership);
+  rpc AuthorizeUnitWrite(AuthorizeUnitWriteRequest) returns (AuthorizeUnitWriteResponse);
+
+  rpc GetRegionFence(GetRegionFenceRequest) returns (RegionFence);
+  rpc GetTransfer(GetTransferRequest) returns (UnitTransfer);
+  rpc GetLedger(GetLedgerRequest) returns (LedgerRecord);
+  rpc GetEvents(GetEventsRequest) returns (GetEventsResponse);
+  rpc GetAuthorityHead(GetAuthorityHeadRequest) returns (GetAuthorityHeadResponse);
+  rpc WatchOwnership(WatchOwnershipRequest) returns (stream AuthorityEvent);
+}
+
+message Region { int32 x = 1; int32 z = 2; }
+message HBaseline {
+  string source = 1; uint64 epoch = 2; uint64 sequence = 3; string checksum = 4;
+  string snapshot_ref = 5; int64 acquired_at_ms = 6; int64 max_staleness_ms = 7; bool available = 8;
+}
+message UnitPlan {
+  string unit_id = 1; string world = 2; string shape = 3;
+  repeated Region core_regions = 4; repeated Region halo_regions = 5;
+  string owner = 6; uint64 placement_generation = 7;
+  repeated string players = 8; repeated string entities = 9; HBaseline h_baseline = 10;
+}
+message UnitOwnership {
+  string unit_id = 1; string world = 2; string shape = 3;
+  repeated Region core_regions = 4; repeated Region halo_regions = 5;
+  string owner = 6; uint64 ownership_epoch = 7; uint64 placement_generation = 8;
+  string state = 9; uint64 high_water_epoch = 10; uint64 authority_version = 11;
+  string lease_id = 12; string transfer_id = 13; repeated string players = 14; repeated string entities = 15;
+  HManifest h_manifest = 16;
+}
+message HManifestEntry {
+  Region region = 1; bool available = 2; string source = 3; uint64 epoch = 4; uint64 sequence = 5;
+  string checksum = 6; string snapshot_ref = 7; int64 acquired_at_ms = 8; int64 max_staleness_ms = 9;
+}
+message HManifest {
+  string fixture_version = 1; string unit_id = 2; string world = 3; uint64 ownership_epoch = 4;
+  uint64 placement_generation = 5; string manifest_checksum = 6; int64 generated_at_ms = 7;
+  repeated HManifestEntry entries = 8;
+}
+message AuthorityKeyInfo { string key_id = 1; string public_key_hex = 2; string status = 3; int64 not_before_ms = 4; int64 not_after_ms = 5; }
+// Signed keyset: signature_hex covers canonical JSON of this message with
+// signature_hex empty. root_key_id identifies the pinned trust root (public
+// root key distributed/verified separately from the keyset itself).
+message AuthorityKeySet {
+  uint64 version = 1;
+  string authority_id = 2;
+  repeated AuthorityKeyInfo keys = 3;
+  string root_key_id = 4;
+  int64 signed_at_ms = 5;
+  string signature_hex = 6;
+}
+message UnitLease {
+  string lease_id = 1; string unit_id = 2; string owner = 3; uint64 ownership_epoch = 4;
+  int64 issued_at_ms = 5; int64 expires_at_ms = 6; int64 ttl_ms = 7; string key_id = 8; string token = 9;
+  bool revoked = 10; uint64 authority_version = 11;
+}
+message UnitTransfer {
+  string transfer_id = 1; string unit_id = 2; string source = 3; string target = 4;
+  uint64 source_epoch = 5; uint64 target_epoch = 6; string phase = 7;
+  uint64 sealed_seq = 8; string sealed_checksum = 9; uint64 target_caught_up_seq = 10;
+  string target_caught_up_checksum = 11; uint64 authority_version = 12;
+}
+message RegionFence {
+  string unit_id = 1; string world = 2; Region region = 3; string owner = 4;
+  uint64 ownership_epoch = 5; uint64 high_water_epoch = 6; uint64 authority_version = 7;
+}
+message LedgerRecord {
+  reserved 11;
+  string kind = 1; string uuid = 2; string op_id = 3; string source_unit = 4; string source_owner = 5;
+  uint64 source_epoch = 6; string target_unit = 7; string target_owner = 8; uint64 target_epoch = 9;
+  string state = 10; string checksum = 12; uint64 version = 13;
+}
+message CreateUnitRequest { string actor = 1; string request_id = 2; UnitPlan plan = 3; }
+message GetUnitRequest { string unit_id = 1; }
+message ListUnitsRequest {}
+message ListUnitsResponse { repeated UnitOwnership units = 1; }
+message BootstrapUnitRequest { string actor = 1; string request_id = 2; string unit_id = 3; string owner = 4; }
+message AcquireUnitLeaseRequest { string actor = 1; string request_id = 2; string unit_id = 3; string owner = 4; int64 ttl_ms = 5; }
+message RenewUnitLeaseRequest { string actor = 1; string request_id = 2; string lease_id = 3; string owner = 4; int64 ttl_ms = 5; }
+message ReleaseUnitLeaseRequest { string actor = 1; string request_id = 2; string lease_id = 3; string owner = 4; }
+message RevokeUnitLeaseRequest { string actor = 1; string request_id = 2; string lease_id = 3; }
+message ValidateUnitLeaseRequest { string lease_id = 1; string owner = 2; }
+message GetKeySetRequest {}
+message PrepareUnitTransferRequest { string actor = 1; string request_id = 2; string transfer_id = 3; string unit_id = 4; string source = 5; string target = 6; uint64 expected_epoch = 7; uint64 sealed_seq = 8; string sealed_checksum = 9; }
+message JoinUnitTransferRequest { string actor = 1; string request_id = 2; string transfer_id = 3; string target = 4; uint64 caught_up_seq = 5; string checksum = 6; }
+message ActivateUnitTransferRequest { string actor = 1; string request_id = 2; string transfer_id = 3; string target = 4; }
+message CompleteUnitTransferRequest { string actor = 1; string request_id = 2; string transfer_id = 3; }
+message AbortUnitTransferRequest { string actor = 1; string request_id = 2; string transfer_id = 3; }
+message ForceTakeoverRequest { string actor = 1; string request_id = 2; string unit_id = 3; string target = 4; uint64 expected_epoch = 5; uint64 required_seq = 6; string required_checksum = 7; uint64 caught_up_seq = 8; string caught_up_checksum = 9; }
+message AuthorizeUnitWriteRequest { string unit_id = 1; string owner = 2; uint64 ownership_epoch = 3; string lease_id = 4; }
+message AuthorizeUnitWriteResponse { bool allowed = 1; }
+message GetRegionFenceRequest { string world = 1; Region region = 2; }
+message GetTransferRequest { string transfer_id = 1; }
+message GetLedgerRequest { string kind = 1; string uuid = 2; string op_id = 3; }
+message AuthorityEvent {
+  uint64 sequence = 1; string kind = 2; string unit_id = 3; string lease_id = 4; string transfer_id = 5;
+  string owner = 6; string state = 7; uint64 ownership_epoch = 8; uint64 authority_version = 9; int64 at_ms = 10;
+}
+message GetEventsRequest { uint64 after_sequence = 1; }
+message GetEventsResponse { repeated AuthorityEvent events = 1; }
+message GetAuthorityHeadRequest {}
+message GetAuthorityHeadResponse { uint64 head_sequence = 1; }
+message WatchOwnershipRequest { uint64 after_sequence = 1; }
+
+// Stable W0/W1 error codes (Status details code); success is OK.
+// request_id in requests is the W0 idempotency_id (Go opID alias); both names
+// are frozen as the same idempotency key.
+enum UnitErrorCode {
+  UNIT_ERROR_CODE_UNSPECIFIED = 0;
+  OK = 1;
+  INVALID_ARGUMENT = 2;
+  NOT_FOUND = 3;
+  ALREADY_EXISTS = 4;
+  PERMISSION_DENIED = 5;
+  FAILED_PRECONDITION = 6;
+  IDEMPOTENCY_CONFLICT = 7;
+  OUT_OF_RANGE = 8;
+  UNAVAILABLE = 9;
+  UNAUTHENTICATED = 10;
+  RESOURCE_EXHAUSTED = 11;
+  ABORTED = 12;
+  INTERNAL = 13;
+  UNKNOWN = 14;
+}
