@@ -137,6 +137,9 @@ func (s *Store) BootstrapUnit(caller, opID, unitID, owner string) (Unit, error) 
 			}
 			u.HManifest = &m
 			out = u
+			if err := setCoreRegionFences(tx, u, owner, 1, 1); err != nil {
+				return err
+			}
 			return putUnit(tx, u)
 		})
 		return err
@@ -460,11 +463,24 @@ func (s *Store) AuthorizeUnitWrite(unitID, node string, epoch uint64, leaseID st
 		return err
 	}
 	var u Unit
-	if err := s.db.View(func(tx *bolt.Tx) error { var err error; u, err = getUnit(tx, unitID); return err }); err != nil {
+	if err := s.db.View(func(tx *bolt.Tx) error {
+		var err error
+		u, err = getUnit(tx, unitID)
+		if err != nil {
+			return err
+		}
+		if u.State != StateActive || u.Owner != node || u.OwnershipEpoch != epoch || u.HighWaterEpoch != epoch {
+			return ErrOldEpoch
+		}
+		for _, r := range u.CoreRegions {
+			f, err := getRegionFence(tx, u.World, r)
+			if err != nil || f.Owner != node || f.OwnershipEpoch != epoch || f.HighWaterEpoch != epoch {
+				return ErrOldEpoch
+			}
+		}
+		return nil
+	}); err != nil {
 		return err
-	}
-	if u.State != StateActive || u.Owner != node || u.OwnershipEpoch != epoch || u.HighWaterEpoch != epoch {
-		return ErrOldEpoch
 	}
 	return nil
 }
@@ -723,6 +739,9 @@ func (s *Store) ActivateUnitTransfer(caller, opID, transferID, target string) (U
 			u.LeaseExpiresAt = time.Time{}
 			u.TransferID = ""
 			u.AuthorityVersion++
+			if err := setCoreRegionFences(tx, u, target, newEpoch, newEpoch); err != nil {
+				return err
+			}
 			tr.Phase = TransferActivated
 			tr.TargetEpoch = newEpoch
 			tr.AuthorityVersion++
@@ -872,6 +891,9 @@ func (s *Store) AbortUnitTransfer(caller, opID, transferID string) (Unit, error)
 			u.State = StateActive
 			u.TransferID = ""
 			u.AuthorityVersion++
+			if err := setCoreRegionFences(tx, u, tr.Source, u.OwnershipEpoch, u.HighWaterEpoch); err != nil {
+				return err
+			}
 			out = u
 			if err := putTransfer(tx, tr); err != nil {
 				return err
@@ -992,6 +1014,9 @@ func (s *Store) ForceTakeover(caller, opID, unitID, target string, expectedEpoch
 			u.LeaseExpiresAt = time.Time{}
 			u.TransferID = ""
 			u.AuthorityVersion++
+			if err := setCoreRegionFences(tx, u, target, newEpoch, newEpoch); err != nil {
+				return err
+			}
 			out = u
 			return putUnit(tx, u)
 		})

@@ -23,12 +23,13 @@ const (
 )
 
 var (
-	unitsBucket     = []byte("units")
-	leasesBucket    = []byte("leases")
-	transfersBucket = []byte("transfers")
-	ledgerBucket    = []byte("ledger")
-	entitiesBucket  = []byte("entities")
-	idemBucket      = []byte("idempotency")
+	unitsBucket        = []byte("units")
+	leasesBucket       = []byte("leases")
+	transfersBucket    = []byte("transfers")
+	ledgerBucket       = []byte("handoff_ledger")
+	entitiesBucket     = []byte("entity_fences")
+	regionFencesBucket = []byte("region_fences")
+	idemBucket         = []byte("idempotency")
 )
 
 type Options struct {
@@ -67,7 +68,7 @@ func Open(root string, seed []byte, opts Options) (*Store, error) {
 		return nil, err
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{unitsBucket, leasesBucket, transfersBucket, ledgerBucket, entitiesBucket, idemBucket} {
+		for _, b := range [][]byte{unitsBucket, leasesBucket, transfersBucket, ledgerBucket, entitiesBucket, regionFencesBucket, idemBucket} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}
@@ -84,7 +85,7 @@ func Open(root string, seed []byte, opts Options) (*Store, error) {
 		_ = lock.Close()
 		return nil, err
 	}
-	signer, err := NewTokenSigner("b1-w05-authority", seed)
+	signer, err := loadOrCreateTokenSigner(root, "b1-w05-authority", seed)
 	if err != nil {
 		_ = db.Close()
 		_ = lock.Close()
@@ -159,6 +160,7 @@ func (s *Store) Recover() error {
 			{transfersBucket, func(v []byte) error { var t Transfer; return json.Unmarshal(v, &t) }},
 			{ledgerBucket, func(v []byte) error { var l LedgerRecord; return json.Unmarshal(v, &l) }},
 			{entitiesBucket, func(v []byte) error { var e EntityFence; return json.Unmarshal(v, &e) }},
+			{regionFencesBucket, func(v []byte) error { var f RegionFence; return json.Unmarshal(v, &f) }},
 		} {
 			bkt := tx.Bucket(b.name)
 			if bkt == nil {
@@ -255,6 +257,23 @@ func putLedger(tx *bolt.Tx, l LedgerRecord) error {
 	return putJSON(tx.Bucket(ledgerBucket), ledgerKey(l.Kind, l.UUID, l.OpID), l)
 }
 func entityKey(unitID, entityID string) []byte { return []byte(unitID + "|" + entityID) }
+func regionFenceKey(world string, r Region) []byte {
+	return []byte(fmt.Sprintf("%s|%d,%d", world, r.X, r.Z))
+}
+func getRegionFence(tx *bolt.Tx, world string, r Region) (RegionFence, error) {
+	var f RegionFence
+	ok, err := getJSON(tx.Bucket(regionFencesBucket), regionFenceKey(world, r), &f)
+	if err != nil {
+		return RegionFence{}, err
+	}
+	if !ok {
+		return RegionFence{}, ErrNotFound
+	}
+	return f, nil
+}
+func putRegionFence(tx *bolt.Tx, f RegionFence) error {
+	return putJSON(tx.Bucket(regionFencesBucket), regionFenceKey(f.World, f.Region), f)
+}
 func getEntity(tx *bolt.Tx, unitID, entityID string) (EntityFence, error) {
 	var e EntityFence
 	ok, err := getJSON(tx.Bucket(entitiesBucket), entityKey(unitID, entityID), &e)

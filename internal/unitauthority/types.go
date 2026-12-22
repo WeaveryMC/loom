@@ -155,6 +155,16 @@ type EntityFence struct {
 	Version  uint64 `json:"version"`
 }
 
+type RegionFence struct {
+	UnitID           string `json:"unit_id"`
+	World            string `json:"world"`
+	Region           Region `json:"region"`
+	Owner            string `json:"owner"`
+	OwnershipEpoch   uint64 `json:"ownership_epoch"`
+	HighWaterEpoch   uint64 `json:"high_water_epoch"`
+	AuthorityVersion uint64 `json:"authority_version"`
+}
+
 type TokenClaims struct {
 	FormatVersion    int    `json:"format_version"`
 	AuthorityID      string `json:"authority_id"`

@@ -15,6 +15,7 @@ type signingKey struct {
 	priv   ed25519.PrivateKey
 	pub    ed25519.PublicKey
 	status string // active | verify_only | revoked
+	seed   []byte
 }
 
 // TokenSigner implements the W0 token format: key_id is the lower-case hex
@@ -26,6 +27,7 @@ type TokenSigner struct {
 	current       string
 	keys          map[string]*signingKey
 	keysetVersion uint64
+	root          string // empty for in-memory test signer; non-empty persists keyring/keyset
 }
 
 func NewTokenSigner(authorityID string, seed []byte) (*TokenSigner, error) {
@@ -63,11 +65,16 @@ func (s *TokenSigner) addKey(seed []byte, current bool) error {
 			return "active"
 		}
 		return "verify_only"
-	}()}
+	}(), seed: append([]byte(nil), seed...)}
 	if current {
 		s.current = id
 	}
 	s.keysetVersion++
+	if s.root != "" {
+		if err := s.persistLocked(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -91,6 +98,11 @@ func (s *TokenSigner) RevokeKey(keyID string) error {
 	}
 	k.status = "revoked"
 	s.keysetVersion++
+	if s.root != "" {
+		if err := s.persistLocked(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
