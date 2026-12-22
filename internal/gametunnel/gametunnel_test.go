@@ -354,6 +354,10 @@ func TestReadReadinessFileFailClosed(t *testing.T) {
 	if ready, _ := ReadReadinessFile(path, "node-b", "main-region", 5*time.Second, now); ready {
 		t.Fatal("missing node_id was accepted")
 	}
+	write(ReadinessFile{Ready: true, NodeID: "", Unit: "", ObservedAtMillis: now.UnixMilli()})
+	if ready, _ := ReadReadinessFile(path, "", "", 5*time.Second, now); ready {
+		t.Fatal("empty expected identity was accepted")
+	}
 	write(ReadinessFile{Ready: true, NodeID: "node-b", Unit: "", ObservedAtMillis: now.UnixMilli()})
 	if ready, _ := ReadReadinessFile(path, "node-b", "main-region", 5*time.Second, now); ready {
 		t.Fatal("missing unit was accepted")
