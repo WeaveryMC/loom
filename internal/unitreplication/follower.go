@@ -83,13 +83,18 @@ func (f *Follower) ApplyDelta(d Delta) (Ack, error) {
 		return ackNeedResync(f.identity, f.seq, f.checksum, "gap"), ErrGap
 	}
 	expected := f.seq + 1
-	checksum := f.checksum
-	applied := 0
+	prefixApplied := 0
 	for _, b := range d.Batches {
 		if len(b.Records) == 0 || b.FirstSeq != expected || b.CommitSeq != b.FirstSeq+uint64(len(b.Records))-1 {
+			if prefixApplied > 0 {
+				f.failed = true
+			}
 			return ackNeedResync(f.identity, f.seq, f.checksum, "gap"), ErrGap
 		}
 		if err := verifyBatchRecords(b); err != nil {
+			if prefixApplied > 0 {
+				f.failed = true
+			}
 			return ackNeedResync(f.identity, f.seq, f.checksum, "batch"), ErrInvalid
 		}
 		res, err := f.store.Commit(b.Records)
@@ -97,13 +102,18 @@ func (f *Follower) ApplyDelta(d Delta) (Ack, error) {
 			f.failed = true
 			return ackNeedResync(f.identity, f.seq, f.checksum, "commit"), ErrFailed
 		}
+		// The W3 commit may have advanced the durable store before a later
+		// validation/checksum failure. Record that actual committed prefix so an
+		// Ack never understates or claims complete catch-up; NeedResync is the
+		// only recovery path once failed.
+		f.seq = res.CommitSeq
+		f.checksum = res.Checksum
 		if res.FirstSeq != b.FirstSeq || res.CommitSeq != b.CommitSeq || res.Checksum != b.Checksum {
 			f.failed = true
 			return ackNeedResync(f.identity, f.seq, f.checksum, "checksum"), ErrChecksum
 		}
 		expected = res.CommitSeq + 1
-		checksum = res.Checksum
-		applied++
+		prefixApplied++
 	}
 	if len(d.Batches) == 0 {
 		if d.ToSeq != 0 && d.ToSeq != f.seq {
@@ -116,16 +126,19 @@ func (f *Follower) ApplyDelta(d Delta) (Ack, error) {
 		return Ack{Identity: f.identity, Seq: f.seq, Checksum: f.checksum, Applied: true}, nil
 	}
 	if d.ToSeq != 0 && d.ToSeq != expected-1 {
+		if prefixApplied > 0 {
+			f.failed = true
+		}
 		return ackNeedResync(f.identity, f.seq, f.checksum, "to-seq"), ErrGap
 	}
-	if d.Checksum != "" && d.Checksum != checksum {
+	if d.Checksum != "" && d.Checksum != f.checksum {
+		if prefixApplied > 0 {
+			f.failed = true
+		}
 		return ackNeedResync(f.identity, f.seq, f.checksum, "checksum"), ErrChecksum
 	}
-	f.seq = expected - 1
-	f.checksum = checksum
 	f.identity.AuthorityVersion = d.Identity.AuthorityVersion
-	_ = applied
-	return Ack{Identity: f.identity, Seq: f.seq, Checksum: checksum, Applied: true}, nil
+	return Ack{Identity: f.identity, Seq: f.seq, Checksum: f.checksum, Applied: true}, nil
 }
 
 func verifyBatchRecords(b Batch) error {
@@ -162,6 +175,11 @@ func (f *Follower) ResyncFrom(src *Source) (Ack, error) {
 	if err := validateDeltaIdentity(srcIdentity, f.identity); err != nil {
 		return ackNeedResync(f.identity, f.seq, f.checksum, "identity"), err
 	}
+	pre := src.store.Manifest()
+	if pre.UnitID != srcIdentity.UnitID || pre.World != srcIdentity.World || pre.OwnershipEpoch != srcIdentity.OwnershipEpoch || pre.CommittedSeq != srcSeq || pre.CommittedChecksum != srcChecksum {
+		f.failed = true
+		return ackNeedResync(f.identity, f.seq, f.checksum, "source-moved"), ErrFailed
+	}
 	if f.store != nil {
 		_ = f.store.Close()
 		f.store = nil
@@ -169,6 +187,14 @@ func (f *Follower) ResyncFrom(src *Source) (Ack, error) {
 	if err := copyStoreSnapshot(srcDir, f.dir); err != nil {
 		f.failed = true
 		return ackNeedResync(f.identity, f.seq, f.checksum, "copy"), ErrFailed
+	}
+	// Source must not advance during the snapshot copy: a mixed snapshot is
+	// never accepted. (Source.Commit/Checkpoint are excluded by src.mu; this
+	// catches direct/other writers and any unexpected source movement.)
+	post := src.store.Manifest()
+	if post.CommittedSeq != srcSeq || post.CommittedChecksum != srcChecksum || post.UnitID != srcIdentity.UnitID || post.World != srcIdentity.World || post.OwnershipEpoch != srcIdentity.OwnershipEpoch {
+		f.failed = true
+		return ackNeedResync(f.identity, f.seq, f.checksum, "source-moved"), ErrFailed
 	}
 	st, err := unitstore.Open(f.dir, f.identity.storeIdentity())
 	if err != nil {

@@ -382,3 +382,42 @@ func TestW1BOwnsU2AndFollowsU1(t *testing.T) {
 	_ = follower.Close()
 	_ = srcStore.Close()
 }
+
+func TestFollowerPartialApplyAcksCommittedPrefixAndRequiresResync(t *testing.T) {
+	dir := t.TempDir()
+	id := testID(1, 1)
+	src, srcStore := newSource(t, dir+"/src", id)
+	if _, err := src.Commit([]unitstore.Record{rec("a")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.Commit([]unitstore.Record{rec("b"), rec("c")}); err != nil {
+		t.Fatal(err)
+	}
+	full, err := src.Delta(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := OpenFollower(dir+"/follower", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badBatches := append([]Batch(nil), full.Batches...)
+	badBatches[1].FirstSeq = 99 // first batch commits; second is invalid after the prefix
+	bad := Delta{Identity: full.Identity, FromSeq: 0, ToSeq: full.ToSeq, Batches: badBatches, Checksum: full.Checksum}
+	ack, err := f.ApplyDelta(bad)
+	if !errors.Is(err, ErrGap) || !ack.NeedResync || ack.Applied {
+		t.Fatalf("partial apply: ack=%+v err=%v", ack, err)
+	}
+	if f.Seq() != 1 || f.Checksum() != full.Batches[0].Checksum || !f.Failed() {
+		t.Fatalf("partial prefix state seq=%d checksum=%s failed=%v", f.Seq(), f.Checksum(), f.Failed())
+	}
+	if _, err := f.ApplyDelta(full); !errors.Is(err, ErrFailed) {
+		t.Fatalf("failed follower accepted further delta: %v", err)
+	}
+	ack, err = f.ResyncFrom(src)
+	if err != nil || !ack.Applied || ack.Seq != 3 || ack.Checksum != src.Checksum() || f.Failed() {
+		t.Fatalf("resync after partial: ack=%+v err=%v", ack, err)
+	}
+	_ = f.Close()
+	_ = srcStore.Close()
+}
