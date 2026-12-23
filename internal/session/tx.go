@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -31,7 +32,7 @@ func OpenAtDB(db *bolt.DB) (*Store, error) {
 	}); err != nil {
 		return nil, err
 	}
-	return &Store{db: db, shared: true}, nil
+	return &Store{db: db, shared: true, unitized: true}, nil
 }
 
 func putRecordTx(tx *bolt.Tx, record Record) error {
@@ -351,4 +352,25 @@ func (store *Store) HandoffAbortTx(tx *bolt.Tx, playerUUID, sourceNode, targetNo
 		return Record{}, err
 	}
 	return next, nil
+}
+
+type injectedTxKey struct{}
+
+// WithTx returns a context carrying an already-open authority transaction. W5
+// authority facade methods invoke the public session API with this context so
+// every session read/write and payload/snapshot/3-file mutation participates in
+// the caller's single bbolt transaction instead of opening a nested tx.
+func WithTx(ctx context.Context, tx *bolt.Tx) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, injectedTxKey{}, tx)
+}
+
+func injectedTx(ctx context.Context) (*bolt.Tx, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	tx, ok := ctx.Value(injectedTxKey{}).(*bolt.Tx)
+	return tx, ok && tx != nil
 }

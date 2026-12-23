@@ -42,6 +42,7 @@ var (
 	ErrUnsupportedPlayerData     = errors.New("unsupported player data record format")
 	ErrPlayerDataWithoutSession  = errors.New("player data exists without a player session")
 	ErrRegionLease               = errors.New("player session operation requires a live leader Region lease owned by the caller")
+	ErrUnitizedBypass            = errors.New("unitized player session store requires authority tx-scoped access")
 )
 
 // State is the durable player handoff lifecycle.
@@ -188,11 +189,12 @@ func (e *PlayerDataVersionConflictError) Unwrap() error { return ErrPlayerDataVe
 
 // Store owns one bbolt file. mu excludes Close from every transaction.
 type Store struct {
-	mu     sync.RWMutex
-	db     *bolt.DB
-	path   string
-	lock   *os.File
-	shared bool
+	mu       sync.RWMutex
+	db       *bolt.DB
+	path     string
+	lock     *os.File
+	shared   bool
+	unitized bool
 }
 
 // Open opens or creates root/sessions.db and both independent buckets.
@@ -1079,6 +1081,13 @@ func (store *Store) update(ctx context.Context, playerUUID string, change func(R
 }
 
 func (store *Store) withTx(ctx context.Context, writable bool, use func(*bolt.Tx) error) error {
+	// W5 authority facade injects its single bbolt tx; never open a nested tx.
+	if tx, ok := injectedTx(ctx); ok {
+		return use(tx)
+	}
+	if store.unitized && writable {
+		return ErrUnitizedBypass
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

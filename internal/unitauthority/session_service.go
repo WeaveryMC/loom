@@ -1,0 +1,291 @@
+package unitauthority
+
+import (
+	"context"
+
+	"github.com/WeaveryMC/loom/internal/region"
+	"github.com/WeaveryMC/loom/internal/session"
+	bolt "go.etcd.io/bbolt"
+)
+
+// PlayerSessionService is the W5 unitized facade: the full public
+// PlayerSessionService API executed inside one authority transaction with
+// unit ownership/lease/fence verification and no nested session transaction.
+type PlayerSessionService struct {
+	authority *Store
+}
+
+// PlayerSessions returns the unitized public PlayerSessionService facade.
+func (s *Store) PlayerSessions() *PlayerSessionService { return &PlayerSessionService{authority: s} }
+
+// Close closes the authority-owned store (facade/session Close lifecycle).
+func (svc *PlayerSessionService) Close() error { return svc.authority.Close() }
+
+// serviceUnitForCallTx resolves the caller's active unit containing the player
+// (or, for a newly acquired player on a write, the unique active unit owned by
+// the caller) and validates the unit's live authority lease/fences. In
+// unitized mode a second unit-owned session write is impossible to authorize
+// without this check.
+func (s *Store) serviceUnitForCallTx(tx *bolt.Tx, node, player string, create, allowTarget bool) (Unit, error) {
+	var found Unit
+	hasFound := false
+	if err := tx.Bucket(unitsBucket).ForEach(func(_, v []byte) error {
+		var u Unit
+		if err := jsonUnmarshal(v, &u); err != nil {
+			return err
+		}
+		if containsMember(u.Players, player) {
+			found = u
+			hasFound = true
+		}
+		return nil
+	}); err != nil {
+		return Unit{}, err
+	}
+	if hasFound && found.State == StateActive && found.Owner == node {
+		if _, _, err := s.validateLeaseTx(tx, found.LeaseID, node); err != nil {
+			return Unit{}, err
+		}
+		return found, nil
+	}
+	if !hasFound && !create && !allowTarget {
+		return Unit{}, ErrNotFound
+	}
+	if hasFound && !allowTarget {
+		return Unit{}, ErrNotOwner
+	}
+	if true {
+		var candidates []Unit
+		if err := tx.Bucket(unitsBucket).ForEach(func(_, v []byte) error {
+			var u Unit
+			if err := jsonUnmarshal(v, &u); err != nil {
+				return err
+			}
+			if u.State != StateActive || u.Owner != node || u.LeaseID == "" {
+				return nil
+			}
+			if _, _, err := s.validateLeaseTx(tx, u.LeaseID, node); err != nil {
+				return nil
+			}
+			candidates = append(candidates, u)
+			return nil
+		}); err != nil {
+			return Unit{}, err
+		}
+		if len(candidates) != 1 {
+			return Unit{}, ErrNotFound
+		}
+		found = candidates[0]
+		if !hasFound && create {
+			found.Players = addMember(found.Players, player)
+			found.AuthorityVersion++
+			if err := putUnit(tx, found); err != nil {
+				return Unit{}, err
+			}
+		}
+		if _, _, err := s.validateLeaseTx(tx, found.LeaseID, node); err != nil {
+			return Unit{}, err
+		}
+		return found, nil
+	}
+	return Unit{}, ErrNotFound
+}
+
+func (svc *PlayerSessionService) run(ctx context.Context, writable bool, node, player string, fn func(context.Context) error) error {
+	return svc.runEx(ctx, writable, node, player, false, fn)
+}
+
+func (svc *PlayerSessionService) runEx(ctx context.Context, writable bool, node, player string, allowTarget bool, fn func(context.Context) error) error {
+	s := svc.authority
+	if s == nil {
+		return ErrNotReady
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.requireReady(); err != nil {
+		return err
+	}
+	if writable {
+		return s.db.Update(func(tx *bolt.Tx) error {
+			if _, err := s.serviceUnitForCallTx(tx, node, player, true, allowTarget); err != nil {
+				return err
+			}
+			return fn(session.WithTx(ctx, tx))
+		})
+	}
+	return s.db.View(func(tx *bolt.Tx) error {
+		if _, err := s.serviceUnitForCallTx(tx, node, player, false, allowTarget); err != nil {
+			return err
+		}
+		return fn(session.WithTx(ctx, tx))
+	})
+}
+
+func (svc *PlayerSessionService) Query(ctx context.Context, nodeID, playerUUID string) (session.Record, error) {
+	var out session.Record
+	err := svc.run(ctx, false, nodeID, playerUUID, func(txctx context.Context) error {
+		var err error
+		out, err = svc.authority.session.Query(txctx, nodeID, playerUUID)
+		return err
+	})
+	return out, err
+}
+
+func (svc *PlayerSessionService) Acquire(ctx context.Context, nodeID, playerUUID string) (session.Record, error) {
+	var out session.Record
+	err := svc.run(ctx, true, nodeID, playerUUID, func(txctx context.Context) error {
+		var err error
+		out, err = svc.authority.session.Acquire(txctx, nodeID, playerUUID)
+		return err
+	})
+	return out, err
+}
+
+func (svc *PlayerSessionService) Begin(ctx context.Context, nodeID, playerUUID string, expectedEpoch uint64, targetNodeID, transferID string) (session.Record, error) {
+	var out session.Record
+	err := svc.run(ctx, true, nodeID, playerUUID, func(txctx context.Context) error {
+		var err error
+		out, err = svc.authority.session.Begin(txctx, nodeID, playerUUID, expectedEpoch, targetNodeID, transferID)
+		return err
+	})
+	return out, err
+}
+
+func (svc *PlayerSessionService) Seal(ctx context.Context, nodeID, playerUUID, transferID string, expectedEpoch uint64, snapshot []byte, checksum string) (session.Record, error) {
+	var out session.Record
+	err := svc.run(ctx, true, nodeID, playerUUID, func(txctx context.Context) error {
+		var err error
+		out, err = svc.authority.session.Seal(txctx, nodeID, playerUUID, transferID, expectedEpoch, snapshot, checksum)
+		return err
+	})
+	return out, err
+}
+
+func (svc *PlayerSessionService) TargetReady(ctx context.Context, nodeID, playerUUID, transferID string, expectedEpoch uint64, checksum string) (session.Record, error) {
+	var out session.Record
+	err := svc.runEx(ctx, true, nodeID, playerUUID, true, func(txctx context.Context) error {
+		var err error
+		out, err = svc.authority.session.TargetReady(txctx, nodeID, playerUUID, transferID, expectedEpoch, checksum)
+		return err
+	})
+	return out, err
+}
+
+func (svc *PlayerSessionService) Commit(ctx context.Context, nodeID, playerUUID, transferID string, expectedEpoch uint64, checksum string) (session.Record, error) {
+	var out session.Record
+	err := svc.runEx(ctx, true, nodeID, playerUUID, true, func(txctx context.Context) error {
+		var err error
+		out, err = svc.authority.session.Commit(txctx, nodeID, playerUUID, transferID, expectedEpoch, checksum)
+		return err
+	})
+	return out, err
+}
+
+func (svc *PlayerSessionService) MarkTransferSent(ctx context.Context, nodeID, playerUUID, transferID string, expectedEpoch uint64, checksum string) (session.Record, error) {
+	var out session.Record
+	err := svc.runEx(ctx, true, nodeID, playerUUID, true, func(txctx context.Context) error {
+		var err error
+		out, err = svc.authority.session.MarkTransferSent(txctx, nodeID, playerUUID, transferID, expectedEpoch, checksum)
+		return err
+	})
+	return out, err
+}
+
+func (svc *PlayerSessionService) PrepareJoin(ctx context.Context, nodeID, playerUUID, transferID string, expectedEpoch uint64, checksum string) (session.Record, []byte, bool, error) {
+	var out session.Record
+	var snap []byte
+	var exact bool
+	err := svc.runEx(ctx, true, nodeID, playerUUID, true, func(txctx context.Context) error {
+		var err error
+		out, snap, exact, err = svc.authority.session.PrepareJoin(txctx, nodeID, playerUUID, transferID, expectedEpoch, checksum)
+		return err
+	})
+	return out, snap, exact, err
+}
+
+func (svc *PlayerSessionService) PrepareJoinWithIntent(ctx context.Context, nodeID, playerUUID, transferID string, expectedEpoch uint64, checksum string, transferredIntent bool) (session.Record, []byte, bool, error) {
+	var out session.Record
+	var snap []byte
+	var exact bool
+	err := svc.runEx(ctx, true, nodeID, playerUUID, true, func(txctx context.Context) error {
+		var err error
+		out, snap, exact, err = svc.authority.session.PrepareJoinWithIntent(txctx, nodeID, playerUUID, transferID, expectedEpoch, checksum, transferredIntent)
+		return err
+	})
+	return out, snap, exact, err
+}
+
+func (svc *PlayerSessionService) JoinComplete(ctx context.Context, nodeID, playerUUID, transferID string, expectedEpoch uint64, checksum string) (session.Record, error) {
+	var out session.Record
+	err := svc.runEx(ctx, true, nodeID, playerUUID, true, func(txctx context.Context) error {
+		var err error
+		out, err = svc.authority.session.JoinComplete(txctx, nodeID, playerUUID, transferID, expectedEpoch, checksum)
+		return err
+	})
+	return out, err
+}
+
+func (svc *PlayerSessionService) PutPlayerData(ctx context.Context, nodeID, playerUUID string, sessionEpoch, expectedVersion uint64, snapshot []byte, checksum string, playerRegion region.ID) (session.PlayerDataRecord, error) {
+	var out session.PlayerDataRecord
+	err := svc.run(ctx, true, nodeID, playerUUID, func(txctx context.Context) error {
+		var err error
+		out, err = svc.authority.session.PutPlayerData(txctx, nodeID, playerUUID, sessionEpoch, expectedVersion, snapshot, checksum, playerRegion)
+		return err
+	})
+	return out, err
+}
+
+func (svc *PlayerSessionService) GetPlayerData(ctx context.Context, nodeID, playerUUID string, sessionEpoch uint64) (session.PlayerDataRecord, []byte, error) {
+	var out session.PlayerDataRecord
+	var snap []byte
+	err := svc.run(ctx, false, nodeID, playerUUID, func(txctx context.Context) error {
+		var err error
+		out, snap, err = svc.authority.session.GetPlayerData(txctx, nodeID, playerUUID, sessionEpoch)
+		return err
+	})
+	return out, snap, err
+}
+
+func (svc *PlayerSessionService) GetPreviousPlayerData(ctx context.Context, nodeID, playerUUID string, sessionEpoch uint64) (session.PlayerDataRecord, []byte, error) {
+	var out session.PlayerDataRecord
+	var snap []byte
+	err := svc.run(ctx, false, nodeID, playerUUID, func(txctx context.Context) error {
+		var err error
+		out, snap, err = svc.authority.session.GetPreviousPlayerData(txctx, nodeID, playerUUID, sessionEpoch)
+		return err
+	})
+	return out, snap, err
+}
+
+func (svc *PlayerSessionService) QueryPlayerData(ctx context.Context, nodeID, playerUUID string) (session.PlayerDataQuery, error) {
+	var out session.PlayerDataQuery
+	err := svc.run(ctx, false, nodeID, playerUUID, func(txctx context.Context) error {
+		var err error
+		out, err = svc.authority.session.QueryPlayerData(txctx, nodeID, playerUUID)
+		return err
+	})
+	return out, err
+}
+
+func (svc *PlayerSessionService) Takeover(ctx context.Context, nodeID, playerUUID string, expectedEpoch uint64, playerRegion region.ID, lease session.RegionLeasePrecondition) (session.Record, error) {
+	var out session.Record
+	err := svc.runEx(ctx, true, nodeID, playerUUID, true, func(txctx context.Context) error {
+		var err error
+		out, err = svc.authority.session.Takeover(txctx, nodeID, playerUUID, expectedEpoch, playerRegion, lease)
+		return err
+	})
+	return out, err
+}
+
+func (svc *PlayerSessionService) Claim(ctx context.Context, nodeID, playerUUID string, playerRegion region.ID, lease session.RegionLeasePrecondition) (session.Record, error) {
+	var out session.Record
+	err := svc.runEx(ctx, true, nodeID, playerUUID, true, func(txctx context.Context) error {
+		var err error
+		out, err = svc.authority.session.Claim(txctx, nodeID, playerUUID, playerRegion, lease)
+		return err
+	})
+	return out, err
+}
