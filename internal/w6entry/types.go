@@ -92,16 +92,21 @@ const (
 )
 
 type EntryDecision struct {
-	Decision         DecisionKind  `json:"decision"`
-	Reason           string        `json:"reason"`
-	PlayerID         string        `json:"player_id,omitempty"`
-	WorldID          string        `json:"world_id,omitempty"`
-	UnitID           string        `json:"unit_id,omitempty"`
-	OwnerNode        string        `json:"owner_node,omitempty"`
-	OwnershipEpoch   uint64        `json:"ownership_epoch,omitempty"`
-	AuthorityVersion uint64        `json:"authority_version,omitempty"`
-	RouteVersion     uint64        `json:"route_version,omitempty"`
-	SessionEpoch     uint64        `json:"session_epoch,omitempty"`
+	Decision         DecisionKind `json:"decision"`
+	Reason           string       `json:"reason"`
+	PlayerID         string       `json:"player_id,omitempty"`
+	WorldID          string       `json:"world_id,omitempty"`
+	UnitID           string       `json:"unit_id,omitempty"`
+	OwnerNode        string       `json:"owner_node,omitempty"`
+	OwnershipEpoch   uint64       `json:"ownership_epoch,omitempty"`
+	AuthorityVersion uint64       `json:"authority_version,omitempty"`
+	RouteVersion     uint64       `json:"route_version,omitempty"`
+	SessionEpoch     uint64       `json:"session_epoch,omitempty"`
+	// SessionState/SessionOwnerNode are the fresh W5 session projection used
+	// by this decision (empty when the player has no session yet). They are
+	// additive W6 read-model fields for B signed RouteView/NodeGate payloads.
+	SessionState     string        `json:"session_state,omitempty"`
+	SessionOwnerNode string        `json:"session_owner_node,omitempty"`
 	RetryAfter       time.Duration `json:"retry_after,omitempty"`
 	HintAccepted     bool          `json:"hint_accepted,omitempty"`
 }
