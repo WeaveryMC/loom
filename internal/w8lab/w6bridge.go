@@ -69,6 +69,9 @@ func (r bridgeRoutes) Entry(unitID string) (unitroute.RouteEntry, bool) {
 type bridgeGlobal struct{ b *Bridge }
 
 func (g bridgeGlobal) GlobalWorldDataReady() (w6entry.GlobalWorldDataStatus, error) {
+	if g.b.praClient != nil {
+		return g.b.praClient.GlobalWorldDataReady()
+	}
 	if g.b.opts.PRAStatusFile == "" {
 		return w6entry.GlobalWorldDataStatus{Source: "pr-a-status-unavailable"}, w6entry.ErrGlobalUnavailable
 	}

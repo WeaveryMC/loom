@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/WeaveryMC/loom/internal/praglobal"
 	"github.com/WeaveryMC/loom/internal/unitauthority"
 )
 
@@ -18,6 +19,11 @@ type BridgeOptions struct {
 	LabRoot, RunID, WorldID, Scenario string
 	AuthorityBinary, NodeBinary       string
 	PRAStatusFile                     string
+	PRAStatusMode, PRAStatusURL       string
+	PRATokenFile                      string
+	PRAExpectedWorld                  string
+	PRAExpectedCommit                 string
+	PRAExpectedNode                   string
 	LeaseTTL, LeaseRenew, LeaseMargin time.Duration
 	HMaxStaleness                     time.Duration
 	CrashModel, ProcessMode           string
@@ -56,11 +62,21 @@ type Bridge struct {
 	vpsStarted                     bool
 	pluginSeen                     map[string]bool
 	leaseExpiry                    map[string]int64
+	praClient                      *praglobal.Client
 }
 
 type fixtureUnit struct {
 	UnitID, Owner string
 	Core, Halo    [][2]int
+}
+
+func scenarioRequiresRuntimePRA(scenario string) bool {
+	switch strings.ToUpper(strings.TrimSpace(scenario)) {
+	case "W8-S10", "W8-S11", "W8-S13":
+		return true
+	default:
+		return false
+	}
 }
 
 func NewBridge(opts BridgeOptions) (*Bridge, error) {
@@ -115,9 +131,39 @@ func NewBridge(opts BridgeOptions) (*Bridge, error) {
 	if err != nil {
 		return nil, err
 	}
-	statusFile, err := validatePRAStatusFile(opts.PRAStatusFile)
-	if err != nil {
-		return nil, err
+	if opts.PRAStatusMode == "" {
+		if opts.PRAStatusURL != "" {
+			opts.PRAStatusMode = "http"
+		} else {
+			opts.PRAStatusMode = "file"
+		}
+	}
+	if opts.PRAStatusMode != "file" && opts.PRAStatusMode != "http" {
+		return nil, fmt.Errorf("unsupported PR A status mode %q (file|http)", opts.PRAStatusMode)
+	}
+	if scenarioRequiresRuntimePRA(opts.Scenario) && opts.PRAStatusMode != "http" {
+		return nil, fmt.Errorf("scenario %q requires real PR A runtime http mode (status-file/self-attestation rejected)", opts.Scenario)
+	}
+	var statusFile string
+	var praClient *praglobal.Client
+	if opts.PRAStatusMode == "http" {
+		if opts.PRAStatusFile != "" {
+			return nil, errors.New("PR A status file cannot be combined with runtime http mode")
+		}
+		if opts.PRAStatusURL == "" || opts.PRATokenFile == "" || opts.PRAExpectedWorld == "" || opts.PRAExpectedCommit == "" {
+			return nil, errors.New("PR A http mode requires --pr-a-status-url, --pr-a-token-file, --pr-a-expected-world and --pr-a-expected-commit")
+		}
+		var err error
+		praClient, err = praglobal.New(praglobal.Options{URL: opts.PRAStatusURL, TokenFile: opts.PRATokenFile, ExpectedWorld: opts.PRAExpectedWorld, ExpectedCommit: opts.PRAExpectedCommit, ExpectedNode: opts.PRAExpectedNode, Timeout: 500 * time.Millisecond})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		statusFile, err = validatePRAStatusFile(opts.PRAStatusFile)
+		if err != nil {
+			return nil, err
+		}
 	}
 	opts.LabRoot, opts.AuthorityBinary, opts.NodeBinary, opts.PRAStatusFile = cleanLab, authorityBin, nodeBin, statusFile
 	runDir := filepath.Join(cleanLab, opts.RunID)
@@ -135,7 +181,7 @@ func NewBridge(opts BridgeOptions) (*Bridge, error) {
 	if err := os.MkdirAll(filepath.Join(runDir, "nodes"), 0o700); err != nil {
 		return nil, err
 	}
-	b := &Bridge{opts: opts, runDir: runDir, authorityDir: filepath.Join(runDir, "authority"), nodesDir: filepath.Join(runDir, "nodes"), nodes: map[string]*managedProcess{}, bridgePID: os.Getpid(), fixtures: map[string]fixtureUnit{}, players: map[string]string{}, entities: map[string]string{}, payloads: map[string]map[string]any{}, faults: map[string]bool{}, pluginSeen: map[string]bool{}, leaseExpiry: map[string]int64{}}
+	b := &Bridge{opts: opts, runDir: runDir, authorityDir: filepath.Join(runDir, "authority"), nodesDir: filepath.Join(runDir, "nodes"), nodes: map[string]*managedProcess{}, bridgePID: os.Getpid(), fixtures: map[string]fixtureUnit{}, players: map[string]string{}, entities: map[string]string{}, payloads: map[string]map[string]any{}, faults: map[string]bool{}, pluginSeen: map[string]bool{}, leaseExpiry: map[string]int64{}, praClient: praClient}
 	b.fixtures["U1"] = fixtureUnit{UnitID: "U1", Owner: "node-A", Core: [][2]int{{0, 0}}, Halo: halo(0, 0)}
 	b.fixtures["U2"] = fixtureUnit{UnitID: "U2", Owner: "node-B", Core: [][2]int{{3, 0}}, Halo: halo(3, 0)}
 	b.fixtures["U3"] = fixtureUnit{UnitID: "U3", Owner: "node-A", Core: [][2]int{{2, 0}}, Halo: halo(2, 0)}

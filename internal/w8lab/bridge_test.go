@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -892,4 +894,130 @@ func TestBridgeEventSeqGlobalMonotonic(t *testing.T) {
 	_, _ = s.cmd.Process.Wait()
 	s.cmd.ProcessState = &os.ProcessState{}
 	t.Cleanup(func() { s.cmd.ProcessState = nil })
+}
+
+func startBridgePRAHTTP(t *testing.T, ttl, world, url, tokenPath, expectedWorld, commit string) *bridgeSession {
+	t.Helper()
+	lab := filepath.Join(t.TempDir(), "lab")
+	if err := os.MkdirAll(lab, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--lab-root", lab, "--run-id", "r1", "--world-id", world, "--pr-a-status-mode", "http", "--pr-a-status-url", url, "--pr-a-token-file", tokenPath, "--pr-a-expected-world", expectedWorld, "--pr-a-expected-commit", commit, "--lease-ttl-ms", ttl, "--lease-margin-ms", "0", "--h-max-staleness-ms", "5000", "--authority-bin", testBins.authority, "--node-bin", testBins.node}
+	cmd := exec.Command(testBins.bridge, args...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s := &bridgeSession{t: t, cmd: cmd, in: bufio.NewWriter(stdin), out: bufio.NewReader(stdout), labRoot: lab}
+	t.Cleanup(func() {
+		if cmd.Process != nil && cmd.ProcessState == nil {
+			_ = s.callSoft("shutdown", map[string]any{})
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
+	return s
+}
+
+func TestBridgePRAHTTPRuntimeMode(t *testing.T) {
+	commit := "0123456789abcdef0123456789abcdef01234567"
+	token := "0123456789abcdef0123456789abcdef0123456789abcdef"
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte(token), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	status := map[string]any{"schema": "loom.pr-a.global-world-data-readiness/v1", "source": "shreddedpaper-runtime", "instance_id": "pr-a-test", "pid": 1234, "runtime_commit": commit, "world": "w8-lab-http", "node_id": "node-A", "observed_at_ms": time.Now().UnixMilli(), "ready": true, "config_ok": true, "startup_state": "READY", "startup_attempts": 1, "startup_error": "", "owner_node": "node-A", "owner_epoch": 7, "lease_term": 7, "lease_epoch": 7, "lease_sequence": 70, "lease_state": "LEADER", "lease_expires_at_ms": time.Now().Add(time.Hour).UnixMilli(), "lease_lost_count": 0, "pending": 0, "redirty": 0, "unconfirmed": 0, "queue_depth": 0, "pending_bytes": 0, "in_flight_publishes": 0, "queued_flush_publishes": 0, "rejected_publishes": 0, "coalesced_publishes": 0, "last_success_ms": time.Now().UnixMilli(), "last_error": "", "config": map[string]any{"world_data_enabled": true, "saveddata_enabled": true, "restore_fallback_enabled": false, "world_data_world": "w8-lab-http", "node_id": "node-A", "publish_threads": 4, "renewal_margin_ms": 2000}, "compat": map[string]any{"saveddata_enabled": true, "strict": true, "require_saved_data": true, "check_world_data": true, "parallel_publish": true, "batch_publish": true, "lease_fast_path": true, "startup_retry": true}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/loom/v1/global-world-data-readiness" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(401)
+			return
+		}
+		status["observed_at_ms"] = time.Now().UnixMilli()
+		status["last_success_ms"] = time.Now().UnixMilli()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(status)
+	}))
+	defer server.Close()
+	s := startBridgePRAHTTP(t, "30000", "w8-lab-http", server.URL+"/loom/v1/global-world-data-readiness", tokenPath, "w8-lab-http", commit)
+	s.call("start_authority", nil)
+	s.call("start_node", map[string]any{"node": "node-A"})
+	s.call("start_node", map[string]any{"node": "node-B"})
+	s.call("create_unit", map[string]any{"unit_id": "U1", "owner": "node-A"})
+	s.call("create_unit", map[string]any{"unit_id": "U2", "owner": "node-B"})
+	g := s.call("global_readiness", nil)
+	gm, _ := g.Result.(map[string]any)
+	if gm == nil || gm["source"] != "shreddedpaper-runtime" || gm["owner_epoch"] != float64(7) || gm["runtime_commit"] != commit {
+		t.Fatalf("global_readiness runtime raw fields: %v", g.Result)
+	}
+	for _, key := range []string{"queue_depth", "pending_bytes", "in_flight_publishes", "queued_flush_publishes", "rejected_publishes", "coalesced_publishes", "lease_term", "last_success_ms", "startup_state", "config", "compat"} {
+		if _, ok := gm[key]; !ok {
+			t.Fatalf("global_readiness raw field %s missing: %v", key, gm)
+		}
+	}
+	s.call("global_save", nil)
+	s.call("player_join", map[string]any{"player": "P1", "unit": "U1"})
+	r := s.call("entry_join", map[string]any{"player": "P1", "world": "w8-lab-http"})
+	if !hasEvent(r, "ROUTE") || !hasEvent(r, "SESSION") {
+		t.Fatalf("entry with real PR A http source failed: %v", eventNames(r))
+	}
+	s.call("shutdown", nil)
+	_, _ = s.cmd.Process.Wait()
+	s.cmd.ProcessState = &os.ProcessState{}
+	t.Cleanup(func() { s.cmd.ProcessState = nil })
+}
+
+func TestBridgePRAModeValidation(t *testing.T) {
+	lab := filepath.Join(t.TempDir(), "lab")
+	if err := os.MkdirAll(lab, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	base := BridgeOptions{LabRoot: lab, RunID: "r1", AuthorityBinary: testBins.authority, NodeBinary: testBins.node}
+	bad := base
+	bad.PRAStatusMode = "http"
+	if _, err := NewBridge(bad); err == nil {
+		t.Fatal("http mode without URL/token/world/commit accepted")
+	}
+	bad = base
+	bad.PRAStatusURL = "http://0.0.0.0:1/loom/v1/global-world-data-readiness"
+	bad.PRATokenFile = "/tmp/x"
+	bad.PRAExpectedWorld = "w8-lab"
+	bad.PRAExpectedCommit = "0123456789abcdef0123456789abcdef01234567"
+	if _, err := NewBridge(bad); err == nil {
+		t.Fatal("non-loopback PR A URL accepted")
+	}
+	bad = base
+	bad.PRAStatusMode = "http"
+	bad.PRAStatusFile = "/tmp/status"
+	if _, err := NewBridge(bad); err == nil {
+		t.Fatal("file+http mode accepted")
+	}
+	bad = base
+	bad.PRAStatusMode = "bogus"
+	if _, err := NewBridge(bad); err == nil {
+		t.Fatal("unknown mode accepted")
+	}
+	for _, sc := range []string{"W8-S10", "W8-S11", "W8-S13"} {
+		bad = base
+		bad.Scenario = sc
+		if _, err := NewBridge(bad); err == nil {
+			t.Fatalf("file mode accepted for %s", sc)
+		}
+	}
+	bad = base
+	bad.Scenario = "W8-S12"
+	if _, err := NewBridge(bad); err != nil {
+		t.Fatalf("lab scenario W8-S12 should allow file mode: %v", err)
+	}
 }
