@@ -248,6 +248,7 @@ func Start(cfg *Config) (*Launcher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("b1lab: backend map: %w", err)
 	}
+	routeTracker := newRouteBackendTracker(cfg, observed, backends)
 	signing, err := initSigning(cfg)
 	if err != nil {
 		return nil, err
@@ -311,7 +312,7 @@ func Start(cfg *Config) (*Launcher, error) {
 		}
 	}()
 	router := &w6entry.EntryRouter{
-		Units: rpcUnits{a: authority}, Routes: rpcRoutes{a: authority}, Sessions: rpcSessions{a: authority},
+		Units: rpcUnits{a: authority}, Routes: rpcRoutes{a: authority, onRoute: routeTracker.update}, Sessions: rpcSessions{a: authority},
 		Global: pra, Auth: nil,
 		Modes: &w6entry.ModeGuard{Authority: mode, Marker: mode}, Now: time.Now,
 	}
@@ -377,6 +378,7 @@ func Start(cfg *Config) (*Launcher, error) {
 		_ = control.Close()
 		return nil, fmt.Errorf("b1lab: ready file: %w", err)
 	}
+	authority.startLeaseKeepalive(cfg)
 	cleanupAuthority = false
 	cleanupStore = false
 	cleanupAudit = false

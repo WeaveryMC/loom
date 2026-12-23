@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"sync"
 )
 
 // BackendEntry explicitly binds one approved loopback backend to a node/unit and
@@ -41,6 +42,7 @@ type BackendBinding struct {
 }
 
 type BackendMap struct {
+	mu       sync.RWMutex
 	revision uint64
 	entries  map[string]BackendEntry
 	hash     string
@@ -91,7 +93,12 @@ func NewBackendMap(revision uint64, entries []BackendEntry) (*BackendMap, error)
 // Resolve requires an exact world/owner/unit/epoch/authority/route/mapping match
 // and a matching map hash. It never falls back to another node/unit entry.
 func (m *BackendMap) Resolve(q BackendQuery) (BackendBinding, error) {
-	if m == nil || m.revision == 0 || !validID(q.OwnerNode) || !validID(q.UnitID) || !validWorld(q.EntryWorld) || !validWorld(q.PRAWorld) ||
+	if m == nil {
+		return BackendBinding{}, fmt.Errorf("%w: nil backend map", ErrBackendUnavailable)
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.revision == 0 || !validID(q.OwnerNode) || !validID(q.UnitID) || !validWorld(q.EntryWorld) || !validWorld(q.PRAWorld) ||
 		q.OwnershipEpoch == 0 || q.AuthorityVersion == 0 || q.RouteVersion == 0 || q.MappingRevision == 0 {
 		return BackendBinding{}, fmt.Errorf("%w: backend query incomplete", ErrBackendUnavailable)
 	}
@@ -119,6 +126,8 @@ func (m *BackendMap) Revision() uint64 {
 	if m == nil {
 		return 0
 	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.revision
 }
 
@@ -126,5 +135,42 @@ func (m *BackendMap) Hash() string {
 	if m == nil {
 		return ""
 	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.hash
+}
+
+// RefreshEntry advances only the authority/route projection versions of an
+// existing binding after a same-owner, same-epoch lease renewal. It refuses to
+// change owner, unit, world, ownership epoch, mapping revision or backend
+// server (those still require an explicit launcher rebuild/restart) and refuses
+// stale authority/route versions. The map hash is recomputed atomically.
+func (m *BackendMap) RefreshEntry(entry BackendEntry) error {
+	if m == nil {
+		return fmt.Errorf("%w: nil backend map", ErrBackendUnavailable)
+	}
+	if !validID(entry.OwnerNode) || !validID(entry.UnitID) || !validWorld(entry.EntryWorld) || !validWorld(entry.PRAWorld) ||
+		entry.OwnershipEpoch == 0 || entry.AuthorityVersion == 0 || entry.RouteVersion == 0 || entry.MappingRevision == 0 {
+		return fmt.Errorf("%w: refresh entry binding", ErrInvalid)
+	}
+	if err := ValidateLoopbackBackend(entry.BackendServer); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := backendKey(entry.OwnerNode, entry.UnitID)
+	old, ok := m.entries[key]
+	if !ok {
+		return fmt.Errorf("%w: refresh requires an existing binding", ErrBackendUnavailable)
+	}
+	if old.OwnerNode != entry.OwnerNode || old.UnitID != entry.UnitID || old.EntryWorld != entry.EntryWorld || old.PRAWorld != entry.PRAWorld ||
+		old.OwnershipEpoch != entry.OwnershipEpoch || old.MappingRevision != entry.MappingRevision || old.BackendServer != entry.BackendServer {
+		return fmt.Errorf("%w: static backend binding changed", ErrBackendUnavailable)
+	}
+	if entry.AuthorityVersion < old.AuthorityVersion || entry.RouteVersion < old.RouteVersion {
+		return fmt.Errorf("%w: stale backend version refresh", ErrBackendUnavailable)
+	}
+	m.entries[key] = entry
+	m.hash = backendMapHash(m.revision, m.entries)
+	return nil
 }

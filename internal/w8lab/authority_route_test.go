@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,7 +20,7 @@ func callAuthorityHandle(t *testing.T, srv *AuthorityServer, op string, params a
 	if err != nil {
 		return err
 	}
-	res, err := srv.Handle(context.Background(), RPCRequest{Op: op, OpID: fmt.Sprintf("t225-%s-%d", op, time.Now().UnixNano()), Params: raw})
+	res, err := srv.Handle(context.Background(), RPCRequest{Op: op, OpID: fmt.Sprintf("t225-%s-%d-%d", op, time.Now().UnixNano(), atomic.AddUint64(&t225OpSeq, 1)), Params: raw})
 	if err != nil {
 		return err
 	}
@@ -158,5 +160,63 @@ func TestAuthorityRouteOutlivesFiveSecondCacheWindow(t *testing.T) {
 	}
 	if e := routeForTest(t, srv2, "U2"); e.State != unitroute.RouteActive || e.OwnerNode != "node-a" {
 		t.Fatalf("U2 route after restart: %+v", e)
+	}
+}
+
+var t225OpSeq uint64
+
+// TestAuthorityConcurrentRenewAndRoute is the T226-F2 regression: concurrent
+// acquire/renew lease mutations and route_entry/prepareRoute lookups must not
+// invalidate a freshly renewed lease or strand route_entry in lease_missing.
+func TestAuthorityConcurrentRenewAndRoute(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "authority")
+	srv, err := OpenAuthority(AuthorityOptions{Dir: dir, Seed: []byte("w8-lab-seed-v1"), WorldID: "w8-lab", LeaseTTL: 5 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	p1, _ := unitauthority.FixedPlans(time.Now().UTC())
+	createLabUnit(t, srv, "U1", "node-a", p1)
+	acquireForTest(t, srv, "U1", "node-a", 300_000)
+	var view struct {
+		LeaseID string `json:"lease_id"`
+		Owner   string `json:"owner"`
+	}
+	if err := callAuthorityHandle(t, srv, "get_lease", map[string]any{"unit_id": "U1"}, &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.LeaseID == "" || view.Owner != "node-a" {
+		t.Fatalf("lease view: %+v", view)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 120)
+	for i := 0; i < 30; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			var e unitroute.RouteEntry
+			if err := callAuthorityHandle(t, srv, "route_entry", map[string]any{"unit_id": "U1"}, &e); err != nil {
+				errs <- err
+				return
+			}
+			if e.State != unitroute.RouteActive || !e.Ready {
+				errs <- fmt.Errorf("route not active: %+v", e)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			var renewed unitauthority.Lease
+			if err := callAuthorityHandle(t, srv, "renew_lease", map[string]any{"lease_id": view.LeaseID, "node": view.Owner, "ttl_ms": 300_000}, &renewed); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if e := routeForTest(t, srv, "U1"); e.State != unitroute.RouteActive || !e.Ready {
+		t.Fatalf("route after concurrent renewals: %+v", e)
 	}
 }
