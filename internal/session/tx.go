@@ -256,6 +256,29 @@ func (store *Store) ForceTakeoverTx(tx *bolt.Tx, playerUUID, sourceNode, targetN
 	}
 	switch current.State {
 	case Active:
+		if current.TransferID != "" {
+			// Completed-handoff tombstone: force may finalize it for the transfer target.
+			if current.SourceNodeID != sourceNode || current.TargetNodeID != targetNode || current.OwnerNodeID != targetNode || current.SessionEpoch != expectedEpoch || expectedEpoch == maxEpoch {
+				return Record{}, ErrConflict
+			}
+			next := current
+			next.OwnerNodeID = targetNode
+			next.SessionEpoch = current.SessionEpoch + 1
+			next.SourceNodeID = ""
+			next.TargetNodeID = ""
+			next.TransferID = ""
+			next.TransferSourceEpoch = 0
+			next.TransferSent = false
+			next.SnapshotChecksum = ""
+			next.SnapshotSize = 0
+			if err := tx.Bucket(snapshotBucket).Delete([]byte(playerUUID)); err != nil {
+				return Record{}, err
+			}
+			if err := putRecordTx(tx, next); err != nil {
+				return Record{}, err
+			}
+			return next, nil
+		}
 		if current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch || expectedEpoch == maxEpoch {
 			return Record{}, ErrConflict
 		}
@@ -267,6 +290,11 @@ func (store *Store) ForceTakeoverTx(tx *bolt.Tx, playerUUID, sourceNode, targetN
 		next.TransferID = ""
 		next.TransferSourceEpoch = 0
 		next.TransferSent = false
+		next.SnapshotChecksum = ""
+		next.SnapshotSize = 0
+		if err := tx.Bucket(snapshotBucket).Delete([]byte(playerUUID)); err != nil {
+			return Record{}, err
+		}
 		if err := putRecordTx(tx, next); err != nil {
 			return Record{}, err
 		}

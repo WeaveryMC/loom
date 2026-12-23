@@ -117,6 +117,9 @@ func (s *Store) PrepareHandoff(caller, opID string, req HandoffRequest) (LedgerR
 			} else if err != ErrNotFound {
 				return err
 			}
+			if err := unresolvedHandoffForIdentityTx(tx, req.Kind, req.UUID); err != nil {
+				return err
+			}
 			source, target, err := s.handoffUnits(tx, req)
 			if err != nil {
 				return err
@@ -430,4 +433,17 @@ func entityExistsElsewhereTx(tx *bolt.Tx, unitID, entityID string) error {
 		return ErrConflict
 	}
 	return nil
+}
+
+func unresolvedHandoffForIdentityTx(tx *bolt.Tx, kind, uuid string) error {
+	return tx.Bucket(ledgerBucket).ForEach(func(_, v []byte) error {
+		var lr LedgerRecord
+		if err := jsonUnmarshal(v, &lr); err != nil {
+			return err
+		}
+		if lr.State == LedgerPrepared && lr.Kind == kind && lr.UUID == uuid {
+			return ErrConflict
+		}
+		return nil
+	})
 }

@@ -187,6 +187,11 @@ func TestW5TakeoverFacadeRegionLease(t *testing.T) {
 	if p3 := sessionOf(t, s, Player3); p3.OwnerNodeID != "node-a" || p3.SessionEpoch != 2 {
 		t.Fatalf("persisted takeover: %+v", p3)
 	}
+	u1, _ := s.GetUnit("U1")
+	u2, _ := s.GetUnit("U2")
+	if !containsMember(u1.Players, Player3) || containsMember(u2.Players, Player3) {
+		t.Fatalf("takeover membership not moved: u1=%v u2=%v", u1.Players, u2.Players)
+	}
 	// Non-leader/expired region lease is rejected and leaves ownership intact.
 	expired := lease
 	expired.ExpiresAt = time.Now().Add(-time.Second)
@@ -375,6 +380,10 @@ func TestT134SameOwnerCrossUnitHandoff(t *testing.T) {
 	if rec := sessionOf(t, s, Player1); rec.State != "ACTIVE" || rec.OwnerNodeID != "node-a" || rec.SessionEpoch != 2 {
 		t.Fatalf("same-owner fenced session: %+v", rec)
 	}
+	// T136-F1: a second different-op prepare for the same same-owner player must fail while the first is PREPARED.
+	if _, err := s.PrepareHandoff("node-a", "same-owner-p1-dup", req); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate same-owner prepare err=%v", err)
+	}
 	if l, err := s.CommitHandoff("node-a", "same-owner-p1", HandoffKindPlayer, Player1, 1); err != nil || l.State != LedgerCommitted {
 		t.Fatalf("same-owner commit: %+v %v", l, err)
 	}
@@ -440,7 +449,10 @@ func TestT134FacadeLifecycleOpenRejectedAuthorityClose(t *testing.T) {
 	}
 	// Authority Close is the only DB close point; a live facade must then return closed/not-ready, never panic.
 	live := svc.authority.PlayerSessions()
-	if err := svc.authority.Close(); err != nil {
+	if svc.Authority() == nil {
+		t.Fatal("facade Authority handle nil")
+	}
+	if err := svc.CloseAuthority(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := live.Query(context.Background(), "node-a", Player1); !errors.Is(err, ErrNotReady) && !errors.Is(err, session.ErrClosed) {
@@ -496,5 +508,57 @@ func TestT134ClaimFacadeAndAbsentPlayerData(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	u1, _ := s.GetUnit("U1")
+	u2, _ := s.GetUnit("U2")
+	if !containsMember(u1.Players, Player3) || containsMember(u2.Players, Player3) {
+		t.Fatalf("claim membership not moved: u1=%v u2=%v", u1.Players, u2.Players)
+	}
 	_ = c
+}
+
+func TestT136ForceActiveTombstoneClearsSnapshotMetadata(t *testing.T) {
+	s, c, _, _ := setupUnits(t)
+	svc := s.PlayerSessions()
+	ctx := context.Background()
+	tf := strings.Repeat("5", 32)
+	snap := bytes.Repeat([]byte{0x74}, 2048)
+	cs := checksumOf(snap)
+	for _, p := range []string{Player1, Player2} {
+		if _, err := svc.Begin(ctx, "node-a", p, 1, "node-b", tf); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Seal(ctx, "node-a", p, tf, 1, snap, cs); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := svc.PrepareJoinWithIntent(ctx, "node-b", p, tf, 2, cs, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.TargetReady(ctx, "node-b", p, tf, 2, cs); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Commit(ctx, "node-a", p, tf, 2, cs); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.JoinComplete(ctx, "node-b", p, tf, 2, cs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	boundary := strings.Repeat("8", 64)
+	if _, err := s.SealUnitBoundary("authority", "seal-boundary", "U1", 1, 10, boundary); err != nil {
+		t.Fatal(err)
+	}
+	c.Advance(36 * time.Second)
+	u, err := s.ForceTakeover("authority", "force-tombstone", "U1", "node-b", 1, 10, boundary, 10, boundary)
+	if err != nil {
+		t.Fatalf("force active tombstone: %v", err)
+	}
+	if u.Owner != "node-b" || u.OwnershipEpoch != 2 {
+		t.Fatalf("force tombstone unit: %+v", u)
+	}
+	for _, p := range []string{Player1, Player2} {
+		rec := sessionOf(t, s, p)
+		if rec.State != "ACTIVE" || rec.OwnerNodeID != "node-b" || rec.SessionEpoch != 3 || rec.TransferID != "" || rec.SnapshotChecksum != "" {
+			t.Fatalf("force tombstone session %s: %+v", p, rec)
+		}
+	}
 }

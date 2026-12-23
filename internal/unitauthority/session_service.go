@@ -50,6 +50,20 @@ func (svc *PlayerSessionService) Close() error {
 	return nil
 }
 
+// Authority returns the authority store that owns this unitized DB. Callers
+// that opened via OpenPlayerSessionService must close this handle (not the
+// facade) to release the DB.
+func (svc *PlayerSessionService) Authority() *Store { return svc.authority }
+
+// CloseAuthority explicitly closes the authority-owned DB; facade Close alone
+// is intentionally a no-op handle close.
+func (svc *PlayerSessionService) CloseAuthority() error {
+	if svc.authority == nil {
+		return nil
+	}
+	return svc.authority.Close()
+}
+
 func (svc *PlayerSessionService) isClosed() bool {
 	svc.mu.Lock()
 	defer svc.mu.Unlock()
@@ -137,6 +151,56 @@ func (s *Store) serviceUnitForCallTx(tx *bolt.Tx, node, player string, create, a
 
 func (svc *PlayerSessionService) run(ctx context.Context, writable bool, node, player string, fn func(context.Context) error) error {
 	return svc.runEx(ctx, writable, node, player, false, fn)
+}
+
+func (svc *PlayerSessionService) runMove(ctx context.Context, node, player string, fn func(context.Context) error) error {
+	s := svc.authority
+	if s == nil {
+		return ErrNotReady
+	}
+	if svc.isClosed() {
+		return session.ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.requireReady(); err != nil {
+		return err
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		target, err := s.serviceUnitForCallTx(tx, node, player, true, true)
+		if err != nil {
+			return err
+		}
+		if err := fn(session.WithTx(ctx, tx)); err != nil {
+			return err
+		}
+		return s.movePlayerMembershipTx(tx, target.UnitID, player)
+	})
+}
+
+func (s *Store) movePlayerMembershipTx(tx *bolt.Tx, targetUnitID, player string) error {
+	return tx.Bucket(unitsBucket).ForEach(func(k, v []byte) error {
+		var u Unit
+		if err := jsonUnmarshal(v, &u); err != nil {
+			return err
+		}
+		want := u.UnitID == targetUnitID
+		has := containsMember(u.Players, player)
+		if want && !has {
+			u.Players = addMember(u.Players, player)
+			u.AuthorityVersion++
+			return putUnit(tx, u)
+		}
+		if !want && has {
+			u.Players = removeMember(u.Players, player)
+			u.AuthorityVersion++
+			return putUnit(tx, u)
+		}
+		return nil
+	})
 }
 
 func (svc *PlayerSessionService) runEx(ctx context.Context, writable bool, node, player string, allowTarget bool, fn func(context.Context) error) error {
@@ -319,7 +383,7 @@ func (svc *PlayerSessionService) QueryPlayerData(ctx context.Context, nodeID, pl
 
 func (svc *PlayerSessionService) Takeover(ctx context.Context, nodeID, playerUUID string, expectedEpoch uint64, playerRegion region.ID, lease session.RegionLeasePrecondition) (session.Record, error) {
 	var out session.Record
-	err := svc.runEx(ctx, true, nodeID, playerUUID, true, func(txctx context.Context) error {
+	err := svc.runMove(ctx, nodeID, playerUUID, func(txctx context.Context) error {
 		var err error
 		out, err = svc.authority.session.Takeover(txctx, nodeID, playerUUID, expectedEpoch, playerRegion, lease)
 		return err
@@ -329,7 +393,7 @@ func (svc *PlayerSessionService) Takeover(ctx context.Context, nodeID, playerUUI
 
 func (svc *PlayerSessionService) Claim(ctx context.Context, nodeID, playerUUID string, playerRegion region.ID, lease session.RegionLeasePrecondition) (session.Record, error) {
 	var out session.Record
-	err := svc.runEx(ctx, true, nodeID, playerUUID, true, func(txctx context.Context) error {
+	err := svc.runMove(ctx, nodeID, playerUUID, func(txctx context.Context) error {
 		var err error
 		out, err = svc.authority.session.Claim(txctx, nodeID, playerUUID, playerRegion, lease)
 		return err
