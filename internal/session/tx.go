@@ -314,6 +314,8 @@ func (store *Store) ForceTakeoverTx(tx *bolt.Tx, playerUUID, sourceNode, targetN
 		next := current
 		next.State = Active
 		next.OwnerNodeID = targetNode
+		next.TransferSourceEpoch = current.SessionEpoch
+		next.SessionEpoch = current.SessionEpoch + 1
 		if err := putRecordTx(tx, next); err != nil {
 			return Record{}, err
 		}

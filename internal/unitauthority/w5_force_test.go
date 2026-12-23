@@ -69,7 +69,7 @@ func TestW5ForceTakeoverSealedTargetReadyCommittedMatrix(t *testing.T) {
 			}
 			for _, p := range []string{Player1, Player2} {
 				rec := sessionOf(t, s, p)
-				if rec.State != "ACTIVE" || rec.OwnerNodeID != "node-b" || rec.SessionEpoch != 2 || rec.SnapshotChecksum != cs {
+				if rec.State != "ACTIVE" || rec.OwnerNodeID != "node-b" || rec.SessionEpoch != 3 || rec.SnapshotChecksum != cs {
 					t.Fatalf("force session %s from %s: %+v", p, state, rec)
 				}
 			}
@@ -89,8 +89,14 @@ func TestW5ForceTakeoverSealedTargetReadyCommittedMatrix(t *testing.T) {
 			}
 			svc := s.PlayerSessions()
 			ctx := context.Background()
+			// T137-F1: force incremented session epoch to 3; the old target/session epoch 2 is fenced.
+			oldSnap := bytes.Repeat([]byte{0x75}, 64)
+			oldCS := checksumOf(oldSnap)
+			if _, err := svc.PutPlayerData(ctx, "node-b", Player1, 2, 0, oldSnap, oldCS, region.ID{World: "minecraft:overworld", X: 100, Z: 100}); !errors.Is(err, session.ErrPlayerDataFence) {
+				t.Fatalf("old target epoch write err=%v", err)
+			}
 			for _, p := range []string{Player1, Player2} {
-				if _, err := svc.JoinComplete(ctx, "node-b", p, tf, 2, cs); err != nil {
+				if _, err := svc.JoinComplete(ctx, "node-b", p, tf, 3, cs); err != nil {
 					t.Fatalf("join complete %s: %v", p, err)
 				}
 				if rec := sessionOf(t, s, p); rec.State != "ACTIVE" || rec.OwnerNodeID != "node-b" {
@@ -560,5 +566,139 @@ func TestT136ForceActiveTombstoneClearsSnapshotMetadata(t *testing.T) {
 		if rec.State != "ACTIVE" || rec.OwnerNodeID != "node-b" || rec.SessionEpoch != 3 || rec.TransferID != "" || rec.SnapshotChecksum != "" {
 			t.Fatalf("force tombstone session %s: %+v", p, rec)
 		}
+	}
+}
+
+func TestT137ForceRealUnitTransferStatesFailClosed(t *testing.T) {
+	for _, state := range []string{"SEALED", "TARGET_READY", "COMMITTED"} {
+		t.Run(state, func(t *testing.T) {
+			s, c, _ := openTest2(t)
+			tf := strings.Repeat("6", 32)
+			p := smallPayloads()
+			ctx := context.Background()
+			svc := s.PlayerSessions()
+			if _, err := s.PrepareUnitTransferWithPayloads("node-a", "prep", tf, "U1", "node-a", "node-b", 1, 5, "seal", p); err != nil {
+				t.Fatal(err)
+			}
+			if state == "TARGET_READY" || state == "COMMITTED" {
+				for i, pl := range []string{Player1, Player2} {
+					if _, _, _, err := svc.PrepareJoinWithIntent(ctx, "node-b", pl, tf, 2, p[i].Checksum, true); err != nil {
+						t.Fatalf("prepare join %s: %v", pl, err)
+					}
+					if _, err := svc.TargetReady(ctx, "node-b", pl, tf, 2, p[i].Checksum); err != nil {
+						t.Fatalf("target ready %s: %v", pl, err)
+					}
+				}
+			}
+			if state == "COMMITTED" {
+				for i, pl := range []string{Player1, Player2} {
+					if _, err := svc.Commit(ctx, "node-a", pl, tf, 2, p[i].Checksum); err != nil {
+						t.Fatalf("commit %s: %v", pl, err)
+					}
+				}
+			}
+			c.Advance(36 * time.Second)
+			if _, err := s.ForceTakeover("authority", "force-real-transfer", "U1", "node-b", 1, 5, "seal", 5, "seal"); !errors.Is(err, ErrUnresolvedHandoff) {
+				t.Fatalf("real transfer force from %s err=%v", state, err)
+			}
+			u, _ := s.GetUnit("U1")
+			if u.State != StateDraining || u.Owner != "node-a" || u.TransferID != tf {
+				t.Fatalf("unit mutated by rejected real-transfer force %s: %+v", state, u)
+			}
+			for _, pl := range []string{Player1, Player2} {
+				rec := sessionOf(t, s, pl)
+				want := state
+				if want == "SEALED" {
+					want = "SEALED"
+				}
+				if string(rec.State) != want {
+					t.Fatalf("session %s mutated by rejected real-transfer force from %s: %+v", pl, state, rec)
+				}
+			}
+			if tr, err := s.GetTransfer(tf); err != nil || tr.Phase != TransferPrepared {
+				t.Fatalf("transfer mutated: %+v %v", tr, err)
+			}
+		})
+	}
+}
+
+func TestT137AuthorityConcurrentForceCASNoDoubleEpoch(t *testing.T) {
+	s, c, _, _ := setupUnits(t)
+	boundary := strings.Repeat("9", 64)
+	if _, err := s.SealUnitBoundary("authority", "seal", "U1", 1, 10, boundary); err != nil {
+		t.Fatal(err)
+	}
+	c.Advance(36 * time.Second)
+	const workers = 6
+	results := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			_, err := s.ForceTakeover("authority", "same-op", "U1", "node-b", 1, 10, boundary, 10, boundary)
+			results <- err
+		}()
+	}
+	for i := 0; i < workers; i++ {
+		if err := <-results; err != nil {
+			t.Fatalf("same-op concurrent force: %v", err)
+		}
+	}
+	u, _ := s.GetUnit("U1")
+	if u.OwnershipEpoch != 2 || u.Owner != "node-b" {
+		t.Fatalf("same-op force unit: %+v", u)
+	}
+	for _, p := range []string{Player1, Player2} {
+		if rec := sessionOf(t, s, p); rec.SessionEpoch != 2 {
+			t.Fatalf("same-op force session %s: %+v", p, rec)
+		}
+	}
+	// Different ops racing on a fresh store: exactly one winner, no double epoch.
+	s2, c2, _, _ := setupUnits(t)
+	if _, err := s2.SealUnitBoundary("authority", "seal", "U1", 1, 10, boundary); err != nil {
+		t.Fatal(err)
+	}
+	c2.Advance(36 * time.Second)
+	errs := make(chan error, 2)
+	for _, op := range []string{"op-a", "op-b"} {
+		op := op
+		go func() {
+			_, err := s2.ForceTakeover("authority", op, "U1", "node-b", 1, 10, boundary, 10, boundary)
+			errs <- err
+		}()
+	}
+	ok := 0
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err == nil {
+			ok++
+		}
+	}
+	if ok != 1 {
+		t.Fatalf("different-op force winners=%d want 1", ok)
+	}
+	u2, _ := s2.GetUnit("U1")
+	if u2.OwnershipEpoch != 2 {
+		t.Fatalf("different-op force unit epoch: %+v", u2)
+	}
+	// Concurrent duplicate handoff prepares for the same player: one winner, one conflict.
+	s3, _, _, _ := setupUnits(t)
+	errH := make(chan error, 2)
+	req := handoffPlayerReq()
+	for _, op := range []string{"h-a", "h-b"} {
+		op := op
+		go func() { _, err := s3.PrepareHandoff("node-a", op, req); errH <- err }()
+	}
+	prepared := 0
+	conflicts := 0
+	for i := 0; i < 2; i++ {
+		err := <-errH
+		if err == nil {
+			prepared++
+		} else if errors.Is(err, ErrConflict) {
+			conflicts++
+		} else {
+			t.Fatalf("handoff race unexpected err=%v", err)
+		}
+	}
+	if prepared != 1 || conflicts != 1 {
+		t.Fatalf("handoff race prepared=%d conflicts=%d", prepared, conflicts)
 	}
 }
