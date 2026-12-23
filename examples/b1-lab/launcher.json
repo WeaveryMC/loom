@@ -1,0 +1,29 @@
+{
+  "state_dir": "/home/wuyi/b1-w8-lab/b1-lab",
+  "entry_world": "w8-lab",
+  "pr_a_world": "w8-lab",
+  "mapping_revision": 1,
+  "backends_revision": 1,
+  "control": { "listen": "127.0.0.1:18101" },
+  "authority": {
+    "listen": "127.0.0.1:18103",
+    "lease_ttl_ms": 30000,
+    "safety_margin_ms": 0,
+    "units": [
+      {"unit_id": "U1", "owner_node": "node-a", "players": ["P1"], "backends": {"node-a": "127.0.0.1:18201", "node-b": "127.0.0.1:18201"}},
+      {"unit_id": "U2", "owner_node": "node-b", "players": ["P2"], "backends": {"node-b": "127.0.0.1:18201", "node-a": "127.0.0.1:18201"}}
+    ]
+  },
+  "pra": {
+    "url": "http://127.0.0.1:18102/loom/v1/global-world-data-readiness",
+    "token_file": "/home/wuyi/b1-w8-lab/b1-lab/pra.token",
+    "expected_world": "w8-lab",
+    "expected_commit": "d4ee5402ba9d0e50773d5b4bacfa3c9c964aab6c",
+    "expected_node": "node-a"
+  },
+  "players": ["P1", "P2"],
+  "source_cidrs": ["127.0.0.0/8", "::1/128"],
+  "allowed_protocols": [777],
+  "whitelist_file": "/home/wuyi/b1-w8-lab/b4-acceptance/configs/whitelist.json",
+  "ip_allowlist_file": "/home/wuyi/b1-w8-lab/b4-acceptance/configs/ipallowlist-allow.json"
+}
