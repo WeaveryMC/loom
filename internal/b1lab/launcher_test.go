@@ -689,3 +689,38 @@ func TestLauncherTakeoverRestartStaticBackendMap(t *testing.T) {
 		t.Fatalf("old grant revalidate after restart: status=%d resp=%+v", status, oldGrantResp2)
 	}
 }
+
+// TestLauncherAdmissionAfterFiveSecondCacheWindow is the B4 blocker regression:
+// with a 5m W1 lease the launcher must still admit after the old 5s W2 cache
+// window, without any restart.
+func TestLauncherAdmissionAfterFiveSecondCacheWindow(t *testing.T) {
+	pra := fakePRAServer(t)
+	defer pra.Close()
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "b1lab")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(stateDir, "pra.token")
+	if err := os.WriteFile(tokenFile, []byte(testPRAToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := baseTestConfig(stateDir, pra.URL+praglobal.Path, tokenFile)
+	cfg.Authority.LeaseTTLMS = 300000 // 5m W1 lease, as in B4
+	loaded, err := writeAndLoadConfig(t, filepath.Join(base, "launcher.json"), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher, err := Start(loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = launcher.Close() }()
+	ready := launcher.Ready()
+	front := httpClientFor(t, ready.CAFile, ready.Fronts[0].CertFile, ready.Fronts[0].KeyFile)
+	time.Sleep(5500 * time.Millisecond)
+	resp := testAdmission(t, launcher, front, "P1")
+	if resp.Decision != "route" || resp.OwnerNode != "node-a" || resp.UnitID != "U1" {
+		t.Fatalf("admission after >5s valid lease: %+v", resp)
+	}
+}
