@@ -27,6 +27,13 @@ func (b *Bridge) opGlobalSave(ctx context.Context, req BridgeRequest) (any, erro
 }
 
 func (b *Bridge) opGlobalReadiness(ctx context.Context, req BridgeRequest) (any, error) {
+	if b.praClient != nil {
+		raw, _, err := b.praClient.Fetch(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return raw, nil
+	}
 	if b.opts.PRAStatusFile != "" {
 		raw, err := os.ReadFile(b.opts.PRAStatusFile)
 		if err != nil {
