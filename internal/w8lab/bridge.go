@@ -163,6 +163,12 @@ func (b *Bridge) emit(actor, event string, fields map[string]any) {
 	b.seq++
 	e := map[string]any{"seq": b.seq, "ts_ms": b.nowMs(), "run_id": b.opts.RunID, "scenario": b.opts.Scenario, "actor": actor, "event": event}
 	for k, v := range fields {
+		// The bridge-wide event envelope fields are reserved and must never be
+		// overwritten by per-unit/per-target raw data (e.g. a unit data seq).
+		switch k {
+		case "seq", "ts_ms", "run_id", "scenario", "actor", "event":
+			continue
+		}
 		e[k] = v
 	}
 	b.events = append(b.events, e)
