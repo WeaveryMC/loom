@@ -70,7 +70,9 @@ func authoritySessionError(err error) error {
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, unit.ErrNotFound):
 		return status.Error(codes.NotFound, err.Error())
-	case errors.Is(err, unit.ErrNotOwner), errors.Is(err, unit.ErrLeaseRevoked), errors.Is(err, unit.ErrLeaseExpired), errors.Is(err, unit.ErrLeaseHeld):
+	case errors.Is(err, unit.ErrNotOwner), errors.Is(err, unit.ErrLeaseRevoked), errors.Is(err, unit.ErrLeaseExpired):
+		return status.Error(codes.PermissionDenied, err.Error())
+	case errors.Is(err, unit.ErrLeaseHeld):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, unit.ErrOldEpoch), errors.Is(err, unit.ErrConflict), errors.Is(err, unit.ErrUnresolvedHandoff), errors.Is(err, unit.ErrRequiredBoundary), errors.Is(err, unit.ErrTargetNotJoined), errors.Is(err, unit.ErrTransferPhase):
 		return status.Error(codes.FailedPrecondition, err.Error())
@@ -279,6 +281,19 @@ func (service *AuthorityPlayerSession) GetPreviousPlayerData(ctx context.Context
 	return &playerv1.PlayerDataGetResponse{Record: playerDataProto(record), Snapshot: snapshot}, nil
 }
 
+// preflightPlayerData mirrors the legacy gRPC Takeover/Claim preflight: it
+// reads the committed player-data metadata (read-only, no snapshot) before the
+// region authorizer is consulted, so missing data, missing session state and
+// recorded-Region mismatches keep legacy gRPC code/detail precedence. The
+// unitized mutation itself still goes through Store.PlayerSessions() runMove;
+// this read never writes and never bypasses unit ownership for a mutation.
+func (service *AuthorityPlayerSession) preflightPlayerData(ctx context.Context, nodeID, playerUUID string) (session.PlayerDataQuery, error) {
+	if !service.authority.Ready() {
+		return session.PlayerDataQuery{}, unit.ErrNotReady
+	}
+	return service.authority.SessionStore().QueryPlayerData(ctx, nodeID, playerUUID)
+}
+
 // Takeover/Claim use the region authorizer for the Region lease precondition and
 // the unitized facade's runMove for unit ownership/membership.
 func (service *AuthorityPlayerSession) regionLeaseFor(ctx context.Context, nodeID, playerUUID string, playerRegion region.ID, use func(session.RegionLeasePrecondition) error) error {
@@ -307,9 +322,29 @@ func (service *AuthorityPlayerSession) Takeover(ctx context.Context, request *pl
 	if err != nil {
 		return nil, err
 	}
+	if service.authorizer == nil {
+		return nil, status.Error(codes.FailedPrecondition, "player-session takeover requires an authority-verified Region placement or lease")
+	}
 	playerRegion := region.ID{World: request.GetRegionWorld(), X: int(request.GetRegionX()), Z: int(request.GetRegionZ())}
 	if err := playerRegion.Validate(); err != nil {
 		return nil, status.Error(codes.InvalidArgument, "player-session takeover requires a valid Region")
+	}
+	query, err := service.preflightPlayerData(ctx, nodeID, request.GetPlayerUuid())
+	if err != nil {
+		if errors.Is(err, session.ErrNotFound) {
+			return nil, status.Error(codes.FailedPrecondition, "player-session takeover requires a published player-data snapshot with a recorded Region")
+		}
+		return nil, authoritySessionError(err)
+	}
+	if !query.HasSession {
+		return nil, status.Error(codes.FailedPrecondition, "player-session takeover requires an existing player session; use Claim when only player data exists")
+	}
+	record := query.Record
+	if record.RegionWorld == "" {
+		return nil, playerDataStatus(playerDataRegionFence(query, "region_missing", record.Version))
+	}
+	if record.RegionWorld != playerRegion.World || record.RegionX != playerRegion.X || record.RegionZ != playerRegion.Z {
+		return nil, playerDataStatus(playerDataRegionFence(query, "region_mismatch", record.Version))
 	}
 	var taken session.Record
 	var storeErr error
@@ -320,6 +355,9 @@ func (service *AuthorityPlayerSession) Takeover(ctx context.Context, request *pl
 	if storeErr != nil {
 		if errors.Is(storeErr, session.ErrNotFound) {
 			return nil, status.Error(codes.FailedPrecondition, "player-session takeover requires an existing player session; use Claim when only player data exists")
+		}
+		if errors.Is(storeErr, unit.ErrNotFound) {
+			return nil, status.Error(codes.FailedPrecondition, "player-session takeover requires an existing target unit")
 		}
 		return nil, authoritySessionError(storeErr)
 	}
@@ -334,9 +372,29 @@ func (service *AuthorityPlayerSession) Claim(ctx context.Context, request *playe
 	if err != nil {
 		return nil, err
 	}
+	if service.authorizer == nil {
+		return nil, status.Error(codes.FailedPrecondition, "player-session claim requires an authority-verified Region placement or lease")
+	}
 	playerRegion := region.ID{World: request.GetRegionWorld(), X: int(request.GetRegionX()), Z: int(request.GetRegionZ())}
 	if err := playerRegion.Validate(); err != nil {
 		return nil, status.Error(codes.InvalidArgument, "player-session claim requires a valid Region")
+	}
+	query, err := service.preflightPlayerData(ctx, nodeID, request.GetPlayerUuid())
+	if err != nil {
+		if errors.Is(err, session.ErrNotFound) {
+			return nil, status.Error(codes.FailedPrecondition, "player-session claim requires a published player-data snapshot with a recorded Region")
+		}
+		return nil, authoritySessionError(err)
+	}
+	if query.HasSession {
+		return nil, status.Error(codes.FailedPrecondition, "player-session claim requires a missing session record; use Takeover")
+	}
+	record := query.Record
+	if record.RegionWorld == "" {
+		return nil, playerDataStatus(playerDataRegionFence(query, "region_missing", record.Version))
+	}
+	if record.RegionWorld != playerRegion.World || record.RegionX != playerRegion.X || record.RegionZ != playerRegion.Z {
+		return nil, playerDataStatus(playerDataRegionFence(query, "region_mismatch", record.Version))
 	}
 	var claimed session.Record
 	var storeErr error
@@ -347,6 +405,9 @@ func (service *AuthorityPlayerSession) Claim(ctx context.Context, request *playe
 	if storeErr != nil {
 		if errors.Is(storeErr, session.ErrConflict) {
 			return nil, status.Error(codes.FailedPrecondition, "player-session claim requires a missing session record; use Takeover")
+		}
+		if errors.Is(storeErr, unit.ErrNotFound) {
+			return nil, status.Error(codes.FailedPrecondition, "player-session claim requires an existing target unit")
 		}
 		return nil, authoritySessionError(storeErr)
 	}
