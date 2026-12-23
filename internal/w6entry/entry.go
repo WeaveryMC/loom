@@ -51,13 +51,14 @@ func decision(kind DecisionKind, reason string, base EntryDecision) EntryDecisio
 	return base
 }
 
-// Resolve performs the full W6-G1 matrix. A non-route decision is accompanied
-// by a typed error where possible; no decision mutates authoritative state.
+// Resolve performs the full W6-G1 matrix for a caller presenting a lab/entry
+// token. A non-route decision is accompanied by a typed error where possible;
+// no decision mutates authoritative state.
 func (r *EntryRouter) Resolve(ctx context.Context, req EntryRequest) (EntryDecision, error) {
 	if ctx.Err() != nil {
 		return EntryDecision{Decision: DecisionRetry, Reason: "context"}, ctx.Err()
 	}
-	if r == nil || r.Auth == nil || r.Units == nil || r.Routes == nil || r.Sessions == nil || r.Global == nil || r.Modes == nil {
+	if r == nil || r.Auth == nil {
 		return decision(DecisionReject, "unavailable", EntryDecision{}), fmt.Errorf("%w: entry dependencies", ErrInvalidRequest)
 	}
 	if req.Token == "" || !req.Mode.valid() || !req.Intent.valid() {
@@ -66,6 +67,36 @@ func (r *EntryRouter) Resolve(ctx context.Context, req EntryRequest) (EntryDecis
 	principal, err := r.Auth.Authenticate(ctx, req.Token)
 	if err != nil || principal.PlayerID == "" || principal.WorldID == "" {
 		return decision(DecisionReject, "unauthenticated", EntryDecision{}), fmt.Errorf("%w: %v", ErrUnauthenticated, err)
+	}
+	return r.resolvePrincipal(ctx, principal, req)
+}
+
+// ResolvePrincipal is the B0-frozen B entry read-only call: the caller has
+// already authenticated the player identity at the trusted front (offline-mode
+// default, or separately approved online-mode) and passes the bound Principal
+// directly. It never trusts client-supplied player/world
+// fields and never mutates authority/session/ledger/SavedData state. It runs
+// the same W6 matrix as Resolve, including fresh W1/W2/W5, ModeGuard and PR A
+// global readiness.
+func (r *EntryRouter) ResolvePrincipal(ctx context.Context, principal Principal, req EntryRequest) (EntryDecision, error) {
+	if ctx.Err() != nil {
+		return EntryDecision{Decision: DecisionRetry, Reason: "context"}, ctx.Err()
+	}
+	if principal.PlayerID == "" || principal.WorldID == "" {
+		return decision(DecisionReject, "unauthenticated", EntryDecision{}), ErrUnauthenticated
+	}
+	if principal.Subject == "" {
+		principal.Subject = principal.PlayerID
+	}
+	return r.resolvePrincipal(ctx, principal, req)
+}
+
+func (r *EntryRouter) resolvePrincipal(ctx context.Context, principal Principal, req EntryRequest) (EntryDecision, error) {
+	if r == nil || r.Units == nil || r.Routes == nil || r.Sessions == nil || r.Global == nil || r.Modes == nil {
+		return decision(DecisionReject, "unavailable", EntryDecision{}), fmt.Errorf("%w: entry dependencies", ErrInvalidRequest)
+	}
+	if !req.Mode.valid() || !req.Intent.valid() {
+		return decision(DecisionReject, "invalid_request", EntryDecision{}), ErrInvalidRequest
 	}
 	base := EntryDecision{PlayerID: principal.PlayerID, WorldID: principal.WorldID}
 	if req.Mode == ModeLegacy {
@@ -152,6 +183,8 @@ func (r *EntryRouter) Resolve(ctx context.Context, req EntryRequest) (EntryDecis
 			return decision(DecisionRetry, "handoff_pending", base), ErrHandoffPending
 		}
 		base.SessionEpoch = rec.SessionEpoch
+		base.SessionState = string(rec.State)
+		base.SessionOwnerNode = rec.OwnerNodeID
 	}
 	if req.Hint != nil {
 		if r.Hints == nil {
