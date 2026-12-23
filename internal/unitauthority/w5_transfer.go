@@ -2,6 +2,8 @@ package unitauthority
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 
 	"github.com/WeaveryMC/loom/internal/session"
 	bolt "go.etcd.io/bbolt"
@@ -36,6 +38,10 @@ func (s *Store) PrepareUnitTransferWithPayloads(caller, opID, transferID, unitID
 		if _, dup := payloadByUUID[p.UUID]; dup {
 			return Transfer{}, ErrInvalid
 		}
+		sum := sha256.Sum256(p.Snapshot)
+		if hex.EncodeToString(sum[:]) != p.Checksum {
+			return Transfer{}, ErrInvalid
+		}
 		payloadByUUID[p.UUID] = p
 	}
 	var out Transfer
@@ -52,6 +58,12 @@ func (s *Store) PrepareUnitTransferWithPayloads(caller, opID, transferID, unitID
 			}
 			if u.State != StateActive || u.Owner != source || u.OwnershipEpoch != expectedEpoch {
 				return ErrNotOwner
+			}
+			if caller != source {
+				return ErrNotOwner
+			}
+			if _, _, err := s.validateLeaseTx(tx, u.LeaseID, source); err != nil {
+				return err
 			}
 			if u.TransferID != "" {
 				return ErrConflict
