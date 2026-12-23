@@ -840,6 +840,9 @@ func (store *Store) Seal(ctx context.Context, nodeID, playerUUID, transferID str
 		len(snapshot) == 0 || len(snapshot) > MaxSnapshotBytes {
 		return Record{}, ErrInvalidRequest
 	}
+	if err := ValidatePlayerFilesSnapshot(snapshot); err != nil {
+		return Record{}, err
+	}
 	sum := sha256.Sum256(snapshot)
 	if hex.EncodeToString(sum[:]) != checksum {
 		return Record{}, ErrInvalidRequest
