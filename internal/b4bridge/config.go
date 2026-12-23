@@ -104,6 +104,74 @@ func validateControlURL(value string) error {
 	return validateLoopbackAddress(u.Host, "control_url")
 }
 
+func allowedRoots() []string {
+	roots := []string{"/home/wuyi/b1-w8-lab", os.TempDir()}
+	out := make([]string, 0, len(roots))
+	for _, root := range roots {
+		real, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			real = root
+		}
+		out = append(out, filepath.Clean(real))
+	}
+	return out
+}
+
+func pathUnderRoots(path string, roots []string) bool {
+	for _, root := range roots {
+		if path == root || strings.HasPrefix(path, root+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveExistingPath(abs string) (string, error) {
+	cur := filepath.Clean(abs)
+	var suffix []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			real, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", err
+			}
+			for i := len(suffix) - 1; i >= 0; i-- {
+				real = filepath.Join(real, suffix[i])
+			}
+			return filepath.Clean(real), nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("no existing parent for %q", abs)
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// resolveLabPath resolves relative paths against the config directory, follows
+// existing symlink components, and requires the final path to stay under the
+// lab root or OS temp. All bridge config file paths (read or write) use it.
+func resolveLabPath(base, value, label string) (string, error) {
+	if value == "" {
+		return "", fmt.Errorf("b4bridge: %s path required", label)
+	}
+	abs := value
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(base, abs)
+	}
+	resolved, err := resolveExistingPath(abs)
+	if err != nil {
+		return "", fmt.Errorf("b4bridge: %s: %w", label, err)
+	}
+	if !pathUnderRoots(resolved, allowedRoots()) {
+		return "", fmt.Errorf("b4bridge: %s outside approved lab/temp roots: %q (resolved %q)", label, value, resolved)
+	}
+	return resolved, nil
+}
+
 // LoadConfig reads a strict lab-only bridge config. All relative paths resolve
 // against the config file directory.
 func LoadConfig(path string) (*Config, error) {
@@ -138,8 +206,26 @@ func LoadConfig(path string) (*Config, error) {
 	if err := validateControlURL(cfg.ControlURL); err != nil {
 		return nil, err
 	}
-	for _, ptr := range []*string{&cfg.CAFile, &cfg.ServerCert, &cfg.ServerKey, &cfg.BridgeCertFile, &cfg.BridgeKeyFile, &cfg.TrustFile, &cfg.IdentityFile, &cfg.ReplayStore, &cfg.AuditFile, &cfg.ReadyFile} {
-		*ptr = resolvePath(base, *ptr)
+	for _, item := range []struct {
+		ptr   *string
+		label string
+	}{
+		{&cfg.CAFile, "ca_file"}, {&cfg.ServerCert, "server_cert"}, {&cfg.ServerKey, "server_key"},
+		{&cfg.BridgeCertFile, "bridge_cert_file"}, {&cfg.BridgeKeyFile, "bridge_key_file"},
+		{&cfg.TrustFile, "trust_file"}, {&cfg.IdentityFile, "identity_file"}, {&cfg.ReplayStore, "replay_store"},
+		{&cfg.AuditFile, "audit_file"}, {&cfg.ReadyFile, "ready_file"},
+	} {
+		if *item.ptr == "" {
+			if item.label == "audit_file" || item.label == "ready_file" {
+				continue
+			}
+			return nil, fmt.Errorf("b4bridge: %s required", item.label)
+		}
+		resolved, err := resolveLabPath(base, *item.ptr, item.label)
+		if err != nil {
+			return nil, err
+		}
+		*item.ptr = resolved
 	}
 	if cfg.CAFile == "" || cfg.ServerCert == "" || cfg.ServerKey == "" || cfg.BridgeCertFile == "" || cfg.BridgeKeyFile == "" || cfg.TrustFile == "" || cfg.IdentityFile == "" || cfg.ReplayStore == "" {
 		return nil, errors.New("b4bridge: ca/server/bridge cert+key, trust_file, identity_file and replay_store are required")
@@ -172,6 +258,7 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, errors.New("b4bridge: fronts and nodes required")
 	}
 	seenFronts := map[string]struct{}{}
+	seenFrontFingerprints := map[string]struct{}{}
 	for i := range cfg.Fronts {
 		front := &cfg.Fronts[i]
 		if !bentry.ValidControlID(front.ID) || front.CertFile == "" {
@@ -181,12 +268,23 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("b4bridge: duplicate front id %s", front.ID)
 		}
 		seenFronts[front.ID] = struct{}{}
-		front.CertFile = resolvePath(base, front.CertFile)
-		if _, err := certFingerprintFile(front.CertFile); err != nil {
+		resolved, err := resolveLabPath(base, front.CertFile, "fronts.cert_file")
+		if err != nil {
+			return nil, err
+		}
+		front.CertFile = resolved
+		fp, err := certFingerprintFile(front.CertFile)
+		if err != nil {
 			return nil, fmt.Errorf("b4bridge: front %s cert: %w", front.ID, err)
 		}
+		if _, dup := seenFrontFingerprints[fp]; dup {
+			return nil, fmt.Errorf("b4bridge: duplicate front certificate fingerprint for %s", front.ID)
+		}
+		seenFrontFingerprints[fp] = struct{}{}
 	}
 	seenNodes := map[string]struct{}{}
+	seenNodePeers := map[string]struct{}{}
+	seenNodeListen := map[string]struct{}{}
 	for i := range cfg.Nodes {
 		node := &cfg.Nodes[i]
 		if !bentry.ValidControlID(node.NodeID) || node.PeerID == "" || node.ListenAddress == "" || node.CertFile == "" || node.KeyFile == "" {
@@ -199,6 +297,10 @@ func LoadConfig(path string) (*Config, error) {
 		if _, err := peer.Decode(node.PeerID); err != nil {
 			return nil, fmt.Errorf("b4bridge: node %s peer_id: %w", node.NodeID, err)
 		}
+		if _, dup := seenNodePeers[node.PeerID]; dup {
+			return nil, fmt.Errorf("b4bridge: duplicate node peer_id for %s", node.NodeID)
+		}
+		seenNodePeers[node.PeerID] = struct{}{}
 		listenBase := node.ListenAddress
 		if before, after, found := strings.Cut(listenBase, "/p2p/"); found {
 			if after != node.PeerID {
@@ -209,8 +311,20 @@ func LoadConfig(path string) (*Config, error) {
 		if err := gametunnel.ValidateB4ListenAddress(listenBase); err != nil {
 			return nil, fmt.Errorf("b4bridge: node %s listen_address: %w", node.NodeID, err)
 		}
-		node.CertFile = resolvePath(base, node.CertFile)
-		node.KeyFile = resolvePath(base, node.KeyFile)
+		if _, dup := seenNodeListen[strings.TrimRight(listenBase, "/")]; dup {
+			return nil, fmt.Errorf("b4bridge: duplicate node listen_address for %s", node.NodeID)
+		}
+		seenNodeListen[strings.TrimRight(listenBase, "/")] = struct{}{}
+		resolvedCert, err := resolveLabPath(base, node.CertFile, "nodes.cert_file")
+		if err != nil {
+			return nil, err
+		}
+		resolvedKey, err := resolveLabPath(base, node.KeyFile, "nodes.key_file")
+		if err != nil {
+			return nil, err
+		}
+		node.CertFile = resolvedCert
+		node.KeyFile = resolvedKey
 		if err := validateKeyPair(node.CertFile, node.KeyFile); err != nil {
 			return nil, fmt.Errorf("b4bridge: node %s: %w", node.NodeID, err)
 		}

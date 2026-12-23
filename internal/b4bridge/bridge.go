@@ -178,7 +178,7 @@ func newRevalidateClient(controlURL, caFile, certFile, keyFile string, timeout t
 	}
 	cfg := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: pool, Certificates: []tls.Certificate{cert}, NextProtos: []string{"h2"}}
 	tr := &http.Transport{TLSClientConfig: cfg, ForceAttemptHTTP2: true, Proxy: nil}
-	return &controlClient{endpoint: strings.TrimRight(controlURL, "/") + "/v1/entry/revalidate", client: &http.Client{Transport: tr, Timeout: timeout}}, nil
+	return &controlClient{endpoint: strings.TrimRight(controlURL, "/") + "/v1/entry/revalidate", client: &http.Client{Transport: tr, Timeout: timeout, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
 func (c *controlClient) Revalidate(ctx context.Context, req bentry.RevalidateRequest) (bentry.RevalidateResponse, error) {
@@ -349,12 +349,7 @@ func Start(cfg *Config) (*Bridge, error) {
 	b.ready = ReadyInfo{Status: "ready", APIURL: "https://" + rawListener.Addr().String(), BridgeID: cfg.BridgeID, PeerID: b.peerID, Fronts: frontIDs, NodeIDs: nodeIDs, NodeAddresses: nodeAddrs, EndpointTTLMS: cfg.EndpointTTLMS, ReplayStore: cfg.ReplayStore, TrustFile: cfg.TrustFile, AuditFile: cfg.AuditFile}
 	if cfg.ReadyFile != "" {
 		raw, _ := json.MarshalIndent(b.ready, "", "  ")
-		if err := os.MkdirAll(filepath.Dir(cfg.ReadyFile), 0o700); err != nil {
-			_ = audit.Close()
-			_ = rawListener.Close()
-			return nil, err
-		}
-		if err := os.WriteFile(cfg.ReadyFile, raw, 0o600); err != nil {
+		if err := writeAtomic0600(cfg.ReadyFile, raw); err != nil {
 			_ = audit.Close()
 			_ = rawListener.Close()
 			return nil, err
@@ -408,6 +403,61 @@ func (b *Bridge) Close() error {
 		b.closeErr = errors.Join(errs...)
 	})
 	return b.closeErr
+}
+
+func writeAtomic0600(path string, data []byte) error {
+	if path == "" {
+		return errors.New("b4bridge: empty atomic write path")
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("b4bridge: %s must be regular non-symlink", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, "."+filepath.Base(path)+".tmp-"+hex.EncodeToString(suffix[:]))
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 func controlError(w http.ResponseWriter, status int, reason string) {
@@ -501,6 +551,57 @@ func anchorConsistent(granted, fresh bentry.GlobalAnchor) bool {
 	return fresh.OwnerNode == granted.OwnerNode && fresh.OwnerEpoch == granted.OwnerEpoch && fresh.LeaseTerm == granted.LeaseTerm && fresh.LeaseExpiresAtMs >= granted.LeaseExpiresAtMs
 }
 
+func praFresh(observedAtMs, lastSuccessMs, nowMs int64) bool {
+	skew := bentry.MaxClockSkew.Milliseconds()
+	return observedAtMs > 0 && lastSuccessMs > 0 && observedAtMs <= nowMs+skew && lastSuccessMs <= nowMs+skew && nowMs-lastSuccessMs <= bentry.MaxLastSuccessAge.Milliseconds()
+}
+
+func validBridgeGrant(grant bentry.GrantPayload, nowMs int64) bool {
+	if grant.IssuedAtMs <= 0 || grant.ExpiresAtMs <= grant.IssuedAtMs || grant.ExpiresAtMs-grant.IssuedAtMs > bentry.MaxGrantTTL.Milliseconds() {
+		return false
+	}
+	if grant.ExpiresAtMs <= nowMs || grant.GlobalAnchor.LeaseExpiresAtMs <= nowMs || grant.ExpiresAtMs > grant.GlobalAnchor.LeaseExpiresAtMs {
+		return false
+	}
+	if grant.IssuedAtMs > nowMs+bentry.MaxClockSkew.Milliseconds() {
+		return false
+	}
+	return true
+}
+
+func validBridgeRoute(grant bentry.GrantPayload, rv bentry.RouteViewPayload, nowMs int64) bool {
+	routeExpires := rv.ObservedAtMs + rv.TTLMs
+	if !rv.NodeReady || !rv.PRAReady || rv.Mode != bentry.ModeUnitized || rv.EntryWorld != grant.EntryWorld || rv.PRAWorld != grant.PRAWorld || rv.MappingRevision != grant.MappingRevision || rv.ControlEpoch != grant.ControlEpoch || rv.UnitID != grant.UnitID || rv.OwnershipEpoch != grant.OwnershipEpoch || rv.AuthorityVersion != grant.AuthorityVersion || rv.RouteVersion != grant.RouteVersion || rv.SessionEpoch != grant.SessionEpoch || rv.BackendServer != grant.BackendServer || !anchorConsistent(grant.GlobalAnchor, rv.GlobalAnchor) || rv.PlayerUUID != grant.PlayerUUID || rv.Revision <= grant.Revision || rv.TTLMs <= 0 || routeExpires <= nowMs {
+		return false
+	}
+	if !praFresh(rv.PRAObservedAtMs, rv.PRALastSuccessMs, nowMs) {
+		return false
+	}
+	if rv.SessionState != "ACTIVE" || rv.SessionOwnerNode != rv.OwnerNode {
+		return false
+	}
+	return true
+}
+
+func validBridgeGate(grant bentry.GrantPayload, rv bentry.RouteViewPayload, ng bentry.NodeGatePayload, nowMs int64) bool {
+	if ng.NodeID != grant.OwnerNode || ng.BridgeID == "" || ng.ConnectionID == "" || ng.GrantID != grant.GrantID || ng.GrantNonceHash != bentry.GrantNonceHash(grant.Nonce) || ng.PlayerUUID != grant.PlayerUUID || ng.Mode != bentry.ModeUnitized || ng.EntryWorld != grant.EntryWorld || ng.PRAWorld != grant.PRAWorld || ng.MappingRevision != grant.MappingRevision || ng.ControlEpoch != grant.ControlEpoch || ng.OwnershipEpoch != grant.OwnershipEpoch || ng.AuthorityVersion != grant.AuthorityVersion || ng.RouteVersion != grant.RouteVersion || ng.SessionEpoch != grant.SessionEpoch || ng.BackendServer != grant.BackendServer || ng.OwnerNode != grant.OwnerNode || ng.UnitID != grant.UnitID || !anchorConsistent(grant.GlobalAnchor, ng.GlobalAnchor) || !ng.NodeReady || !ng.PRAReady {
+		return false
+	}
+	if ng.Revision <= grant.Revision || ng.Revision == 0 || ng.GateID == "" {
+		return false
+	}
+	if ng.SessionState != "ACTIVE" || ng.SessionOwnerNode != ng.OwnerNode || ng.SessionOwnerNode != rv.SessionOwnerNode {
+		return false
+	}
+	if ng.IssuedAtMs > nowMs+bentry.MaxClockSkew.Milliseconds() || ng.ExpiresAtMs <= nowMs || ng.ExpiresAtMs > grant.ExpiresAtMs || ng.GlobalAnchor.LeaseExpiresAtMs <= nowMs {
+		return false
+	}
+	if !praFresh(ng.PRAObservedAtMs, ng.PRALastSuccessMs, nowMs) {
+		return false
+	}
+	return true
+}
+
 func (b *Bridge) register(ctx context.Context, frontID string, req registerRequest) registerResponse {
 	now := time.Now().UTC()
 	nowMs := now.UnixMilli()
@@ -515,7 +616,7 @@ func (b *Bridge) register(ctx context.Context, frontID string, req registerReque
 	if grant.ExpiresAtMs <= nowMs || grant.GlobalAnchor.LeaseExpiresAtMs <= nowMs {
 		return b.fail(frontID, req, "grant_expired")
 	}
-	if grant.IssuedAtMs > nowMs+5000 {
+	if !validBridgeGrant(grant, nowMs) {
 		return b.fail(frontID, req, "grant_mismatch")
 	}
 	if grant.Mode != bentry.ModeUnitized || grant.EntryWorld != b.cfg.EntryWorld || grant.PRAWorld != b.cfg.PRAWorld || grant.BackendServer != b.cfg.Listen || grant.IngressEndpointID != frontID || grant.PlayerUUID != req.PlayerUUID || grant.SessionEpoch != req.SessionEpoch || grant.OwnerNode != req.NodeID {
@@ -532,7 +633,7 @@ func (b *Bridge) register(ctx context.Context, frontID string, req registerReque
 	revalCtx, cancel := context.WithTimeout(ctx, time.Duration(b.cfg.RevalidateTimeoutMS)*time.Millisecond)
 	revalResp, err := b.revalidate.Revalidate(revalCtx, bentry.RevalidateRequest{RequestID: req.RequestID, BridgeID: b.cfg.BridgeID, Grant: req.Grant, NodeID: req.NodeID, ConnectionID: connectionID, ObservedAtMs: observedAt})
 	cancel()
-	if err != nil || !revalResp.OK || revalResp.RouteView == nil || revalResp.ExpiresAtMs <= nowMs {
+	if err != nil || !revalResp.OK || revalResp.RouteView == nil || revalResp.RequestID != req.RequestID || revalResp.ExpiresAtMs <= nowMs {
 		return b.fail(frontID, req, "revalidate_failed")
 	}
 	rvRaw, err := b.verifier.VerifyEnvelope(*revalResp.RouteView, bentry.SchemaRouteView, bentry.DomainRouteView)
@@ -544,13 +645,13 @@ func (b *Bridge) register(ctx context.Context, frontID string, req registerReque
 		return b.fail(frontID, req, "route_mismatch")
 	}
 	routeExpires := rv.ObservedAtMs + rv.TTLMs
-	if !rv.NodeReady || !rv.PRAReady || rv.Mode != bentry.ModeUnitized || rv.EntryWorld != grant.EntryWorld || rv.PRAWorld != grant.PRAWorld || rv.MappingRevision != grant.MappingRevision || rv.ControlEpoch != grant.ControlEpoch || rv.OwnerNode != req.NodeID || rv.UnitID != grant.UnitID || rv.OwnershipEpoch != grant.OwnershipEpoch || rv.AuthorityVersion != grant.AuthorityVersion || rv.RouteVersion != grant.RouteVersion || rv.SessionEpoch != grant.SessionEpoch || rv.BackendServer != grant.BackendServer || !anchorConsistent(grant.GlobalAnchor, rv.GlobalAnchor) || rv.PlayerUUID != grant.PlayerUUID || rv.Revision <= grant.Revision || rv.TTLMs <= 0 || routeExpires <= nowMs || (rv.SessionEpoch != 0 && rv.SessionOwnerNode != rv.OwnerNode) {
+	if rv.OwnerNode != req.NodeID || !validBridgeRoute(grant, rv, nowMs) {
 		return b.fail(frontID, req, "route_mismatch")
 	}
 	gateCtx, cancel := context.WithTimeout(ctx, time.Duration(b.cfg.NodeGateTimeoutMS)*time.Millisecond)
 	gateResp, err := b.gates[req.NodeID].NodeGate(gateCtx, bentry.NodeGateRequest{RequestID: req.RequestID, NodeID: req.NodeID, BridgeID: b.cfg.BridgeID, ConnectionID: connectionID, TunnelProtocol: bentry.TunnelProtocolB, Grant: req.Grant, ObservedAtMs: observedAt})
 	cancel()
-	if err != nil || !gateResp.OK || gateResp.NodeGate == nil || gateResp.ExpiresAtMs <= nowMs {
+	if err != nil || !gateResp.OK || gateResp.NodeGate == nil || gateResp.RequestID != req.RequestID || gateResp.ExpiresAtMs <= nowMs {
 		return b.fail(frontID, req, "node_gate_failed")
 	}
 	ngRaw, err := b.verifier.VerifyEnvelope(*gateResp.NodeGate, bentry.SchemaNodeGate, bentry.DomainNodeGate)
@@ -561,7 +662,21 @@ func (b *Bridge) register(ctx context.Context, frontID string, req registerReque
 	if err := bentry.DecodeStrictJSON(ngRaw, &ng); err != nil {
 		return b.fail(frontID, req, "node_gate_failed")
 	}
-	if ng.NodeID != req.NodeID || ng.BridgeID != b.cfg.BridgeID || ng.ConnectionID != connectionID || ng.GrantID != grant.GrantID || ng.GrantNonceHash != bentry.GrantNonceHash(grant.Nonce) || ng.PlayerUUID != grant.PlayerUUID || ng.Mode != bentry.ModeUnitized || ng.EntryWorld != grant.EntryWorld || ng.PRAWorld != grant.PRAWorld || ng.MappingRevision != grant.MappingRevision || ng.ControlEpoch != grant.ControlEpoch || ng.OwnershipEpoch != grant.OwnershipEpoch || ng.AuthorityVersion != grant.AuthorityVersion || ng.RouteVersion != grant.RouteVersion || ng.SessionEpoch != grant.SessionEpoch || ng.BackendServer != grant.BackendServer || ng.OwnerNode != req.NodeID || ng.UnitID != grant.UnitID || !anchorConsistent(grant.GlobalAnchor, ng.GlobalAnchor) || !ng.NodeReady || !ng.PRAReady || ng.IssuedAtMs > nowMs+5000 || ng.ExpiresAtMs <= nowMs || ng.ExpiresAtMs > grant.ExpiresAtMs || ng.GlobalAnchor.LeaseExpiresAtMs <= nowMs || (ng.SessionEpoch != 0 && ng.SessionOwnerNode != ng.OwnerNode) {
+	if ng.NodeID != req.NodeID || ng.BridgeID != b.cfg.BridgeID || ng.ConnectionID != connectionID || !validBridgeGate(grant, rv, ng, nowMs) {
+		return b.fail(frontID, req, "node_gate_failed")
+	}
+	// Re-read the clock after up to 2s+3s of control calls. The endpoint,
+	// replay retention, and all expiry checks use this fresh time; a grant that
+	// expired during the control calls is never handed an endpoint.
+	freshNow := time.Now().UTC()
+	freshMs := freshNow.UnixMilli()
+	if freshMs >= grant.ExpiresAtMs || freshMs >= routeExpires || freshMs >= ng.ExpiresAtMs {
+		return b.fail(frontID, req, "grant_expired")
+	}
+	if !validBridgeGrant(grant, freshMs) || !validBridgeRoute(grant, rv, freshMs) {
+		return b.fail(frontID, req, "grant_expired")
+	}
+	if !validBridgeGate(grant, rv, ng, freshMs) || freshMs >= ng.ExpiresAtMs {
 		return b.fail(frontID, req, "node_gate_failed")
 	}
 	// Durable one-time consume happens only after Revalidate + NodeGate succeeded.
@@ -570,13 +685,13 @@ func (b *Bridge) register(ctx context.Context, frontID string, req registerReque
 		consumeUntil = routeExpires + 30_000
 	}
 	keys := []string{"grant:" + grant.GrantID, "nonce:" + grant.Nonce, "bridge-connection:" + connectionID}
-	if err := b.replay.Consume(keys, consumeUntil, now); err != nil {
+	if err := b.replay.Consume(keys, consumeUntil, freshNow); err != nil {
 		if errors.Is(err, gametunnel.ErrB4Replay) {
 			return b.fail(frontID, req, "grant_replay")
 		}
 		return b.fail(frontID, req, "replay_store_unavailable")
 	}
-	ttl := endpointTTL(b.cfg, now, grant.ExpiresAtMs, routeExpires, ng.ExpiresAtMs)
+	ttl := endpointTTL(b.cfg, freshNow, grant.ExpiresAtMs, routeExpires, ng.ExpiresAtMs)
 	if ttl <= 0 {
 		return b.fail(frontID, req, "grant_expired")
 	}
@@ -585,8 +700,13 @@ func (b *Bridge) register(ctx context.Context, frontID string, req registerReque
 		return b.fail(frontID, req, "endpoint_unavailable")
 	}
 	endpoint := endpointListener.Addr().String()
-	expiresAt := now.Add(ttl).UnixMilli()
-	ticket := &endpointTicket{frontID: frontID, nodeID: req.NodeID, bridgeID: b.cfg.BridgeID, connectionID: connectionID, unitID: rv.UnitID, ownerNode: rv.OwnerNode, grantID: grant.GrantID, grantEnvelope: req.Grant, grant: grant, rv: rv, ng: ng, deadline: time.Now().Add(ttl)}
+	deadline := time.Now().UTC().Add(ttl)
+	if deadline.UnixMilli() <= time.Now().UTC().UnixMilli() {
+		_ = endpointListener.Close()
+		return b.fail(frontID, req, "grant_expired")
+	}
+	expiresAt := deadline.UnixMilli()
+	ticket := &endpointTicket{frontID: frontID, nodeID: req.NodeID, bridgeID: b.cfg.BridgeID, connectionID: connectionID, unitID: rv.UnitID, ownerNode: rv.OwnerNode, grantID: grant.GrantID, grantEnvelope: req.Grant, grant: grant, rv: rv, ng: ng, deadline: deadline}
 	b.pendingMu.Lock()
 	b.pending[connectionID] = endpointListener
 	b.pendingMu.Unlock()

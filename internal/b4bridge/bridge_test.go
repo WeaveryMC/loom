@@ -336,3 +336,93 @@ func TestBridgeFullLabPath(t *testing.T) {
 		t.Fatalf("rogue front status=%d body=%+v (want 403)", status, rogueResp)
 	}
 }
+func TestBridgeIndependentGrantRouteGateValidators(t *testing.T) {
+	now := time.Now().UTC()
+	nowMs := now.UnixMilli()
+	hex32 := strings.Repeat("a", 32)
+	grant := bentry.GrantPayload{GrantID: hex32, PlayerUUID: "99f7b67d-ff4a-3921-ab18-55d7abaafc82", EntryWorld: "w8-lab", PRAWorld: "w8-lab", MappingRevision: 1, Mode: bentry.ModeUnitized, OwnerNode: "node-a", UnitID: "U1", BackendServer: "127.0.0.1:18201", OwnershipEpoch: 1, AuthorityVersion: 1, RouteVersion: 1, SessionEpoch: 1, IngressEndpointID: "front-1", Nonce: hex32, ControlEpoch: hex32, Revision: 1, GlobalAnchor: bentry.GlobalAnchor{OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, LeaseExpiresAtMs: nowMs + 60000}, IssuedAtMs: nowMs - 1000, ExpiresAtMs: nowMs + 4000}
+	rv := bentry.RouteViewPayload{PlayerUUID: grant.PlayerUUID, EntryWorld: grant.EntryWorld, PRAWorld: grant.PRAWorld, MappingRevision: 1, Mode: bentry.ModeUnitized, ControlEpoch: grant.ControlEpoch, Revision: 2, ObservedAtMs: nowMs, TTLMs: 2000, OwnerNode: "node-a", UnitID: "U1", OwnershipEpoch: 1, AuthorityVersion: 1, RouteVersion: 1, SessionEpoch: 1, SessionState: "ACTIVE", SessionOwnerNode: "node-a", NodeReady: true, PRAReady: true, PRAObservedAtMs: nowMs - 500, PRALastSuccessMs: nowMs - 500, BackendServer: grant.BackendServer, GlobalAnchor: grant.GlobalAnchor}
+	ng := bentry.NodeGatePayload{GateID: hex32, NodeID: "node-a", BridgeID: "bridge-1", ConnectionID: hex32, GrantID: grant.GrantID, GrantNonceHash: bentry.GrantNonceHash(grant.Nonce), PlayerUUID: grant.PlayerUUID, EntryWorld: grant.EntryWorld, PRAWorld: grant.PRAWorld, MappingRevision: 1, Mode: bentry.ModeUnitized, ControlEpoch: grant.ControlEpoch, Revision: 3, ObservedAtMs: nowMs, OwnerNode: "node-a", UnitID: "U1", OwnershipEpoch: 1, AuthorityVersion: 1, RouteVersion: 1, SessionEpoch: 1, SessionState: "ACTIVE", SessionOwnerNode: "node-a", GlobalAnchor: grant.GlobalAnchor, NodeReady: true, PRAReady: true, PRAObservedAtMs: nowMs - 500, PRALastSuccessMs: nowMs - 500, BackendServer: grant.BackendServer, IssuedAtMs: nowMs, ExpiresAtMs: nowMs + 3000}
+	if !validBridgeGrant(grant, nowMs) || !validBridgeRoute(grant, rv, nowMs) || !validBridgeGate(grant, rv, ng, nowMs) {
+		t.Fatal("valid baseline payloads rejected")
+	}
+	bad := ng
+	bad.SessionState = "NONE"
+	if validBridgeGate(grant, rv, bad, nowMs) {
+		t.Fatal("inactive session accepted")
+	}
+	bad = ng
+	bad.Revision = grant.Revision
+	if validBridgeGate(grant, rv, bad, nowMs) {
+		t.Fatal("stale gate revision accepted")
+	}
+	bad = ng
+	bad.PRALastSuccessMs = nowMs - bentry.MaxLastSuccessAge.Milliseconds() - 1
+	if validBridgeGate(grant, rv, bad, nowMs) {
+		t.Fatal("stale PRA last_success accepted")
+	}
+	bad = ng
+	bad.PRAObservedAtMs = nowMs + bentry.MaxClockSkew.Milliseconds() + 1
+	if validBridgeGate(grant, rv, bad, nowMs) {
+		t.Fatal("future PRA observed accepted")
+	}
+	bad = ng
+	bad.SessionOwnerNode = "node-x"
+	if validBridgeGate(grant, rv, bad, nowMs) {
+		t.Fatal("wrong session owner accepted")
+	}
+	badRV := rv
+	badRV.PRALastSuccessMs = nowMs - bentry.MaxLastSuccessAge.Milliseconds() - 1
+	if validBridgeRoute(grant, badRV, nowMs) {
+		t.Fatal("stale route PRA accepted")
+	}
+	badRV = rv
+	badRV.SessionState = "NONE"
+	if validBridgeRoute(grant, badRV, nowMs) {
+		t.Fatal("inactive route session accepted")
+	}
+	badGrant := grant
+	badGrant.ExpiresAtMs = badGrant.IssuedAtMs + bentry.MaxGrantTTL.Milliseconds() + 1
+	if validBridgeGrant(badGrant, nowMs) {
+		t.Fatal("oversized grant TTL accepted")
+	}
+	c := &Config{EndpointTTLMS: 1000}
+	if ttl := endpointTTL(c, now, nowMs+100, nowMs+2000, nowMs+3000); ttl != 100*time.Millisecond {
+		t.Fatalf("fresh endpoint ttl=%v want 100ms", ttl)
+	}
+	if ttl := endpointTTL(c, now.Add(-500*time.Millisecond), nowMs+100, nowMs+2000, nowMs+3000); ttl != 600*time.Millisecond {
+		t.Fatalf("stale reference TTL=%v (expected stale-time effect)", ttl)
+	}
+}
+
+func TestBridgePathGuardAndAtomicReady(t *testing.T) {
+	base := t.TempDir()
+	if _, err := resolveLabPath(base, "/home/wuyi/nas-chishi/t218-evil", "audit_file"); err == nil {
+		t.Fatal("outside lab path accepted")
+	}
+	link := filepath.Join(base, "escape")
+	if err := os.Symlink("/home/wuyi/nas-chishi", link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveLabPath(base, link, "audit_file"); err == nil {
+		t.Fatal("symlink escape accepted")
+	}
+	normal, err := resolveLabPath(base, filepath.Join(base, "nested", "ready.json"), "ready_file")
+	if err != nil {
+		t.Fatalf("normal temp path rejected: %v", err)
+	}
+	if err := writeAtomic0600(normal, []byte("ok")); err != nil {
+		t.Fatalf("atomic write: %v", err)
+	}
+	info, err := os.Lstat(normal)
+	if err != nil || info.Mode().Perm() != 0o600 || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("ready file mode=%v err=%v", info, err)
+	}
+	badReady := filepath.Join(base, "ready-symlink.json")
+	if err := os.Symlink("/home/wuyi/nas-chishi/t218-evil-ready", badReady); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAtomic0600(badReady, []byte("no")); err == nil {
+		t.Fatal("atomic ready write followed/replaced a symlink")
+	}
+}
