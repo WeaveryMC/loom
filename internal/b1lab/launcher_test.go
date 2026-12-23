@@ -607,7 +607,7 @@ func TestLauncherTakeoverRestartStaticBackendMap(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfgJSON := baseTestConfig(stateDir, pra.URL+praglobal.Path, tokenFile)
-	cfgJSON.Authority.LeaseTTLMS = 1000 // short lease so force takeover can follow expiry
+	cfgJSON.Authority.LeaseTTLMS = 1000 // short lease; stop keepalive below so force takeover can follow expiry
 	cfg, err := writeAndLoadConfig(t, filepath.Join(base, "launcher.json"), cfgJSON)
 	if err != nil {
 		t.Fatal(err)
@@ -627,9 +627,11 @@ func TestLauncherTakeoverRestartStaticBackendMap(t *testing.T) {
 	oldEpoch := ready.Units[0].OwnershipEpoch
 	oldRoute := ready.Units[0].RouteVersion
 
-	// Perform a real W1 force takeover of U1 from node-a to node-b through the
-	// lab authority RPC after the old lease expires (revoking clears LeaseID,
-	// which force takeover rejects as an expired lease).
+	// A running launcher keeps its lease alive. Stop keepalive (as an operator
+	// does before a force takeover), let the short lease expire, then perform a
+	// real W1 force takeover of U1 from node-a to node-b through the lab
+	// authority RPC (revoking clears LeaseID, which force takeover rejects).
+	launcher.authority.stopLeaseKeepalive()
 	time.Sleep(1500 * time.Millisecond)
 	rpc := w8lab.NewLoopbackClient(ready.AuthorityURL, 5*time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -687,5 +689,109 @@ func TestLauncherTakeoverRestartStaticBackendMap(t *testing.T) {
 	var oldGrantResp2 bentry.RevalidateResponse
 	if status := postJSON(t, bridge2, ready2.ControlURL+"/v1/entry/revalidate", bentry.RevalidateRequest{RequestID: "reval-old-owner-2", BridgeID: "bridge-1", Grant: oldGrant, NodeID: "node-b", ConnectionID: strings.Repeat("d", 32), ObservedAtMs: time.Now().UnixMilli()}, &oldGrantResp2); status != http.StatusOK || oldGrantResp2.OK {
 		t.Fatalf("old grant revalidate after restart: status=%d resp=%+v", status, oldGrantResp2)
+	}
+}
+
+// TestLauncherAdmissionAfterFiveSecondCacheWindow is the B4 blocker regression:
+// with a 5m W1 lease the launcher must still admit after the old 5s W2 cache
+// window, without any restart.
+func TestLauncherAdmissionAfterFiveSecondCacheWindow(t *testing.T) {
+	pra := fakePRAServer(t)
+	defer pra.Close()
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "b1lab")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(stateDir, "pra.token")
+	if err := os.WriteFile(tokenFile, []byte(testPRAToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := baseTestConfig(stateDir, pra.URL+praglobal.Path, tokenFile)
+	cfg.Authority.LeaseTTLMS = 300000 // 5m W1 lease, as in B4
+	loaded, err := writeAndLoadConfig(t, filepath.Join(base, "launcher.json"), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher, err := Start(loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = launcher.Close() }()
+	ready := launcher.Ready()
+	front := httpClientFor(t, ready.CAFile, ready.Fronts[0].CertFile, ready.Fronts[0].KeyFile)
+	time.Sleep(5500 * time.Millisecond)
+	resp := testAdmission(t, launcher, front, "P1")
+	if resp.Decision != "route" || resp.OwnerNode != "node-a" || resp.UnitID != "U1" {
+		t.Fatalf("admission after >5s valid lease: %+v", resp)
+	}
+}
+
+// TestLauncherLeaseKeepaliveRenewsShortLease proves the B1 launcher keepalive
+// renews W1 leases before expiry: with a 2s TTL, after >1 TTL the lease expiry
+// must have advanced and admission must still route (no restart).
+func TestLauncherLeaseKeepaliveRenewsShortLease(t *testing.T) {
+	pra := fakePRAServer(t)
+	defer pra.Close()
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "b1lab")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(stateDir, "pra.token")
+	if err := os.WriteFile(tokenFile, []byte(testPRAToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := baseTestConfig(stateDir, pra.URL+praglobal.Path, tokenFile)
+	cfg.Authority.LeaseTTLMS = 2000
+	loaded, err := writeAndLoadConfig(t, filepath.Join(base, "launcher.json"), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher, err := Start(loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = launcher.Close() }()
+	ready := launcher.Ready()
+	rpc := w8lab.NewLoopbackClient(ready.AuthorityURL, 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	var before struct {
+		LeaseID     string `json:"lease_id"`
+		ExpiresAtMs int64  `json:"expires_at_ms"`
+	}
+	if err := rpc.Call(ctx, "get_lease", map[string]any{"unit_id": "U1"}, &before); err != nil {
+		cancel()
+		t.Fatalf("initial get_lease: %v", err)
+	}
+	cancel()
+	if before.LeaseID == "" || before.ExpiresAtMs <= 0 {
+		t.Fatalf("initial lease: %+v", before)
+	}
+	time.Sleep(2600 * time.Millisecond)
+	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+	var after struct {
+		LeaseID     string `json:"lease_id"`
+		ExpiresAtMs int64  `json:"expires_at_ms"`
+	}
+	if err := rpc.Call(ctx, "get_lease", map[string]any{"unit_id": "U1"}, &after); err != nil {
+		cancel()
+		t.Fatalf("post-renew get_lease: %v", err)
+	}
+	cancel()
+	if after.LeaseID == "" || after.ExpiresAtMs <= before.ExpiresAtMs+500 {
+		t.Fatalf("lease was not renewed: before=%+v after=%+v", before, after)
+	}
+	front := httpClientFor(t, ready.CAFile, ready.Fronts[0].CertFile, ready.Fronts[0].KeyFile)
+	// Keep admitting across several additional keepalive renewals; a renewal
+	// racing an admission must not produce stale_route/backend_unavailable.
+	for i := 0; i < 6; i++ {
+		if i > 0 {
+			time.Sleep(150 * time.Millisecond)
+		}
+		resp := testAdmission(t, launcher, front, "P1")
+		if resp.Decision != "route" || resp.OwnerNode != "node-a" || resp.UnitID != "U1" {
+			t.Fatalf("admission after renewal iteration %d: %+v", i, resp)
+		}
 	}
 }

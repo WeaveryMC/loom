@@ -393,9 +393,20 @@ func (s *Service) resolveState(ctx context.Context, playerUUID, entryWorld strin
 		return resolvedState{}, "retry", "route_unavailable"
 	}
 	if route.World != entryWorld || route.OwnerNode != dec.OwnerNode || route.UnitID != dec.UnitID ||
-		route.OwnershipEpoch != dec.OwnershipEpoch || route.AuthorityVersion != dec.AuthorityVersion ||
-		route.RouteVersion != dec.RouteVersion {
+		route.OwnershipEpoch != dec.OwnershipEpoch {
 		return resolvedState{}, "retry", "stale_route"
+	}
+	// A same-owner, same-epoch W1 lease renewal can advance authority/route
+	// versions between W6's snapshot and this fresh route re-read. Never accept
+	// backwards or cross-owner versions, but use the fresher route projection
+	// (it is active/ready/fresh and still same owner/unit/epoch/world) so a
+	// routine renewal cannot cause a spurious admission retry.
+	if route.AuthorityVersion != dec.AuthorityVersion || route.RouteVersion != dec.RouteVersion {
+		if route.AuthorityVersion < dec.AuthorityVersion || route.RouteVersion < dec.RouteVersion {
+			return resolvedState{}, "retry", "stale_route"
+		}
+		dec.AuthorityVersion = route.AuthorityVersion
+		dec.RouteVersion = route.RouteVersion
 	}
 	if _, ok := s.nodeIDs[dec.OwnerNode]; !ok {
 		return resolvedState{}, "reject", "owner_node_not_allowed"

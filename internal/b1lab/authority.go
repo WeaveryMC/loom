@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/WeaveryMC/loom/internal/bentry"
@@ -22,6 +23,9 @@ type authorityRuntime struct {
 	rpc    *w8lab.RPCServer
 	client *w8lab.LoopbackClient
 	url    string
+
+	keepaliveCancel context.CancelFunc
+	keepaliveDone   chan struct{}
 }
 
 func startAuthority(cfg *Config) (*authorityRuntime, error) {
@@ -46,10 +50,82 @@ func startAuthority(cfg *Config) (*authorityRuntime, error) {
 	return &authorityRuntime{server: server, rpc: rpc, client: w8lab.NewLoopbackClient(rpc.URL(), 5*time.Second), url: rpc.URL()}, nil
 }
 
+func (a *authorityRuntime) startLeaseKeepalive(cfg *Config) {
+	if a == nil || cfg == nil {
+		return
+	}
+	ttl := time.Duration(cfg.Authority.LeaseTTLMS) * time.Millisecond
+	interval := ttl / 3
+	if interval < 100*time.Millisecond {
+		interval = 100 * time.Millisecond
+	}
+	if interval > 60*time.Second {
+		interval = 60 * time.Second
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.keepaliveCancel = cancel
+	done := make(chan struct{})
+	a.keepaliveDone = done
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				a.renewLeasesOnce(ctx, cfg)
+			}
+		}
+	}()
+}
+
+// renewLeasesOnce attempts one bounded renewal per configured unit. It never
+// extends an already-expired/revoked/old-owner lease; failures leave the W2
+// projection to fail closed until a later bounded retry or explicit recovery.
+func (a *authorityRuntime) renewLeasesOnce(ctx context.Context, cfg *Config) {
+	for _, uc := range cfg.Authority.Units {
+		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		var view struct {
+			UnitID      string `json:"unit_id"`
+			Owner       string `json:"owner"`
+			LeaseID     string `json:"lease_id"`
+			ExpiresAtMs int64  `json:"expires_at_ms"`
+		}
+		err := a.call(callCtx, "get_lease", map[string]any{"unit_id": uc.UnitID}, &view)
+		cancel()
+		// Only renew the launcher's configured owner; never keep a different
+		// owner's post-takeover lease alive from a stale launcher.
+		if err != nil || view.LeaseID == "" || view.Owner == "" || view.Owner != uc.OwnerNode {
+			continue
+		}
+		callCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		var renewed unitauthority.Lease
+		_ = a.call(callCtx, "renew_lease", map[string]any{"lease_id": view.LeaseID, "node": view.Owner, "ttl_ms": cfg.Authority.LeaseTTLMS}, &renewed)
+		cancel()
+	}
+}
+
+func (a *authorityRuntime) stopLeaseKeepalive() {
+	if a == nil {
+		return
+	}
+	if a.keepaliveCancel != nil {
+		a.keepaliveCancel()
+		if a.keepaliveDone != nil {
+			<-a.keepaliveDone
+		}
+		a.keepaliveCancel = nil
+		a.keepaliveDone = nil
+	}
+}
+
 func (a *authorityRuntime) Close() error {
 	if a == nil {
 		return nil
 	}
+	a.stopLeaseKeepalive()
 	var first error
 	if a.rpc != nil {
 		if err := a.rpc.Close(); err != nil {
@@ -256,7 +332,10 @@ func (u rpcUnits) ListUnits() ([]unitauthority.Unit, error) {
 	return u.a.listUnits(ctx)
 }
 
-type rpcRoutes struct{ a *authorityRuntime }
+type rpcRoutes struct {
+	a       *authorityRuntime
+	onRoute func(unitroute.RouteEntry)
+}
 
 func (r rpcRoutes) Entry(unitID string) (unitroute.RouteEntry, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -265,7 +344,57 @@ func (r rpcRoutes) Entry(unitID string) (unitroute.RouteEntry, bool) {
 	if err := r.a.call(ctx, "route_entry", map[string]any{"unit_id": unitID}, &entry); err != nil {
 		return unitroute.RouteEntry{}, false
 	}
+	if r.onRoute != nil {
+		r.onRoute(entry)
+	}
 	return entry, true
+}
+
+// routeBackendTracker keeps the launcher's BackendMap authority/route versions
+// in step with a same-owner, same-epoch W1 lease renewal. Ownership, epoch,
+// world, mapping revision and bridge backend remain static: a takeover or
+// config change fails the RefreshEntry check and still needs restart.
+type routeBackendTracker struct {
+	mu       sync.Mutex
+	cfg      *Config
+	backends *bentry.BackendMap
+	bindings map[string]routeBackendBinding
+}
+
+type routeBackendBinding struct {
+	OwnerNode      string
+	OwnershipEpoch uint64
+	BackendServer  string
+}
+
+func newRouteBackendTracker(cfg *Config, observed []observedUnit, backends *bentry.BackendMap) *routeBackendTracker {
+	t := &routeBackendTracker{cfg: cfg, backends: backends, bindings: map[string]routeBackendBinding{}}
+	for _, obs := range observed {
+		t.bindings[obs.Unit.UnitID] = routeBackendBinding{OwnerNode: obs.Unit.Owner, OwnershipEpoch: obs.Unit.OwnershipEpoch, BackendServer: obs.BackendServer}
+	}
+	return t
+}
+
+func (t *routeBackendTracker) update(entry unitroute.RouteEntry) {
+	if t == nil || t.backends == nil || t.cfg == nil || entry.UnitID == "" || entry.OwnerNode == "" || entry.OwnershipEpoch == 0 || entry.AuthorityVersion == 0 || entry.RouteVersion == 0 {
+		return
+	}
+	if entry.State != unitroute.RouteActive || !entry.Ready {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	binding, ok := t.bindings[entry.UnitID]
+	if !ok || binding.OwnerNode != entry.OwnerNode || binding.OwnershipEpoch != entry.OwnershipEpoch {
+		return
+	}
+	_ = t.backends.RefreshEntry(bentry.BackendEntry{
+		OwnerNode: entry.OwnerNode, UnitID: entry.UnitID,
+		EntryWorld: t.cfg.EntryWorld, PRAWorld: t.cfg.PRAWorld,
+		OwnershipEpoch: entry.OwnershipEpoch, AuthorityVersion: entry.AuthorityVersion,
+		RouteVersion: entry.RouteVersion, MappingRevision: t.cfg.MappingRevision,
+		BackendServer: binding.BackendServer,
+	})
 }
 
 type rpcSessions struct{ a *authorityRuntime }

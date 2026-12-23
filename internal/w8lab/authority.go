@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/WeaveryMC/loom/internal/region"
@@ -33,6 +34,9 @@ type AuthorityServer struct {
 	leases    *unitroute.LeaseCache
 	readiness *unitroute.ReadinessRegistry
 	health    *unitroute.NodeHealthRegistry
+
+	leaseMu        sync.Mutex
+	leasesHydrated bool
 }
 
 func OpenAuthority(opts AuthorityOptions) (*AuthorityServer, error) {
@@ -67,7 +71,24 @@ func OpenAuthority(opts AuthorityOptions) (*AuthorityServer, error) {
 	now := time.Now
 	s.readiness = unitroute.NewReadinessRegistry(now, 5*time.Second)
 	s.health = unitroute.NewNodeHealthRegistry(now, 5*time.Second)
-	s.leases = unitroute.NewLeaseCache(store, pin.RootKeyID, pin.PublicKeyHex, now, 5*time.Second)
+	// The W2 lease cache is a projection of the live W1 lease. Its cache
+	// window must cover the real W1 lease expiry (not a 5s window): set the
+	// cache cap far beyond the lab lease TTL so Put's min(now+TTL,
+	// lease.ExpiresAt) is effectively the authority lease expiry. The cache
+	// still verifies the signed token expiry on every Get and is initialised
+	// from W1 once after (re)open; after that, a missing cache entry (including
+	// an injected stale-cache fault) stays fail-closed instead of being
+	// silently refilled.
+	leaseCacheTTL := 24 * time.Hour
+	if opts.LeaseTTL > leaseCacheTTL {
+		leaseCacheTTL = opts.LeaseTTL
+	}
+	s.leases = unitroute.NewLeaseCache(store, pin.RootKeyID, pin.PublicKeyHex, now, leaseCacheTTL)
+	// RouteTTL/CacheTTL/ReadinessTTL remain the 5s W2 projection freshness
+	// window; route_entry always calls prepareRoute (refreshing readiness,
+	// health and validating/hydrating leases) before Entry, so this short
+	// projection TTL is not a lease cache expiry. Callers bypassing
+	// prepareRoute/route_entry still inherit the W2 5s freshness contract.
 	s.routes = unitroute.NewRouteCache(store, s.leases, s.readiness, s.health, unitroute.Config{Now: now, RouteTTL: 5 * time.Second, CacheTTL: 5 * time.Second, ReadinessTTL: 5 * time.Second, PinnedRootID: pin.RootKeyID, PinnedRootPublicHex: pin.PublicKeyHex})
 	if err := s.routes.Recover(context.Background()); err != nil {
 		_ = store.Close()
@@ -77,16 +98,45 @@ func OpenAuthority(opts AuthorityOptions) (*AuthorityServer, error) {
 }
 
 func (s *AuthorityServer) prepareRoute() error {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
 	units, err := s.store.ListUnits()
 	if err != nil {
 		return err
 	}
+	hydrate := !s.leasesHydrated
 	for _, u := range units {
 		s.health.Set(u.Owner, true)
 		if err := s.readiness.Set(u.UnitID, u.Owner, u.OwnershipEpoch, unitroute.Readiness{TickReady: true, DataReady: true, SubscriptionReady: true, GlobalWorldDataReady: true, UpdatedAt: time.Now()}); err != nil {
 			return err
 		}
+		// Readiness/health refreshes must never lose a still-valid W1 lease.
+		// Validate the live W1 lease; an expired/revoked/old-owner lease is
+		// evicted so route_entry fails closed. After the initial/restart
+		// hydration, a missing cache entry stays missing (stale-cache faults
+		// and cache loss fail closed) rather than being silently refilled.
+		if u.State != unitauthority.StateActive || u.LeaseID == "" {
+			s.leases.Invalidate(u.UnitID)
+			continue
+		}
+		lease, err := s.store.ValidateLease(u.LeaseID, u.Owner)
+		if err != nil {
+			s.leases.Invalidate(u.UnitID)
+			continue
+		}
+		if hydrate {
+			if err := s.leases.Put(lease); err != nil {
+				s.leases.Invalidate(u.UnitID)
+			}
+			continue
+		}
+		if cached, getErr := s.leases.Get(u.UnitID); getErr == nil {
+			if cached.LeaseID != lease.LeaseID || cached.Owner != lease.Owner || cached.Epoch != lease.Epoch || cached.AuthorityVersion != lease.AuthorityVersion || cached.ExpiresAt.UnixMilli() != lease.ExpiresAt.UnixMilli() {
+				s.leases.Invalidate(u.UnitID)
+			}
+		}
 	}
+	s.leasesHydrated = true
 	return s.routes.Refresh()
 }
 
@@ -181,14 +231,19 @@ func (s *AuthorityServer) Handle(ctx context.Context, req RPCRequest) (any, erro
 		if err := json.Unmarshal(req.Params, &q); err != nil {
 			return nil, err
 		}
+		s.leaseMu.Lock()
+		defer s.leaseMu.Unlock()
 		ttl := time.Duration(q.TTLMs) * time.Millisecond
 		if ttl <= 0 {
 			ttl = s.opts.LeaseTTL
 		}
 		lease, err := s.store.AcquireUnitLease("authority", opID(req, "lease"), q.UnitID, q.Node, ttl)
 		if err == nil {
-			_ = s.routes.Refresh()
-			_ = s.leases.Put(lease)
+			if putErr := s.leases.Put(lease); putErr != nil {
+				s.leases.Invalidate(q.UnitID)
+			} else {
+				_ = s.routes.Refresh()
+			}
 		}
 		return lease, err
 	case "renew_lease":
@@ -200,14 +255,19 @@ func (s *AuthorityServer) Handle(ctx context.Context, req RPCRequest) (any, erro
 		if err := json.Unmarshal(req.Params, &q); err != nil {
 			return nil, err
 		}
+		s.leaseMu.Lock()
+		defer s.leaseMu.Unlock()
 		ttl := time.Duration(q.TTLMs) * time.Millisecond
 		if ttl <= 0 {
 			ttl = s.opts.LeaseTTL
 		}
 		lease, err := s.store.RenewUnitLease("authority", opID(req, "renew"), q.LeaseID, q.Node, ttl)
 		if err == nil {
-			_ = s.routes.Refresh()
-			_ = s.leases.Put(lease)
+			if putErr := s.leases.Put(lease); putErr != nil {
+				s.leases.Invalidate(lease.UnitID)
+			} else {
+				_ = s.routes.Refresh()
+			}
 		}
 		return lease, err
 	case "release_lease":
@@ -218,7 +278,14 @@ func (s *AuthorityServer) Handle(ctx context.Context, req RPCRequest) (any, erro
 		if err := json.Unmarshal(req.Params, &q); err != nil {
 			return nil, err
 		}
-		return s.store.ReleaseUnitLease("authority", opID(req, "release"), q.LeaseID, q.Node)
+		s.leaseMu.Lock()
+		defer s.leaseMu.Unlock()
+		lease, err := s.store.ReleaseUnitLease("authority", opID(req, "release"), q.LeaseID, q.Node)
+		if err == nil {
+			s.leases.Invalidate(lease.UnitID)
+			_ = s.routes.Refresh()
+		}
+		return lease, err
 	case "revoke_lease":
 		var q struct {
 			LeaseID string `json:"lease_id"`
@@ -226,9 +293,12 @@ func (s *AuthorityServer) Handle(ctx context.Context, req RPCRequest) (any, erro
 		if err := json.Unmarshal(req.Params, &q); err != nil {
 			return nil, err
 		}
+		s.leaseMu.Lock()
+		defer s.leaseMu.Unlock()
 		lease, err := s.store.RevokeUnitLease("authority", opID(req, "revoke"), q.LeaseID)
 		if err == nil {
 			s.leases.Invalidate(lease.UnitID)
+			_ = s.routes.Refresh()
 		}
 		return lease, err
 	case "validate_lease":
@@ -352,7 +422,14 @@ func (s *AuthorityServer) Handle(ctx context.Context, req RPCRequest) (any, erro
 		if err := json.Unmarshal(req.Params, &f); err != nil {
 			return nil, err
 		}
-		return s.store.ForceTakeover("authority", opID(req, "force"), f.UnitID, f.Target, f.ExpectedEpoch, f.RequiredSeq, f.RequiredChecksum, f.TargetCaughtUpSeq, f.TargetCaughtUpChecksum)
+		unit, err := s.store.ForceTakeover("authority", opID(req, "force"), f.UnitID, f.Target, f.ExpectedEpoch, f.RequiredSeq, f.RequiredChecksum, f.TargetCaughtUpSeq, f.TargetCaughtUpChecksum)
+		if err == nil {
+			s.leaseMu.Lock()
+			s.leases.Invalidate(unit.UnitID)
+			_ = s.routes.Refresh()
+			s.leaseMu.Unlock()
+		}
+		return unit, err
 	case "acquire_player":
 		var q struct {
 			UnitID string `json:"unit_id"`
@@ -532,6 +609,8 @@ func (s *AuthorityServer) Handle(ctx context.Context, req RPCRequest) (any, erro
 			return svc.JoinComplete(ctx, q.Node, q.Player, q.TransferID, q.Epoch, q.Checksum)
 		}
 	case "stale_route_cache":
+		s.leaseMu.Lock()
+		defer s.leaseMu.Unlock()
 		s.leases.InvalidateAll()
 		_ = s.routes.Refresh()
 		return map[string]any{"invalidated": true}, nil
