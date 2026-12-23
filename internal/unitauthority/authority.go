@@ -131,7 +131,7 @@ func (s *Store) BootstrapUnit(caller, opID, unitID, owner string) (Unit, error) 
 			u.HighWaterEpoch = 1
 			u.State = StateActive
 			u.AuthorityVersion++
-			m, err := GenerateHManifest(u, u.HBaseline, s.nowTime())
+			m, err := generateHManifestForWorld(u, u.HBaseline, s.worldID, s.nowTime())
 			if err != nil {
 				return err
 			}

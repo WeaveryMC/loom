@@ -171,7 +171,14 @@ func manifestChecksum(m HManifest) (string, error) {
 
 // GenerateHManifest fixes the H baseline manifest at authority reservation/handoff.
 func GenerateHManifest(unit Unit, baseline HBaseline, now time.Time) (HManifest, error) {
-	if unit.World != FixtureWorld || len(unit.CoreRegions) != 1 || len(unit.HaloRegions) != 9 {
+	return generateHManifestForWorld(unit, baseline, FixtureWorld, now)
+}
+
+func generateHManifestForWorld(unit Unit, baseline HBaseline, world string, now time.Time) (HManifest, error) {
+	if world == "" {
+		world = FixtureWorld
+	}
+	if unit.World != world || len(unit.CoreRegions) != 1 || len(unit.HaloRegions) != 9 {
 		return HManifest{}, ErrHOutOfRange
 	}
 	entries, err := manifestEntries(unit, baseline, now)
@@ -188,7 +195,14 @@ func GenerateHManifest(unit Unit, baseline HBaseline, now time.Time) (HManifest,
 }
 
 func (m HManifest) Verify() error {
-	if m.FixtureVersion != W0FixtureVersion || m.UnitID == "" || m.World != FixtureWorld || m.OwnershipEpoch == 0 || m.GeneratedAtMs == 0 {
+	if m.World != FixtureWorld {
+		return ErrInvalid
+	}
+	return m.verifyCommon()
+}
+
+func (m HManifest) verifyCommon() error {
+	if m.FixtureVersion != W0FixtureVersion || m.UnitID == "" || m.World == "" || m.OwnershipEpoch == 0 || m.GeneratedAtMs == 0 {
 		return ErrInvalid
 	}
 	if len(m.Entries) != 8 {
@@ -214,7 +228,7 @@ func (m HManifest) Verify() error {
 // VerifyForUnit additionally checks that the manifest covers exactly the
 // unit's H\T regions and matches its identity/epoch.
 func (m HManifest) VerifyForUnit(unit Unit) error {
-	if err := m.Verify(); err != nil {
+	if err := m.verifyCommon(); err != nil {
 		return err
 	}
 	if m.UnitID != unit.UnitID || m.World != unit.World || m.OwnershipEpoch != unit.OwnershipEpoch {
