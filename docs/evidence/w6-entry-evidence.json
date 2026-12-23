@@ -1,0 +1,18 @@
+{
+  "schema": "w8-w6-entry-evidence/v1",
+  "ready": true,
+  "merge_commit": "6267d09ba72222ce5cd8d8e47000bf9410ce3660",
+  "head_commit": "718afbb02cee356e15b4350502ab8c44f1258fd8",
+  "base_commit": "6267d09ba72222ce5cd8d8e47000bf9410ce3660",
+  "evidence_sha256": "7c5d13c8afb218d97871519e869561c9e5477a7ddf06da078ada5fecfe574339",
+  "ci_conclusion": "success",
+  "go_test": "PASS",
+  "w6_ops": [
+    "entry_join",
+    "entry_reconnect",
+    "legacy_grpc_probe",
+    "mode_probe",
+    "global_readiness"
+  ],
+  "checked_at": "2026-12-23T12:53:35+0800"
+}

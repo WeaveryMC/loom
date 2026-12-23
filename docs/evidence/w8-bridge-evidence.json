@@ -1,0 +1,14 @@
+{
+  "schema": "w8-lab-bridge-evidence/v1",
+  "ready": true,
+  "pr": 80,
+  "head_commit": "c9c67b596f6bd1a15820be2a52e99bb2888bdfb5",
+  "merge_commit": "20cd8a75f3ea81f4ea198fe21325407ae9f3a2b9",
+  "base_commit": "2b7546c7119af80ada74e566f0716f94e412d6ed",
+  "evidence_sha256": "37800ac2a39b1959117573876360fc5e2c6c0ecfb21a25595a5dd32d3bf873d6",
+  "ci_conclusion": "success",
+  "go_test": "PASS",
+  "tests": "TestBridgeW6EntryModeAndGlobalEvidence; TestBridgeDefaultCanonicalWorld; TestBridgeAcceptanceWorld; w8lab 12/12; target packages w8lab/w6entry/unitauthority/unitroute/session",
+  "w8_s11_s13": "NOT_RUN/BLOCKED until PR A real status/window",
+  "checked_at": "2026-12-23T12:53:35+0800"
+}
