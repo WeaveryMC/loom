@@ -1035,6 +1035,14 @@ func (store *Store) JoinComplete(ctx context.Context, nodeID, playerUUID, transf
 			}
 			return next, true, nil
 		case Active:
+			// Keep the completed-handoff tombstone metadata for legacy
+			// compatibility/idempotent retries, but release the snapshot bytes
+			// (including after a W5 force takeover that retained them).
+			if current.TransferID != "" {
+				if err := snapshots.Delete(key); err != nil {
+					return Record{}, false, err
+				}
+			}
 			return current, false, nil
 		default:
 			return Record{}, false, ErrConflict

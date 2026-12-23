@@ -701,6 +701,14 @@ func (s *Store) ActivateUnitTransfer(caller, opID, transferID, target string) (U
 				if !ok {
 					return ErrNotFound
 				}
+				// W5: a sealed session may not activate until the target loaded the payload
+				// (TARGET_READY/COMMITTED); legacy sealing sessions keep W1 behavior.
+				if rec.State == session.Sealed {
+					return ErrTargetNotJoined
+				}
+				if rec.State != session.Sealing && rec.State != session.TargetReady && rec.State != session.Committed {
+					return ErrConflict
+				}
 				if _, err := s.session.ActivateOwnerTx(tx, player, tr.Source, target, transferID, rec.SessionEpoch); err != nil {
 					return err
 				}

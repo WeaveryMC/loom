@@ -33,7 +33,7 @@ func validateHandoffRequest(req HandoffRequest) error {
 		return ErrInvalid
 	}
 	if req.Kind == HandoffKindPlayer {
-		if req.ExpectedSessionEpoch == 0 || req.SourceOwner == req.TargetOwner {
+		if req.ExpectedSessionEpoch == 0 {
 			return ErrInvalid
 		}
 		if err := validatePlayerUUID(req.UUID); err != nil {

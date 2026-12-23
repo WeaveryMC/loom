@@ -2,6 +2,7 @@ package unitauthority
 
 import (
 	"context"
+	"sync"
 
 	"github.com/WeaveryMC/loom/internal/region"
 	"github.com/WeaveryMC/loom/internal/session"
@@ -13,13 +14,26 @@ import (
 // unit ownership/lease/fence verification and no nested session transaction.
 type PlayerSessionService struct {
 	authority *Store
+	mu        sync.Mutex
+	closed    bool
 }
 
 // PlayerSessions returns the unitized public PlayerSessionService facade.
 func (s *Store) PlayerSessions() *PlayerSessionService { return &PlayerSessionService{authority: s} }
 
-// Close closes the authority-owned store (facade/session Close lifecycle).
-func (svc *PlayerSessionService) Close() error { return svc.authority.Close() }
+// Close closes only this facade handle; it must never close the shared authority DB.
+func (svc *PlayerSessionService) Close() error {
+	svc.mu.Lock()
+	svc.closed = true
+	svc.mu.Unlock()
+	return nil
+}
+
+func (svc *PlayerSessionService) isClosed() bool {
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	return svc.closed
+}
 
 // serviceUnitForCallTx resolves the caller's active unit containing the player
 // (or, for a newly acquired player on a write, the unique active unit owned by
@@ -29,18 +43,23 @@ func (svc *PlayerSessionService) Close() error { return svc.authority.Close() }
 func (s *Store) serviceUnitForCallTx(tx *bolt.Tx, node, player string, create, allowTarget bool) (Unit, error) {
 	var found Unit
 	hasFound := false
+	memberships := 0
 	if err := tx.Bucket(unitsBucket).ForEach(func(_, v []byte) error {
 		var u Unit
 		if err := jsonUnmarshal(v, &u); err != nil {
 			return err
 		}
 		if containsMember(u.Players, player) {
+			memberships++
 			found = u
 			hasFound = true
 		}
 		return nil
 	}); err != nil {
 		return Unit{}, err
+	}
+	if memberships > 1 {
+		return Unit{}, ErrConflict
 	}
 	if hasFound && found.Owner == node && (found.State == StateActive || found.State == StateDraining) {
 		if found.State == StateActive {
@@ -103,6 +122,9 @@ func (svc *PlayerSessionService) runEx(ctx context.Context, writable bool, node,
 	s := svc.authority
 	if s == nil {
 		return ErrNotReady
+	}
+	if svc.isClosed() {
+		return session.ErrClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()

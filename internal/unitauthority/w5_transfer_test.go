@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	bolt "go.etcd.io/bbolt"
 	"strings"
 	"testing"
 	"time"
@@ -129,6 +130,16 @@ func TestW5FullPayloadTwoBy16MiBUnitTransferRollbackRestart(t *testing.T) {
 	}
 	if ef, err := s2.GetEntityFence("U1", "E1"); err != nil || ef.Owner != "node-b" || ef.Epoch != 2 || ef.State != "ACTIVE" {
 		t.Fatalf("activated entity: %+v %v", ef, err)
+	}
+	if err := s2.db.View(func(tx *bolt.Tx) error {
+		for _, p := range []string{Player1, Player2} {
+			if tx.Bucket([]byte("snapshots")).Get([]byte(p)) != nil {
+				t.Fatalf("snapshot retained after Activate %s", p)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := s2.CompleteUnitTransfer("authority", "complete", tf); err != nil {
 		t.Fatalf("complete: %v", err)
