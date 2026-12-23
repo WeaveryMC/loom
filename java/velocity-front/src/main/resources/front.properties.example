@@ -1,0 +1,17 @@
+# Copy to plugins/loom-velocity-front/front.properties (not secret; client-key is 0600).
+# Required paths/ports/certs come from the t207 launcher init manifest; never reuse production keys.
+control-url=https://127.0.0.1:18101/v1/entry/admit
+front-id=front-1
+bridge-id=bridge-1
+entry-world=w8-lab
+mode=unitized
+client-protocol=777
+identity-mode=offline
+request-ttl-ms=1500
+timeout-ms=1500
+bridge-timeout-ms=1500
+source-ip-scope=lab
+source-cidrs=127.0.0.0/8,::1/128
+client-cert=/home/wuyi/b1-w8-lab/.../certs/front.crt
+client-key=/home/wuyi/b1-w8-lab/.../certs/front.key
+ca-cert=/home/wuyi/b1-w8-lab/.../certs/ca.crt
