@@ -19,7 +19,7 @@ func (c *testClock) Advance(d time.Duration) { c.t = c.t.Add(d) }
 func openTest(t *testing.T) (*Store, *testClock, string) {
 	t.Helper()
 	dir := t.TempDir()
-	c := &testClock{t: time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC)}
+	c := &testClock{t: time.Now().UTC()}
 	s, err := Open(dir, []byte("w05-test-seed"), Options{LeaseTTL: 30 * time.Second, SafetyMargin: 5 * time.Second})
 	if err != nil {
 		t.Fatal(err)
