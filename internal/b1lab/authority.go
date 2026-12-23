@@ -95,7 +95,9 @@ func (a *authorityRuntime) renewLeasesOnce(ctx context.Context, cfg *Config) {
 		}
 		err := a.call(callCtx, "get_lease", map[string]any{"unit_id": uc.UnitID}, &view)
 		cancel()
-		if err != nil || view.LeaseID == "" || view.Owner == "" {
+		// Only renew the launcher's configured owner; never keep a different
+		// owner's post-takeover lease alive from a stale launcher.
+		if err != nil || view.LeaseID == "" || view.Owner == "" || view.Owner != uc.OwnerNode {
 			continue
 		}
 		callCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
