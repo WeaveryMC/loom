@@ -25,7 +25,7 @@ func testStatus(now time.Time) map[string]any {
 		"ready": true, "config_ok": true, "startup_state": "READY", "startup_attempts": 1, "startup_error": "",
 		"owner_node": "node-a", "owner_epoch": 7, "lease_term": 7, "lease_epoch": 7, "lease_sequence": 70,
 		"lease_state": "LEADER", "lease_expires_at_ms": now.Add(time.Minute).UnixMilli(), "lease_lost_count": 0,
-		"pending": 0, "redirty": 0, "unconfirmed": 0, "last_success_ms": now.UnixMilli(), "last_error": "",
+		"pending": 0, "redirty": 0, "unconfirmed": 0, "queue_depth": 0, "pending_bytes": 0, "in_flight_publishes": 0, "queued_flush_publishes": 0, "rejected_publishes": 0, "coalesced_publishes": 0, "last_success_ms": now.UnixMilli(), "last_error": "",
 		"config": map[string]any{"world_data_enabled": true}, "compat": compat,
 	}
 }
@@ -80,6 +80,15 @@ func TestFetchSuccessAndMapping(t *testing.T) {
 	}
 	if _, _, err := c.Fetch(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	rawOnly, err := c.Raw(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"queue_depth", "pending_bytes", "in_flight_publishes", "queued_flush_publishes", "rejected_publishes", "coalesced_publishes", "owner_epoch", "lease_term", "lease_expires_at_ms", "last_success_ms", "startup_state", "config", "compat"} {
+		if _, ok := rawOnly[key]; !ok {
+			t.Fatalf("raw PR A field %s missing: %v", key, rawOnly)
+		}
 	}
 }
 

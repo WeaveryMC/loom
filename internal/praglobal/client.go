@@ -61,34 +61,40 @@ type Client struct {
 
 // WireStatus is the strict decodable PR A response. Unknown fields fail closed.
 type WireStatus struct {
-	Schema           string         `json:"schema"`
-	Source           string         `json:"source"`
-	InstanceID       string         `json:"instance_id"`
-	PID              int64          `json:"pid"`
-	RuntimeCommit    string         `json:"runtime_commit"`
-	World            string         `json:"world"`
-	NodeID           string         `json:"node_id"`
-	ObservedAtMs     int64          `json:"observed_at_ms"`
-	Ready            bool           `json:"ready"`
-	ConfigOK         bool           `json:"config_ok"`
-	StartupState     string         `json:"startup_state"`
-	StartupAttempts  int            `json:"startup_attempts"`
-	StartupError     string         `json:"startup_error"`
-	OwnerNode        string         `json:"owner_node"`
-	OwnerEpoch       uint64         `json:"owner_epoch"`
-	LeaseTerm        uint64         `json:"lease_term"`
-	LeaseEpoch       uint64         `json:"lease_epoch"`
-	LeaseSequence    uint64         `json:"lease_sequence"`
-	LeaseState       string         `json:"lease_state"`
-	LeaseExpiresAtMs int64          `json:"lease_expires_at_ms"`
-	LeaseLostCount   int64          `json:"lease_lost_count"`
-	Pending          int            `json:"pending"`
-	Redirty          int            `json:"redirty"`
-	Unconfirmed      int            `json:"unconfirmed"`
-	LastSuccessMs    int64          `json:"last_success_ms"`
-	LastError        string         `json:"last_error"`
-	Config           map[string]any `json:"config"`
-	Compat           map[string]any `json:"compat"`
+	Schema               string         `json:"schema"`
+	Source               string         `json:"source"`
+	InstanceID           string         `json:"instance_id"`
+	PID                  int64          `json:"pid"`
+	RuntimeCommit        string         `json:"runtime_commit"`
+	World                string         `json:"world"`
+	NodeID               string         `json:"node_id"`
+	ObservedAtMs         int64          `json:"observed_at_ms"`
+	Ready                bool           `json:"ready"`
+	ConfigOK             bool           `json:"config_ok"`
+	StartupState         string         `json:"startup_state"`
+	StartupAttempts      int            `json:"startup_attempts"`
+	StartupError         string         `json:"startup_error"`
+	OwnerNode            string         `json:"owner_node"`
+	OwnerEpoch           uint64         `json:"owner_epoch"`
+	LeaseTerm            uint64         `json:"lease_term"`
+	LeaseEpoch           uint64         `json:"lease_epoch"`
+	LeaseSequence        uint64         `json:"lease_sequence"`
+	LeaseState           string         `json:"lease_state"`
+	LeaseExpiresAtMs     int64          `json:"lease_expires_at_ms"`
+	LeaseLostCount       int64          `json:"lease_lost_count"`
+	Pending              int            `json:"pending"`
+	Redirty              int            `json:"redirty"`
+	Unconfirmed          int            `json:"unconfirmed"`
+	QueueDepth           int            `json:"queue_depth"`
+	PendingBytes         int64          `json:"pending_bytes"`
+	InFlightPublishes    int            `json:"in_flight_publishes"`
+	QueuedFlushPublishes int            `json:"queued_flush_publishes"`
+	RejectedPublishes    int64          `json:"rejected_publishes"`
+	CoalescedPublishes   int64          `json:"coalesced_publishes"`
+	LastSuccessMs        int64          `json:"last_success_ms"`
+	LastError            string         `json:"last_error"`
+	Config               map[string]any `json:"config"`
+	Compat               map[string]any `json:"compat"`
 }
 
 // New validates the endpoint/token configuration and creates a read-only client.
@@ -229,6 +235,11 @@ func (c *Client) Fetch(ctx context.Context) (map[string]any, w6entry.GlobalWorld
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, w6entry.GlobalWorldDataStatus{}, errors.New("praglobal: malformed readiness raw fields")
 	}
+	for _, key := range []string{"queue_depth", "pending_bytes", "in_flight_publishes", "queued_flush_publishes", "rejected_publishes", "coalesced_publishes"} {
+		if _, ok := raw[key]; !ok {
+			return nil, w6entry.GlobalWorldDataStatus{}, fmt.Errorf("praglobal: missing raw field %s", key)
+		}
+	}
 	if err := c.validate(&wire); err != nil {
 		return nil, w6entry.GlobalWorldDataStatus{}, err
 	}
@@ -241,6 +252,14 @@ func (c *Client) Fetch(ctx context.Context) (map[string]any, w6entry.GlobalWorld
 		Source: wire.Source, ObservedAt: now,
 	}
 	return raw, status, nil
+}
+
+// Raw returns the complete raw PR A JSON fields (for B AdmissionService/other
+// read-only consumers that need raw global_anchor/queue/config fields rather than
+// only the derived W6 gate status). Fetch returns both raw and the W6 projection.
+func (c *Client) Raw(ctx context.Context) (map[string]any, error) {
+	raw, _, err := c.Fetch(ctx)
+	return raw, err
 }
 
 // GlobalWorldDataReady implements w6entry.GlobalWorldDataReadySource.
@@ -283,6 +302,9 @@ func (c *Client) validate(w *WireStatus) error {
 	}
 	if w.LastSuccessMs <= 0 || w.LastSuccessMs > nowMs+MaxObservedAge.Milliseconds() || nowMs-w.LastSuccessMs > MaxLastSuccessAge.Milliseconds() {
 		return errors.New("praglobal: last_success stale or missing")
+	}
+	if w.QueueDepth < 0 || w.PendingBytes < 0 || w.InFlightPublishes < 0 || w.QueuedFlushPublishes < 0 || w.RejectedPublishes < 0 || w.CoalescedPublishes < 0 {
+		return errors.New("praglobal: negative queue counters")
 	}
 	for _, key := range []string{"saveddata_enabled", "strict", "require_saved_data", "check_world_data", "parallel_publish", "batch_publish", "lease_fast_path", "startup_retry"} {
 		value, ok := w.Compat[key].(bool)

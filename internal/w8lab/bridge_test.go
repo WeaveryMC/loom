@@ -934,7 +934,7 @@ func TestBridgePRAHTTPRuntimeMode(t *testing.T) {
 	if err := os.WriteFile(tokenPath, []byte(token), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	status := map[string]any{"schema": "loom.pr-a.global-world-data-readiness/v1", "source": "shreddedpaper-runtime", "instance_id": "pr-a-test", "pid": 1234, "runtime_commit": commit, "world": "w8-lab-http", "node_id": "node-A", "observed_at_ms": time.Now().UnixMilli(), "ready": true, "config_ok": true, "startup_state": "READY", "startup_attempts": 1, "startup_error": "", "owner_node": "node-A", "owner_epoch": 7, "lease_term": 7, "lease_epoch": 7, "lease_sequence": 70, "lease_state": "LEADER", "lease_expires_at_ms": time.Now().Add(time.Hour).UnixMilli(), "lease_lost_count": 0, "pending": 0, "redirty": 0, "unconfirmed": 0, "last_success_ms": time.Now().UnixMilli(), "last_error": "", "config": map[string]any{"world_data_enabled": true}, "compat": map[string]any{"saveddata_enabled": true, "strict": true, "require_saved_data": true, "check_world_data": true, "parallel_publish": true, "batch_publish": true, "lease_fast_path": true, "startup_retry": true}}
+	status := map[string]any{"schema": "loom.pr-a.global-world-data-readiness/v1", "source": "shreddedpaper-runtime", "instance_id": "pr-a-test", "pid": 1234, "runtime_commit": commit, "world": "w8-lab-http", "node_id": "node-A", "observed_at_ms": time.Now().UnixMilli(), "ready": true, "config_ok": true, "startup_state": "READY", "startup_attempts": 1, "startup_error": "", "owner_node": "node-A", "owner_epoch": 7, "lease_term": 7, "lease_epoch": 7, "lease_sequence": 70, "lease_state": "LEADER", "lease_expires_at_ms": time.Now().Add(time.Hour).UnixMilli(), "lease_lost_count": 0, "pending": 0, "redirty": 0, "unconfirmed": 0, "queue_depth": 0, "pending_bytes": 0, "in_flight_publishes": 0, "queued_flush_publishes": 0, "rejected_publishes": 0, "coalesced_publishes": 0, "last_success_ms": time.Now().UnixMilli(), "last_error": "", "config": map[string]any{"world_data_enabled": true}, "compat": map[string]any{"saveddata_enabled": true, "strict": true, "require_saved_data": true, "check_world_data": true, "parallel_publish": true, "batch_publish": true, "lease_fast_path": true, "startup_retry": true}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/loom/v1/global-world-data-readiness" {
 			http.NotFound(w, r)
@@ -960,6 +960,11 @@ func TestBridgePRAHTTPRuntimeMode(t *testing.T) {
 	gm, _ := g.Result.(map[string]any)
 	if gm == nil || gm["source"] != "shreddedpaper-runtime" || gm["owner_epoch"] != float64(7) || gm["runtime_commit"] != commit {
 		t.Fatalf("global_readiness runtime raw fields: %v", g.Result)
+	}
+	for _, key := range []string{"queue_depth", "pending_bytes", "in_flight_publishes", "queued_flush_publishes", "rejected_publishes", "coalesced_publishes", "lease_term", "last_success_ms", "startup_state", "config", "compat"} {
+		if _, ok := gm[key]; !ok {
+			t.Fatalf("global_readiness raw field %s missing: %v", key, gm)
+		}
 	}
 	s.call("global_save", nil)
 	s.call("player_join", map[string]any{"player": "P1", "unit": "U1"})
