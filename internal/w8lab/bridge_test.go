@@ -710,6 +710,22 @@ func TestBridgeRejectsUnsafeLabPaths(t *testing.T) {
 		_ = b.Close(context.Background())
 		t.Fatalf("invalid authority binary accepted")
 	}
+	// Arbitrary system binary and unsafe PR A status path rejected.
+	o = base
+	o.LabRoot = filepath.Join(t.TempDir(), "lab")
+	o.RunID = "r1"
+	o.WorldID = "w8-lab-overworld-r1"
+	o.AuthorityBinary = "/bin/true"
+	if b, err := NewBridge(o); err == nil {
+		_ = b.Close(context.Background())
+		t.Fatalf("system binary /bin/true accepted")
+	}
+	o.AuthorityBinary = testBins.authority
+	o.PRAStatusFile = "/home/wuyi/nas-chishi/status.json"
+	if b, err := NewBridge(o); err == nil {
+		_ = b.Close(context.Background())
+		t.Fatalf("unsafe PR A status path accepted")
+	}
 	// Valid lab under temp root.
 	o = base
 	o.LabRoot = filepath.Join(t.TempDir(), "lab")
@@ -819,4 +835,61 @@ func TestBridgeDefaultCanonicalWorld(t *testing.T) {
 		t.Fatalf("run.json world metadata: %v", meta)
 	}
 	_ = b.Close(context.Background())
+}
+
+func TestBridgeEventSeqGlobalMonotonic(t *testing.T) {
+	s := startBridge(t, "30000")
+	var all []map[string]any
+	call := func(op string, params map[string]any) BridgeResponse {
+		r := s.call(op, params)
+		all = append(all, r.Events...)
+		return r
+	}
+	call("start_authority", nil)
+	call("start_node", map[string]any{"node": "node-A"})
+	call("start_node", map[string]any{"node": "node-B"})
+	call("create_unit", map[string]any{"unit_id": "U1", "owner": "node-A"})
+	call("create_unit", map[string]any{"unit_id": "U2", "owner": "node-B"})
+	call("tick", map[string]any{"unit": "U1", "ticks": 1})
+	call("tick", map[string]any{"unit": "U2", "ticks": 1})
+	call("player_join", map[string]any{"player": "P1", "unit": "U1"})
+	call("write", map[string]any{"unit": "U1", "player": "P1"})
+	call("save", map[string]any{"unit": "U1"})
+	call("checkpoint", map[string]any{"unit": "U1"})
+	call("start_replica_observer", nil)
+	call("replica_read", map[string]any{"unit": "U1"})
+	if len(all) == 0 {
+		t.Fatal("no events")
+	}
+	last := int64(0)
+	actors := map[string]bool{}
+	dataSeqEvents := map[string]bool{}
+	for i, e := range all {
+		seq, ok := e["seq"].(float64)
+		if !ok || int64(seq) <= last {
+			t.Fatalf("event[%d] seq=%v last=%d event=%v actor=%v", i, e["seq"], last, e["event"], e["actor"])
+		}
+		last = int64(seq)
+		if a, ok := e["actor"].(string); ok {
+			actors[a] = true
+		}
+		if ev, _ := e["event"].(string); ev == "TICK_ACCEPTED" || ev == "WRITE_ACCEPTED" || ev == "SAVE_COMMIT" || ev == "CHECKPOINT_COMMIT" || ev == "REPLICA_READ" {
+			if _, ok := e["data_seq"]; !ok {
+				t.Fatalf("event %s missing data_seq: %v", ev, e)
+			}
+			dataSeqEvents[ev] = true
+		}
+	}
+	if !actors["authority"] || !actors["node-A"] || !actors["node-B"] || !actors["replica"] {
+		t.Fatalf("expected authority/node-A/node-B/replica actors, got %v", actors)
+	}
+	for _, ev := range []string{"TICK_ACCEPTED", "WRITE_ACCEPTED", "SAVE_COMMIT", "CHECKPOINT_COMMIT", "REPLICA_READ"} {
+		if !dataSeqEvents[ev] {
+			t.Fatalf("missing event %s with data_seq", ev)
+		}
+	}
+	s.call("shutdown", nil)
+	_, _ = s.cmd.Process.Wait()
+	s.cmd.ProcessState = &os.ProcessState{}
+	t.Cleanup(func() { s.cmd.ProcessState = nil })
 }

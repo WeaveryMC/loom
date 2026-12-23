@@ -266,7 +266,7 @@ func (b *Bridge) opTick(ctx context.Context, req BridgeRequest) (any, error) {
 		b.emit(u.Owner, "TICK_REJECTED", map[string]any{"unit_id": u.UnitID, "epoch": u.OwnershipEpoch, "reason": err.Error()})
 		return map[string]any{"accepted": false, "unit_id": u.UnitID}, nil
 	}
-	b.emit(u.Owner, "TICK_ACCEPTED", map[string]any{"unit_id": u.UnitID, "epoch": u.OwnershipEpoch, "ticks": q.Ticks, "seq": jsonUint(out["seq"]), "checksum": out["checksum"]})
+	b.emit(u.Owner, "TICK_ACCEPTED", map[string]any{"unit_id": u.UnitID, "epoch": u.OwnershipEpoch, "ticks": q.Ticks, "data_seq": jsonUint(out["seq"]), "checksum": out["checksum"]})
 	b.emitAuthoritySnapshot(ctx)
 	return out, nil
 }
@@ -373,7 +373,7 @@ func (b *Bridge) opWrite(ctx context.Context, req BridgeRequest) (any, error) {
 		b.emit(actor, "WRITE_REJECTED", fields)
 		return map[string]any{"accepted": false, "unit_id": u.UnitID, "reason": err.Error()}, nil
 	}
-	fields := map[string]any{"unit_id": u.UnitID, "epoch": u.OwnershipEpoch, "actor": actor, "seq": jsonUint(out["seq"]), "checksum": out["checksum"]}
+	fields := map[string]any{"unit_id": u.UnitID, "epoch": u.OwnershipEpoch, "actor": actor, "data_seq": jsonUint(out["seq"]), "checksum": out["checksum"]}
 	if q.Player != "" {
 		fields["player"] = q.Player
 	}
@@ -407,8 +407,8 @@ func (b *Bridge) opSave(ctx context.Context, req BridgeRequest) (any, error) {
 		}
 		return map[string]any{"accepted": false, "unit_id": u.UnitID, "reason": err.Error()}, nil
 	}
-	b.emit(u.Owner, "SAVE_COMMIT", map[string]any{"unit_id": u.UnitID, "epoch": u.OwnershipEpoch, "seq": jsonUint(out["seq"]), "checksum": out["checksum"], "accepted": true})
-	b.emit(u.Owner, "CHECKPOINT_COMMIT", map[string]any{"unit_id": u.UnitID, "epoch": u.OwnershipEpoch, "seq": jsonUint(out["checkpoint_seq"]), "checksum": out["checkpoint_checksum"]})
+	b.emit(u.Owner, "SAVE_COMMIT", map[string]any{"unit_id": u.UnitID, "epoch": u.OwnershipEpoch, "data_seq": jsonUint(out["seq"]), "checksum": out["checksum"], "accepted": true})
+	b.emit(u.Owner, "CHECKPOINT_COMMIT", map[string]any{"unit_id": u.UnitID, "epoch": u.OwnershipEpoch, "data_seq": jsonUint(out["checkpoint_seq"]), "checkpoint_seq": jsonUint(out["checkpoint_seq"]), "checksum": out["checkpoint_checksum"]})
 	b.emitAuthoritySnapshot(ctx)
 	return out, nil
 }
@@ -428,7 +428,7 @@ func (b *Bridge) opCheckpoint(ctx context.Context, req BridgeRequest) (any, erro
 	if err := b.nodeCall(ctx, u.Owner, "checkpoint", map[string]any{"unit": u.UnitID}, &out); err != nil {
 		return nil, err
 	}
-	b.emit(u.Owner, "CHECKPOINT_COMMIT", map[string]any{"unit_id": u.UnitID, "epoch": u.OwnershipEpoch, "seq": jsonUint(out["seq"]), "checksum": out["checksum"]})
+	b.emit(u.Owner, "CHECKPOINT_COMMIT", map[string]any{"unit_id": u.UnitID, "epoch": u.OwnershipEpoch, "data_seq": jsonUint(out["seq"]), "checksum": out["checksum"]})
 	return out, nil
 }
 

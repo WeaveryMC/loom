@@ -109,6 +109,17 @@ func validateBinary(name, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	allowed := []string{filepath.Clean(os.TempDir()), "/home/wuyi/b1-w8-lab", "/home/wuyi/b1-w8-evidence"}
+	ok := false
+	for _, prefix := range allowed {
+		if underPrefix(eval, prefix) {
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		return "", fmt.Errorf("%s binary %q is outside the lab/evidence/temp allowlist", name, eval)
+	}
 	info, err := os.Stat(eval)
 	if err != nil {
 		return "", err

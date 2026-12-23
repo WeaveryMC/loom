@@ -563,7 +563,7 @@ func (b *Bridge) opReplicaRead(ctx context.Context, req BridgeRequest) (any, err
 	}
 	data := map[string]any{"unit_id": q.Unit, "last_seq": jsonUint(out["seq"]), "committed_seq": cseq, "checksum": out["checksum"], "committed_checksum": cchecksum, "epoch": u.OwnershipEpoch, "authority_epoch": u.OwnershipEpoch}
 	b.addSnapshot("replica", data)
-	b.emit("replica", "REPLICA_READ", map[string]any{"unit_id": q.Unit, "accepted": true, "seq": data["last_seq"], "checksum": data["checksum"]})
+	b.emit("replica", "REPLICA_READ", map[string]any{"unit_id": q.Unit, "accepted": true, "data_seq": data["last_seq"], "checksum": data["checksum"]})
 	return map[string]any{"accepted": true, "unit_id": q.Unit, "seq": data["last_seq"], "checksum": data["checksum"]}, nil
 }
 
