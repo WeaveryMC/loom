@@ -2,6 +2,7 @@ package w6entry
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,10 +59,11 @@ func TestW6ReadinessManagerUsesProvidersAndFailsClosed(t *testing.T) {
 	healthReg := unitroute.NewNodeHealthRegistry(clock.Now, 2*time.Second)
 	src := &fakeReadinessSources{unitID: "U1", node: "node-a", owner: "node-a", epoch: 1, auth: 10, now: clock.Now, ttl: time.Second, tick: true, data: true, sub: true, lease: true, health: true}
 	g, err := NewLabGlobalData(PRAModeConfig{SavedDataEnabled: true, Strict: true, RequireSavedData: true, CheckWorldData: true, ParallelPublish: true, BatchPublish: true, LeaseFastPath: true, StartupRetry: true}, clock.Now())
+	g.Now = clock.Now
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1})
+	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, LeaseExpiresAtMs: clock.Now().Add(time.Hour).UnixMilli(), LastSuccessMs: clock.Now().UnixMilli()})
 	m := &ReadinessManager{Units: &fakeUnits{Units: []unitauthority.Unit{unit}}, Tick: src, Data: src, Subscription: src, Global: g, Health: src, Lease: src, Registry: reg, HealthRegistry: healthReg, Now: clock.Now}
 	if err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
@@ -113,7 +115,7 @@ func TestW6ReadinessManagerUsesProvidersAndFailsClosed(t *testing.T) {
 		t.Fatal("node health failure accepted")
 	}
 	src.health = true
-	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, Pending: 1})
+	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, LeaseExpiresAtMs: clock.Now().Add(time.Hour).UnixMilli(), LastSuccessMs: clock.Now().UnixMilli(), Pending: 1})
 	if err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +123,23 @@ func TestW6ReadinessManagerUsesProvidersAndFailsClosed(t *testing.T) {
 	if r.GlobalWorldDataReady {
 		t.Fatalf("global pending accepted: %+v", r)
 	}
-	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1})
+	for name, mutate := range map[string]func(*GlobalWorldDataStatus){
+		"lease_expired":        func(s *GlobalWorldDataStatus) { s.LeaseExpiresAtMs = 1 },
+		"last_success_old":     func(s *GlobalWorldDataStatus) { s.LastSuccessMs = 1 },
+		"last_success_missing": func(s *GlobalWorldDataStatus) { s.LastSuccessMs = 0 },
+	} {
+		s := GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, LeaseExpiresAtMs: clock.Now().Add(time.Hour).UnixMilli(), LastSuccessMs: clock.Now().UnixMilli()}
+		mutate(&s)
+		g.SetStatus(s)
+		if err := m.Refresh(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		r, _ = reg.Get("U1", "node-a", 1)
+		if r.GlobalWorldDataReady {
+			t.Fatalf("%s global accepted: %+v", name, r)
+		}
+	}
+	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, LeaseExpiresAtMs: clock.Now().Add(time.Hour).UnixMilli(), LastSuccessMs: clock.Now().UnixMilli()})
 	if err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -163,10 +181,11 @@ func TestW6ReadinessManagerSameOwnerMultiUnitAggregation(t *testing.T) {
 	u1 := unitauthority.Unit{UnitID: "U1", World: "world", Owner: "node-a", OwnershipEpoch: 1, AuthorityVersion: 10, State: unitauthority.StateActive}
 	u2 := unitauthority.Unit{UnitID: "U2", World: "world", Owner: "node-a", OwnershipEpoch: 1, AuthorityVersion: 11, State: unitauthority.StateActive}
 	g, err := NewLabGlobalData(PRAModeConfig{SavedDataEnabled: true, Strict: true, RequireSavedData: true, CheckWorldData: true, ParallelPublish: true, BatchPublish: true, LeaseFastPath: true, StartupRetry: true}, clock.Now())
+	g.Now = clock.Now
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, Pending: 0, Redirty: 0, Unconfirmed: 0})
+	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, LeaseExpiresAtMs: clock.Now().Add(time.Hour).UnixMilli(), LastSuccessMs: clock.Now().UnixMilli(), Pending: 0, Redirty: 0, Unconfirmed: 0})
 	for _, order := range [][]string{{"U1", "U2"}, {"U2", "U1"}} {
 		units := []unitauthority.Unit{}
 		for _, id := range order {
@@ -218,14 +237,104 @@ func TestW6ReadinessManagerSameOwnerMultiUnitAggregation(t *testing.T) {
 	}
 }
 
-func TestW6ReadinessManagerRejectsMissingIdentityAndBadFreshness(t *testing.T) {
+func TestW6ReadinessManagerClearsRemovedUnitsAndOwnersAndReAdds(t *testing.T) {
 	clock := &testClock{t: time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)}
-	unit := unitauthority.Unit{UnitID: "U1", World: "world", Owner: "node-a", OwnershipEpoch: 1, AuthorityVersion: 10, State: unitauthority.StateActive}
+	u1 := unitauthority.Unit{UnitID: "U1", World: "world", Owner: "node-a", OwnershipEpoch: 1, AuthorityVersion: 10, State: unitauthority.StateActive}
+	u2 := unitauthority.Unit{UnitID: "U2", World: "world", Owner: "node-b", OwnershipEpoch: 1, AuthorityVersion: 11, State: unitauthority.StateActive}
+	reg := unitroute.NewReadinessRegistry(clock.Now, 2*time.Second)
+	healthReg := unitroute.NewNodeHealthRegistry(clock.Now, 2*time.Second)
+	src := &multiUnitReadinessSources{units: map[string]unitauthority.Unit{"U1": u1, "U2": u2}, lease: map[string]bool{"U1": true, "U2": true}, health: map[string]bool{"node-a": true, "node-b": true}, now: clock.Now}
 	g, err := NewLabGlobalData(PRAModeConfig{SavedDataEnabled: true, Strict: true, RequireSavedData: true, CheckWorldData: true, ParallelPublish: true, BatchPublish: true, LeaseFastPath: true, StartupRetry: true}, clock.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1})
+	g.Now = clock.Now
+	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, LeaseExpiresAtMs: clock.Now().Add(time.Hour).UnixMilli(), LastSuccessMs: clock.Now().UnixMilli()})
+	units := &fakeUnits{Units: []unitauthority.Unit{u1, u2}}
+	m := &ReadinessManager{Units: units, Tick: src, Data: src, Subscription: src, Global: g, Health: src, Lease: src, Registry: reg, HealthRegistry: healthReg, Now: clock.Now}
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !healthReg.Healthy("node-a") || !healthReg.Healthy("node-b") {
+		t.Fatal("initial owners not healthy")
+	}
+	// Remove U2/node-b: stale unit registry and node health must be cleared.
+	units.Units = []unitauthority.Unit{u1}
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reg.Get("U2", "node-b", 1); ok {
+		t.Fatal("removed U2 readiness not cleared")
+	}
+	if healthReg.Healthy("node-b") {
+		t.Fatal("removed node-b health not cleared")
+	}
+	if r, ok := reg.Get("U1", "node-a", 1); !ok || !r.AllReady() || !healthReg.Healthy("node-a") {
+		t.Fatalf("U1 affected by U2 removal: %+v ok=%v", r, ok)
+	}
+	// Re-add U2: it must become ready again (no stale seen-state suppression).
+	units.Units = []unitauthority.Unit{u1, u2}
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if r, ok := reg.Get("U2", "node-b", 1); !ok || !r.AllReady() || !healthReg.Healthy("node-b") {
+		t.Fatalf("re-added U2 not ready: %+v ok=%v", r, ok)
+	}
+	// Remove all: every remembered unit/owner entry is cleared.
+	units.Units = nil
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"U1", "U2"} {
+		if _, ok := reg.Get(id, "node-a", 1); ok {
+			if _, ok2 := reg.Get(id, "node-b", 1); ok2 || id == "U1" {
+				t.Fatalf("removed %s still registered", id)
+			}
+		}
+	}
+	if healthReg.Healthy("node-a") || healthReg.Healthy("node-b") {
+		t.Fatal("owner health not cleared after all units removed")
+	}
+}
+
+func TestW6ReadinessManagerConcurrentRefresh(t *testing.T) {
+	clock := &testClock{t: time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)}
+	unit := unitauthority.Unit{UnitID: "U1", World: "world", Owner: "node-a", OwnershipEpoch: 1, AuthorityVersion: 10, State: unitauthority.StateActive}
+	reg := unitroute.NewReadinessRegistry(clock.Now, 2*time.Second)
+	healthReg := unitroute.NewNodeHealthRegistry(clock.Now, 2*time.Second)
+	src := &fakeReadinessSources{unitID: "U1", node: "node-a", owner: "node-a", epoch: 1, auth: 10, now: clock.Now, ttl: time.Second, tick: true, data: true, sub: true, lease: true, health: true}
+	g, err := NewLabGlobalData(PRAModeConfig{SavedDataEnabled: true, Strict: true, RequireSavedData: true, CheckWorldData: true, ParallelPublish: true, BatchPublish: true, LeaseFastPath: true, StartupRetry: true}, clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Now = clock.Now
+	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, LeaseExpiresAtMs: clock.Now().Add(time.Hour).UnixMilli(), LastSuccessMs: clock.Now().UnixMilli()})
+	m := &ReadinessManager{Units: &fakeUnits{Units: []unitauthority.Unit{unit}}, Tick: src, Data: src, Subscription: src, Global: g, Health: src, Lease: src, Registry: reg, HealthRegistry: healthReg, Now: clock.Now}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := m.Refresh(context.Background()); err != nil {
+				t.Errorf("concurrent refresh: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if r, ok := reg.Get("U1", "node-a", 1); !ok || !r.AllReady() || !healthReg.Healthy("node-a") {
+		t.Fatalf("concurrent final state: %+v ok=%v health=%v", r, ok, healthReg.Healthy("node-a"))
+	}
+}
+
+func TestW6ReadinessManagerRejectsMissingIdentityAndBadFreshness(t *testing.T) {
+	clock := &testClock{t: time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)}
+	unit := unitauthority.Unit{UnitID: "U1", World: "world", Owner: "node-a", OwnershipEpoch: 1, AuthorityVersion: 10, State: unitauthority.StateActive}
+	g, err := NewLabGlobalData(PRAModeConfig{SavedDataEnabled: true, Strict: true, RequireSavedData: true, CheckWorldData: true, ParallelPublish: true, BatchPublish: true, LeaseFastPath: true, StartupRetry: true}, clock.Now())
+	g.Now = clock.Now
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, LeaseExpiresAtMs: clock.Now().Add(time.Hour).UnixMilli(), LastSuccessMs: clock.Now().UnixMilli()})
 	cases := []struct {
 		name   string
 		mutate func(*fakeReadinessSources, *ReadinessManager)

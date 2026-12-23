@@ -133,7 +133,7 @@ func (r *EntryRouter) Resolve(ctx context.Context, req EntryRequest) (EntryDecis
 	}
 	base.RouteVersion = route.RouteVersion
 	gs, err := r.Global.GlobalWorldDataReady()
-	if err != nil || !globalStatusReady(gs) {
+	if err != nil || !globalStatusReady(gs, now) {
 		return decision(DecisionRetry, "global_worlddata_unavailable", base), ErrGlobalUnavailable
 	}
 	var rec session.Record

@@ -88,7 +88,8 @@ func TestW6RealReadinessW1W2W3W5Integration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	global.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1})
+	global.Now = clock.Now
+	global.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, LeaseExpiresAtMs: clock.Now().Add(time.Hour).UnixMilli(), LastSuccessMs: clock.Now().UnixMilli()})
 	mgr := &ReadinessManager{Units: store, Tick: &AuthorityTickSource{Authority: store, Now: clock.Now, TTL: 2 * time.Second}, Data: dataSrc, Subscription: sub, Global: global, Health: healthSrc, Lease: &AuthorityLeaseSource{Authority: store, Now: clock.Now, TTL: 2 * time.Second}, Registry: readiness, HealthRegistry: health, Now: clock.Now}
 	if err := mgr.Refresh(ctx); err != nil {
 		t.Fatal(err)
@@ -155,7 +156,7 @@ func TestW6RealReadinessW1W2W3W5Integration(t *testing.T) {
 	}
 	healthSrc.Heartbeat("node-a", clock.Now())
 	// Global readiness pending fails closed.
-	global.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, Pending: 1})
+	global.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, LeaseExpiresAtMs: clock.Now().Add(time.Hour).UnixMilli(), LastSuccessMs: clock.Now().UnixMilli(), Pending: 1})
 	if err := mgr.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +166,7 @@ func TestW6RealReadinessW1W2W3W5Integration(t *testing.T) {
 	if dec, err := router.Resolve(ctx, req); err == nil || dec.Decision != DecisionRetry {
 		t.Fatalf("global pending route: %+v %v", dec, err)
 	}
-	global.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1})
+	global.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, LeaseExpiresAtMs: clock.Now().Add(time.Hour).UnixMilli(), LastSuccessMs: clock.Now().UnixMilli()})
 	if err := mgr.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}

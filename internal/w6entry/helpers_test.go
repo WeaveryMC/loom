@@ -126,7 +126,7 @@ func newEntryFixture(t *testing.T) *entryFixture {
 	f.units = &fakeUnits{Units: []unitauthority.Unit{unit}}
 	f.routes = &fakeRoutes{Entries: map[string]unitroute.RouteEntry{"U1": route}}
 	f.sessions = &fakeSessions{Records: map[string]session.Record{"P1": sess}}
-	f.global = &fakeGlobal{Status: GlobalWorldDataStatus{Ready: true, ConfigOK: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, Source: "test", ObservedAt: now}}
+	f.global = &fakeGlobal{Status: GlobalWorldDataStatus{Ready: true, ConfigOK: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, LeaseExpiresAtMs: now.Add(time.Hour).UnixMilli(), LastSuccessMs: now.UnixMilli(), Source: "test", ObservedAt: now}}
 	f.modes = modes
 	f.marker = marker
 	f.router = &EntryRouter{Units: f.units, Routes: f.routes, Sessions: f.sessions, Global: f.global, Auth: StaticAuthenticator{Tokens: map[string]Principal{"tok": {Subject: "subject-1", PlayerID: "P1", WorldID: "world"}}}, Modes: &ModeGuard{Authority: modes, Marker: marker}, Hints: verifier, Now: clock.Now}

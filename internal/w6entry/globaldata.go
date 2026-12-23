@@ -44,26 +44,42 @@ const (
 
 // GlobalWorldDataStatus is the read-only PR A readiness/status projection.
 type GlobalWorldDataStatus struct {
-	Ready         bool         `json:"ready"`
-	ConfigOK      bool         `json:"config_ok"`
-	StartupState  StartupState `json:"startup_state"`
-	OwnerNode     string       `json:"owner_node,omitempty"`
-	OwnerEpoch    uint64       `json:"owner_epoch,omitempty"`
-	LeaseTerm     uint64       `json:"lease_term,omitempty"`
-	Pending       int          `json:"pending"`
-	Redirty       int          `json:"redirty"`
-	Unconfirmed   int          `json:"unconfirmed"`
-	LastSuccessMs int64        `json:"last_success_ms,omitempty"`
-	Source        string       `json:"source"`
-	ObservedAt    time.Time    `json:"observed_at"`
-	Err           string       `json:"err,omitempty"`
+	Ready            bool         `json:"ready"`
+	ConfigOK         bool         `json:"config_ok"`
+	StartupState     StartupState `json:"startup_state"`
+	OwnerNode        string       `json:"owner_node,omitempty"`
+	OwnerEpoch       uint64       `json:"owner_epoch,omitempty"`
+	LeaseTerm        uint64       `json:"lease_term,omitempty"`
+	Pending          int          `json:"pending"`
+	Redirty          int          `json:"redirty"`
+	Unconfirmed      int          `json:"unconfirmed"`
+	LeaseExpiresAtMs int64        `json:"lease_expires_at_ms,omitempty"`
+	LastSuccessMs    int64        `json:"last_success_ms,omitempty"`
+	Source           string       `json:"source"`
+	ObservedAt       time.Time    `json:"observed_at"`
+	Err              string       `json:"err,omitempty"`
 }
+
+// GlobalMaxSuccessAge is the maximum age of the last successful global
+// WorldData publication accepted by the W6 gate.
+const GlobalMaxSuccessAge = 30 * time.Second
 
 // globalStatusReady is the canonical W6 PR A global gate. It is deliberately
 // stricter than the bare Ready flag: config, startup, pending/redirty/
-// unconfirmed, owner and lease term must all be consistent.
-func globalStatusReady(s GlobalWorldDataStatus) bool {
-	return s.Ready && s.ConfigOK && s.StartupState == StartupReady && s.Pending == 0 && s.Redirty == 0 && s.Unconfirmed == 0 && s.OwnerNode != "" && s.OwnerEpoch > 0 && s.LeaseTerm > 0
+// unconfirmed, owner/epoch/lease-term, live lease expiry and recent last
+// success must all be consistent. now is the caller's authoritative clock.
+func globalStatusReady(s GlobalWorldDataStatus, now time.Time) bool {
+	if !(s.Ready && s.ConfigOK && s.StartupState == StartupReady && s.Pending == 0 && s.Redirty == 0 && s.Unconfirmed == 0 && s.OwnerNode != "" && s.OwnerEpoch > 0 && s.LeaseTerm > 0) {
+		return false
+	}
+	nowMs := now.UnixMilli()
+	if s.LeaseExpiresAtMs <= nowMs {
+		return false
+	}
+	if s.LastSuccessMs <= 0 || s.LastSuccessMs > nowMs+readinessSkew.Milliseconds() {
+		return false
+	}
+	return nowMs-s.LastSuccessMs <= GlobalMaxSuccessAge.Milliseconds()
 }
 
 // LabGlobalData is a lab PR A adapter; it exposes the read-only status and
@@ -73,6 +89,7 @@ type LabGlobalData struct {
 	mu     sync.RWMutex
 	config PRAModeConfig
 	status GlobalWorldDataStatus
+	Now    func() time.Time
 }
 
 func NewLabGlobalData(config PRAModeConfig, now time.Time) (*LabGlobalData, error) {
@@ -82,11 +99,18 @@ func NewLabGlobalData(config PRAModeConfig, now time.Time) (*LabGlobalData, erro
 	return &LabGlobalData{config: config, status: GlobalWorldDataStatus{ConfigOK: true, StartupState: StartupRestoring, Source: "pr-a-lab", ObservedAt: now}}, nil
 }
 
+func (g *LabGlobalData) now() time.Time {
+	if g.Now != nil {
+		return g.Now()
+	}
+	return time.Now()
+}
+
 func (g *LabGlobalData) SetStatus(s GlobalWorldDataStatus) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	s.Source = "pr-a-lab"
-	s.ObservedAt = time.Now()
+	s.ObservedAt = g.now()
 	s.ConfigOK = true
 	g.status = s
 }
@@ -101,7 +125,7 @@ func (g *LabGlobalData) GlobalWorldDataReady() (GlobalWorldDataStatus, error) {
 		s.Err = err.Error()
 		return s, err
 	}
-	if !globalStatusReady(s) {
+	if !globalStatusReady(s, g.now()) {
 		s.Ready = false
 	}
 	return s, nil

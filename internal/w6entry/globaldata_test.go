@@ -31,20 +31,22 @@ func TestW6PRAModeConfigAndGlobalStatus(t *testing.T) {
 			}
 		})
 	}
-	g, err := NewLabGlobalData(good, time.Now())
+	now := time.Now()
+	g, err := NewLabGlobalData(good, now)
 	if err != nil {
 		t.Fatal(err)
 	}
+	g.Now = func() time.Time { return now }
 	s, err := g.GlobalWorldDataReady()
 	if err != nil || s.Ready {
 		t.Fatalf("initial global status: %+v %v", s, err)
 	}
-	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 2, Pending: 0, Redirty: 0, Unconfirmed: 0})
+	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 2, LeaseExpiresAtMs: now.Add(time.Hour).UnixMilli(), LastSuccessMs: now.UnixMilli(), Pending: 0, Redirty: 0, Unconfirmed: 0})
 	s, err = g.GlobalWorldDataReady()
 	if err != nil || !s.Ready {
 		t.Fatalf("ready global status: %+v %v", s, err)
 	}
-	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, Pending: 1})
+	g.SetStatus(GlobalWorldDataStatus{Ready: true, StartupState: StartupReady, LeaseExpiresAtMs: now.Add(time.Hour).UnixMilli(), LastSuccessMs: now.UnixMilli(), Pending: 1})
 	s, err = g.GlobalWorldDataReady()
 	if err != nil || s.Ready {
 		t.Fatalf("pending must fail ready: %+v %v", s, err)
@@ -168,18 +170,23 @@ func TestW6BoundedPublisherDuplicateAndBlockedTarget(t *testing.T) {
 
 func TestW6LabGlobalDataNormalizesMalformedStatus(t *testing.T) {
 	good := PRAModeConfig{SavedDataEnabled: true, Strict: true, RequireSavedData: true, CheckWorldData: true, ParallelPublish: true, BatchPublish: true, LeaseFastPath: true, StartupRetry: true}
-	g, err := NewLabGlobalData(good, time.Now())
+	now := time.Now()
+	g, err := NewLabGlobalData(good, now)
 	if err != nil {
 		t.Fatal(err)
 	}
+	g.Now = func() time.Time { return now }
 	for _, mutate := range []func(*GlobalWorldDataStatus){
 		func(s *GlobalWorldDataStatus) { s.StartupState = StartupRestoring },
 		func(s *GlobalWorldDataStatus) { s.Pending = 1 },
 		func(s *GlobalWorldDataStatus) { s.OwnerNode = "" },
 		func(s *GlobalWorldDataStatus) { s.OwnerEpoch = 0 },
 		func(s *GlobalWorldDataStatus) { s.LeaseTerm = 0 },
+		func(s *GlobalWorldDataStatus) { s.LeaseExpiresAtMs = 1 },
+		func(s *GlobalWorldDataStatus) { s.LastSuccessMs = 1 },
+		func(s *GlobalWorldDataStatus) { s.LastSuccessMs = 0 },
 	} {
-		s := GlobalWorldDataStatus{Ready: true, ConfigOK: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1}
+		s := GlobalWorldDataStatus{Ready: true, ConfigOK: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, LeaseExpiresAtMs: now.Add(time.Hour).UnixMilli(), LastSuccessMs: now.UnixMilli()}
 		mutate(&s)
 		g.SetStatus(s)
 		out, err := g.GlobalWorldDataReady()
