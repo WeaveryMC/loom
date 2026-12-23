@@ -9,6 +9,9 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Properties;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -54,6 +57,7 @@ final class FrontConfig {
     static FrontConfig load(Path dataDirectory) throws Exception {
         Path file = dataDirectory.resolve(CHART_PATH);
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) throw new FrontReject("config_missing");
+        rejectDuplicateKeys(file);
         Properties p = new Properties();
         try (InputStream in = Files.newInputStream(file)) { p.load(in); }
         for (String key : p.stringPropertyNames()) {
@@ -105,6 +109,51 @@ final class FrontConfig {
         String value = p.getProperty(key);
         if (value == null || value.isEmpty()) throw new FrontReject("missing_config_" + key);
         return value;
+    }
+
+    private static void rejectDuplicateKeys(Path file) throws Exception {
+        List<String> lines = Files.readAllLines(file, java.nio.charset.StandardCharsets.ISO_8859_1);
+        List<String> logical = new ArrayList<>();
+        StringBuilder current = null;
+        for (String raw : lines) {
+            String line = raw.stripLeading();
+            if (current == null) {
+                if (line.isEmpty() || line.startsWith("#") || line.startsWith("!") || line.startsWith("\uFEFF")) continue;
+                current = new StringBuilder(line);
+            } else {
+                current.append(line);
+            }
+            if (endsWithOddBackslash(current)) {
+                current.setLength(current.length() - 1);
+            } else {
+                logical.add(current.toString());
+                current = null;
+            }
+        }
+        if (current != null && endsWithOddBackslash(current)) current.setLength(current.length() - 1);
+        if (current != null) logical.add(current.toString());
+        Set<String> seen = new HashSet<>();
+        for (String line : logical) {
+            int end = 0;
+            while (end < line.length()) {
+                char c = line.charAt(end);
+                if (c == '\\') {
+                    end += 2;
+                    continue;
+                }
+                if (c == '=' || c == ':' || Character.isWhitespace(c)) break;
+                end++;
+            }
+            if (end > line.length()) end = line.length();
+            String key = line.substring(0, end);
+            if (!seen.add(key)) throw new FrontReject("duplicate_config_key");
+        }
+    }
+
+    private static boolean endsWithOddBackslash(CharSequence value) {
+        int count = 0;
+        for (int i = value.length() - 1; i >= 0 && value.charAt(i) == '\\'; i--) count++;
+        return (count & 1) == 1;
     }
 
     private static int integer(Properties p, String key, int defaultValue, int max) {

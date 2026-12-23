@@ -76,7 +76,7 @@ final class Protocol {
         return o.toString();
     }
 
-    static AdmitResult parseAdmitResponse(String body, String expectedRequestId, FrontConfig cfg, long nowMs) {
+    static AdmitResult parseAdmitResponse(String body, String expectedRequestId, String expectedPlayerUuid, FrontConfig cfg, long nowMs) {
         JsonObject o = StrictJson.object(StrictJson.parse(body, 16 * 1024));
         StrictJson.checkKeys(o, ADMIT_KEYS, Set.of("schema", "request_id", "decision", "reason", "entry_world", "pr_a_world",
                 "mapping_revision", "mode", "owner_node", "unit_id", "ownership_epoch", "authority_version", "route_version",
@@ -88,7 +88,7 @@ final class Protocol {
         if (!"route".equals(decision)) throw new FrontReject("admission_" + decision + "_" + safeToken(reason));
         if (!o.has("selection_grant")) throw new FrontReject("selection_grant_missing");
         Envelope env = parseEnvelope(StrictJson.objectField(o, "selection_grant"));
-        Grant grant = parseGrant(env.payloadB64());
+        Grant grant = parseGrant(env.payloadB64(), nowMs);
         String entryWorld = StrictJson.string(o, "entry_world");
         String praWorld = StrictJson.string(o, "pr_a_world");
         long mapping = StrictJson.longValue(o, "mapping_revision");
@@ -109,6 +109,7 @@ final class Protocol {
             throw new FrontReject("admission_grant_binding_mismatch");
         }
         if (!cfg.frontId.equals(grant.ingressEndpointId())) throw new FrontReject("grant_ingress_mismatch");
+        if (!grant.playerUuid().equals(expectedPlayerUuid)) throw new FrontReject("grant_player_mismatch");
         HostPort.parseLoopback(backend); // bridge API endpoint, never the game backend
         if (expires <= nowMs) throw new FrontReject("admission_grant_expired");
         return new AdmitResult(expectedRequestId, decision, reason, entryWorld, praWorld, mapping, mode, owner, unit,
@@ -154,7 +155,7 @@ final class Protocol {
         return new Envelope(schema, payloadB64, keyId, signatureB64);
     }
 
-    static Grant parseGrant(String payloadB64) {
+    static Grant parseGrant(String payloadB64, long nowMs) {
         byte[] raw = decodeB64Strict(payloadB64);
         JsonObject o;
         try { o = StrictJson.object(StrictJson.parse(new String(raw, java.nio.charset.StandardCharsets.UTF_8), 8 * 1024)); }
@@ -171,7 +172,9 @@ final class Protocol {
         if (!isLowerHex(g.grantId(), 16) || !isLowerHex(g.nonce(), 16) || !isLowerHex(g.controlEpoch(), 16)
                 || !canonicalUuid(g.playerUuid()) || !MODE_UNITIZED.equals(g.mode()) || g.mappingRevision() <= 0 || g.ownershipEpoch() <= 0
                 || g.authorityVersion() <= 0 || g.routeVersion() <= 0 || g.revision() <= 0 || g.issuedAtMs() <= 0
-                || g.expiresAtMs() <= g.issuedAtMs() || g.expiresAtMs() - g.issuedAtMs() > 5000 || g.anchor().ownerEpoch() <= 0
+                || g.issuedAtMs() > nowMs + 2000 || g.expiresAtMs() <= g.issuedAtMs() || g.expiresAtMs() - g.issuedAtMs() > 5000
+                || !validIdentifier(g.ownerNode()) || !validIdentifier(g.unitId()) || !validIdentifier(g.ingressEndpointId())
+                || !validIdentifier(g.anchor().ownerNode()) || g.anchor().ownerEpoch() <= 0
                 || g.anchor().leaseTerm() <= 0 || g.anchor().leaseExpiresAtMs() < g.expiresAtMs()) {
             throw new FrontReject("grant_payload_invalid");
         }
@@ -214,6 +217,10 @@ final class Protocol {
     static boolean canonicalUuid(String value) {
         if (value == null || !value.equals(value.toLowerCase())) return false;
         try { return UUID.fromString(value).toString().equals(value); } catch (Exception e) { return false; }
+    }
+
+    private static boolean validIdentifier(String value) {
+        return value != null && value.matches("[A-Za-z0-9._:-]{1,128}");
     }
 
     private static String safeToken(String value) {

@@ -29,7 +29,7 @@ class SourceIpAllowlistTest {
         assertTrue(allow.allowed(InetAddress.getByName("8.8.8.8")));
         assertTrue(allow.allowed(InetAddress.getByName("2606:4700:4700::1111")));
         assertFalse(allow.allowed(InetAddress.getByName("127.0.0.1")));
-        for (String cidr : new String[]{"127.0.0.1/32", "10.0.0.0/8", "100.64.0.0/10", "192.168.1.0/24", "::1/128", "fc00::/7", "fe80::/10", "2001:db8::/32", "0.0.0.0/0"}) {
+        for (String cidr : new String[]{"127.0.0.1/32", "10.0.0.0/8", "100.64.0.0/10", "192.168.1.0/24", "192.88.99.0/24", "::1/128", "fc00::/7", "fe80::/10", "2001:db8::/32", "2001::/32", "2002::/16", "3ffe::/16", "0.0.0.0/0"}) {
             assertThrows(FrontReject.class, () -> SourceIpAllowlist.parse(cidr, "public"), cidr);
         }
     }

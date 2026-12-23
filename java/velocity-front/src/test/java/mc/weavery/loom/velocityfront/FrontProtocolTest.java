@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class FrontProtocolTest {
     private static final String S = "0123456789abcdef0123456789abcdef";
+    private static final String U = "0f108f32-520e-349c-81c4-3784941977eb";
 
     private static FrontConfig cfg() {
         SourceIpAllowlist allow = SourceIpAllowlist.parse("127.0.0.0/8,::1/128", "lab");
@@ -45,21 +46,27 @@ class FrontProtocolTest {
     @Test void admitResponseParsesGrantAndRejectsBadBinding() {
         FrontConfig cfg = cfg();
         String body = admitResponse();
-        Protocol.AdmitResult admit = Protocol.parseAdmitResponse(body, S, cfg, 2000);
+        Protocol.AdmitResult admit = Protocol.parseAdmitResponse(body, S, U, cfg, 2000);
         assertEquals("route", admit.decision());
         assertEquals("w8-lab", admit.entryWorld());
         assertEquals("127.0.0.1:18201", admit.backendServer());
         assertEquals("0f108f32-520e-349c-81c4-3784941977eb", admit.grant().playerUuid());
         assertEquals(32, admit.grant().grantId().length());
         assertEquals("bridge-1", cfg.bridgeId);
-        assertThrows(FrontReject.class, () -> Protocol.parseAdmitResponse(body, "ffffffffffffffffffffffffffffffff", cfg, 2000));
-        assertThrows(FrontReject.class, () -> Protocol.parseAdmitResponse(admitResponse().replace("\"mode\":\"unitized\"", "\"mode\":\"ModeUnitized\""), S, cfg, 2000));
-        assertThrows(FrontReject.class, () -> Protocol.parseAdmitResponse(body, S, cfg, 999999));
+        assertThrows(FrontReject.class, () -> Protocol.parseAdmitResponse(body, "ffffffffffffffffffffffffffffffff", U, cfg, 2000));
+        assertThrows(FrontReject.class, () -> Protocol.parseAdmitResponse(admitResponse().replace("\"mode\":\"unitized\"", "\"mode\":\"ModeUnitized\""), S, U, cfg, 2000));
+        assertThrows(FrontReject.class, () -> Protocol.parseAdmitResponse(body, S, U, cfg, 999999));
+        FrontReject mismatch = assertThrows(FrontReject.class, () -> Protocol.parseAdmitResponse(body, S, "11111111-1111-3111-8111-111111111111", cfg, 2000));
+        assertEquals("grant_player_mismatch", mismatch.reason);
+        FrontReject future = assertThrows(FrontReject.class, () -> Protocol.parseAdmitResponse(admitResponse("node-a", 5000, 6500), S, U, cfg, 2000));
+        assertEquals("grant_payload_invalid", future.reason);
+        FrontReject noAnchor = assertThrows(FrontReject.class, () -> Protocol.parseAdmitResponse(admitResponse("", 1000, 3000), S, U, cfg, 2000));
+        assertEquals("grant_payload_invalid", noAnchor.reason);
     }
 
     @Test void bridgeRequestAndResponseAreStrict() {
         FrontConfig cfg = cfg();
-        Protocol.AdmitResult admit = Protocol.parseAdmitResponse(admitResponse(), S, cfg, 2000);
+        Protocol.AdmitResult admit = Protocol.parseAdmitResponse(admitResponse(), S, U, cfg, 2000);
         String register = Protocol.buildBridgeRegisterRequest(cfg, S, "127.0.0.1", 2100, admit);
         JsonObject r = StrictJson.object(StrictJson.parse(register, 8 * 1024));
         assertEquals(Set.of("schema", "request_id", "front_id", "bridge_id", "node_id", "player_uuid", "session_epoch", "peer_ip", "grant", "observed_at_ms"), r.keySet());
@@ -76,17 +83,19 @@ class FrontProtocolTest {
         assertTrue(rejected.reason.contains("grant_expired"));
     }
 
-    private static String admitResponse() {
-        String uuid = "0f108f32-520e-349c-81c4-3784941977eb";
+    private static String admitResponse() { return admitResponse("node-a", 1000, 3000); }
+
+    private static String admitResponse(String anchorOwner, long issuedAtMs, long expiresAtMs) {
+        String uuid = U;
         JsonObject anchor = new JsonObject();
-        anchor.addProperty("owner_node", "node-a"); anchor.addProperty("owner_epoch", 1); anchor.addProperty("lease_term", 1); anchor.addProperty("lease_expires_at_ms", 12000);
+        anchor.addProperty("owner_node", anchorOwner); anchor.addProperty("owner_epoch", 1); anchor.addProperty("lease_term", 1); anchor.addProperty("lease_expires_at_ms", expiresAtMs + 9000);
         JsonObject grant = new JsonObject();
         grant.addProperty("grant_id", S); grant.addProperty("player_uuid", uuid); grant.addProperty("entry_world", "w8-lab");
         grant.addProperty("pr_a_world", "w8-lab"); grant.addProperty("mapping_revision", 1); grant.addProperty("mode", "unitized");
         grant.addProperty("owner_node", "node-a"); grant.addProperty("unit_id", "U1"); grant.addProperty("backend_server", "127.0.0.1:18201");
         grant.addProperty("ownership_epoch", 1); grant.addProperty("authority_version", 1); grant.addProperty("route_version", 1); grant.addProperty("session_epoch", 1);
         grant.addProperty("ingress_endpoint_id", "front-1"); grant.addProperty("nonce", S); grant.addProperty("control_epoch", S); grant.addProperty("revision", 1);
-        grant.add("global_anchor", anchor); grant.addProperty("issued_at_ms", 1000); grant.addProperty("expires_at_ms", 3000);
+        grant.add("global_anchor", anchor); grant.addProperty("issued_at_ms", issuedAtMs); grant.addProperty("expires_at_ms", expiresAtMs);
         String payload = grant.toString();
         JsonObject env = new JsonObject();
         env.addProperty("schema", "loom.entry.b.selectiongrant/v1");
@@ -98,7 +107,7 @@ class FrontProtocolTest {
         response.addProperty("entry_world", "w8-lab"); response.addProperty("pr_a_world", "w8-lab"); response.addProperty("mapping_revision", 1);
         response.addProperty("mode", "unitized"); response.addProperty("owner_node", "node-a"); response.addProperty("unit_id", "U1");
         response.addProperty("ownership_epoch", 1); response.addProperty("authority_version", 1); response.addProperty("route_version", 1); response.addProperty("session_epoch", 1);
-        response.addProperty("backend_server", "127.0.0.1:18201"); response.addProperty("expires_at_ms", 3000); response.add("selection_grant", env);
+        response.addProperty("backend_server", "127.0.0.1:18201"); response.addProperty("expires_at_ms", expiresAtMs); response.add("selection_grant", env);
         return response.toString();
     }
 }

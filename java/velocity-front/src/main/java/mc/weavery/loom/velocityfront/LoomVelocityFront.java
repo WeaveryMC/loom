@@ -42,6 +42,7 @@ public final class LoomVelocityFront {
     private final AtomicBoolean ready = new AtomicBoolean(false);
     private final Object endpointLock = new Object();
     private final Map<UUID, ActiveEndpoint> endpoints = new ConcurrentHashMap<>();
+    private final Map<UUID, RouteToken> inflight = new ConcurrentHashMap<>();
     private volatile FrontConfig config;
     private volatile B1ControlClient client;
     private volatile ExecutorService executor;
@@ -125,11 +126,14 @@ public final class LoomVelocityFront {
         logger.info("LOOM_FRONT_EVENT player={} uuid={} protocol={} remote={} initial_present=false source_cidr_allowed=true",
                 playerName, playerUuid, protocol, peerIp);
         final String requestPeerIp = peerIp;
+        final RouteToken routeToken = new RouteToken();
+        RouteToken previous = inflight.put(player.getUniqueId(), routeToken);
+        if (previous != null) previous.cancelled.set(true);
         final CompletableFuture<Void> future = new CompletableFuture<>();
         try {
             executor.execute(() -> {
                 try {
-                    route(player, event, playerUuid, playerName, requestPeerIp, protocol);
+                    route(player, event, playerUuid, playerName, requestPeerIp, protocol, routeToken);
                 } catch (FrontReject e) {
                     logger.warn("LOOM_FRONT_REJECT player={} uuid={} protocol={} remote={} reason={}", playerName, playerUuid, protocol, requestPeerIp, e.reason);
                     disconnect(player);
@@ -137,10 +141,12 @@ public final class LoomVelocityFront {
                     logger.warn("LOOM_FRONT_ERROR player={} uuid={} reason={}", playerName, playerUuid, e.getClass().getSimpleName());
                     disconnect(player);
                 } finally {
+                    inflight.remove(player.getUniqueId(), routeToken);
                     future.complete(null);
                 }
             });
         } catch (RejectedExecutionException e) {
+            inflight.remove(player.getUniqueId(), routeToken);
             reject(player, "executor_unavailable", null);
             future.complete(null);
         }
@@ -148,10 +154,11 @@ public final class LoomVelocityFront {
     }
 
     private void route(Player player, PlayerChooseInitialServerEvent event, String playerUuid, String playerName,
-                       String peerIp, int protocol) {
+                       String peerIp, int protocol, RouteToken token) {
         final FrontConfig cfg = config;
         final B1ControlClient control = client;
         final long now = System.currentTimeMillis();
+        if (!ready.get() || token.cancelled.get()) throw new FrontReject("route_cancelled");
         Protocol.AdmitResult admit = control.admit(playerUuid, playerName, peerIp, now);
         logger.info("LOOM_FRONT_ADMIT player={} uuid={} protocol={} request_id={} decision={} reason={} grant_id={} nonce_hash={} control_epoch={} revision={} owner={} unit={} session_epoch={} backend_server={}",
                 playerName, playerUuid, protocol, admit.requestId(), admit.decision(), safeReason(admit.reason()),
@@ -161,7 +168,9 @@ public final class LoomVelocityFront {
         logger.info("LOOM_FRONT_BRIDGE_REGISTER player={} uuid={} bridge_id={} node_id={} connection_id={} grant_id={} endpoint={} expires_at_ms={}",
                 playerName, playerUuid, bridge.bridgeId(), bridge.nodeId(), bridge.connectionId(), bridge.grantId(),
                 bridge.endpointAddress().authority(), bridge.expiresAtMs());
+        if (!ready.get() || token.cancelled.get()) throw new FrontReject("route_cancelled");
         synchronized (endpointLock) {
+            if (!ready.get() || token.cancelled.get()) throw new FrontReject("route_cancelled");
             cleanupLocked(player.getUniqueId(), "replaced");
             String serverName = "loom-grant-" + admit.grant().grantId();
             if (server.getServer(serverName).isPresent()) throw new FrontReject("dynamic_server_name_conflict");
@@ -169,6 +178,11 @@ public final class LoomVelocityFront {
             RegisteredServer registered = server.registerServer(info);
             ActiveEndpoint active = new ActiveEndpoint(player.getUniqueId(), serverName, info, bridge.expiresAtMs(), bridge.connectionId(), admit.grant().grantId());
             endpoints.put(player.getUniqueId(), active);
+            if (!ready.get() || token.cancelled.get()) {
+                endpoints.remove(player.getUniqueId(), active);
+                server.unregisterServer(info);
+                throw new FrontReject("route_cancelled");
+            }
             try {
                 event.setInitialServer(registered);
             } catch (RuntimeException e) {
@@ -181,19 +195,23 @@ public final class LoomVelocityFront {
                 expiry.schedule(() -> expireEndpoint(player.getUniqueId(), serverName), delay, TimeUnit.MILLISECONDS);
             } catch (RejectedExecutionException ignored) {
             }
-            logger.info("LOOM_FRONT_ROUTE player={} uuid={} grant_id={} server_name={} endpoint={} endpoint_lifecycle=registered one_time=true backend_connects_before_grant=0",
+            logger.info("LOOM_FRONT_ROUTE player={} uuid={} grant_id={} server_name={} endpoint={} endpoint_lifecycle=registered one_time=true backend_connect_policy=no_front_backend_dial backend_connects_before_grant=code_asserted_zero",
                     playerName, playerUuid, admit.grant().grantId(), serverName, bridge.endpointAddress().authority());
         }
     }
 
     @Subscribe
     public void onDisconnect(DisconnectEvent event) {
+        RouteToken token = inflight.remove(event.getPlayer().getUniqueId());
+        if (token != null) token.cancelled.set(true);
         if (ready.get()) cleanup(event.getPlayer().getUniqueId(), "disconnect");
     }
 
     @Subscribe
     public void onProxyShutdown(ProxyShutdownEvent event) {
         ready.set(false);
+        for (RouteToken token : inflight.values()) token.cancelled.set(true);
+        inflight.clear();
         synchronized (endpointLock) {
             for (UUID uuid : endpoints.keySet().toArray(UUID[]::new)) cleanupLocked(uuid, "proxy_shutdown");
         }
@@ -255,6 +273,10 @@ public final class LoomVelocityFront {
 
     private record ActiveEndpoint(UUID playerUuid, String serverName, ServerInfo info, long expiresAtMs,
                                   String connectionId, String grantId) {}
+
+    private static final class RouteToken {
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+    }
 
     /** Canonical offline UUID and strict offline username rule (B1-compatible). */
     static final class OfflineIdentity {

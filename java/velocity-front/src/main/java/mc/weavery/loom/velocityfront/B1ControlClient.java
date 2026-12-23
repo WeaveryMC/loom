@@ -5,6 +5,9 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.TrustManagerFactory;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -81,8 +84,8 @@ final class B1ControlClient {
         long expiresAt = nowMs + cfg.requestTtlMs;
         if (expiresAt <= nowMs || expiresAt - nowMs > 2000) throw new FrontReject("request_ttl_invalid");
         String body = Protocol.buildAdmitRequest(cfg, requestId, nonce, playerUuid, playerName, peerIp, nowMs, expiresAt);
-        HttpResponse<byte[]> response = post(cfg.controlUri, body, Duration.ofMillis(cfg.timeoutMs), 16 * 1024);
-        return Protocol.parseAdmitResponse(decodeUtf8(response.body()), requestId, cfg, System.currentTimeMillis());
+        byte[] response = post(cfg.controlUri, body, Duration.ofMillis(cfg.timeoutMs), 16 * 1024);
+        return Protocol.parseAdmitResponse(decodeUtf8(response), requestId, playerUuid, cfg, System.currentTimeMillis());
     }
 
     Protocol.BridgeEndpoint registerBridge(Protocol.AdmitResult admit, String peerIp, long nowMs) {
@@ -92,30 +95,44 @@ final class B1ControlClient {
         catch (Exception e) { throw new FrontReject("bridge_url_invalid"); }
         String requestId = randomHex(16);
         String body = Protocol.buildBridgeRegisterRequest(cfg, requestId, peerIp, nowMs, admit);
-        HttpResponse<byte[]> response = post(uri, body, Duration.ofMillis(cfg.bridgeTimeoutMs), 8 * 1024);
-        return Protocol.parseBridgeRegisterResponse(decodeUtf8(response.body()), requestId, cfg, admit, System.currentTimeMillis());
+        byte[] response = post(uri, body, Duration.ofMillis(cfg.bridgeTimeoutMs), 8 * 1024);
+        return Protocol.parseBridgeRegisterResponse(decodeUtf8(response), requestId, cfg, admit, System.currentTimeMillis());
     }
 
-    private HttpResponse<byte[]> post(URI uri, String body, Duration timeout, int maxBytes) {
+    private byte[] post(URI uri, String body, Duration timeout, int maxBytes) {
         HttpRequest request = HttpRequest.newBuilder(uri)
                 .timeout(timeout)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
                 .build();
-        HttpResponse<byte[]> response;
+        HttpResponse<InputStream> response;
         try {
-            response = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
+            response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new FrontReject("control_interrupted");
         } catch (Exception e) {
             throw new FrontReject("control_io_" + e.getClass().getSimpleName());
         }
-        if (response.version() != HttpClient.Version.HTTP_2) throw new FrontReject("http2_required");
-        if (response.statusCode() != 200) throw new FrontReject("http_status_" + response.statusCode());
-        if (response.body().length > maxBytes) throw new FrontReject("body_too_large");
-        return response;
+        try (InputStream stream = response.body()) {
+            if (response.version() != HttpClient.Version.HTTP_2) throw new FrontReject("http2_required");
+            if (response.statusCode() != 200) throw new FrontReject("http_status_" + response.statusCode());
+            return readBounded(stream, maxBytes);
+        } catch (IOException e) {
+            throw new FrontReject("control_body_unreadable");
+        }
+    }
+
+    static byte[] readBounded(InputStream stream, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[1024];
+        while (true) {
+            int read = stream.read(buffer);
+            if (read < 0) return out.toByteArray();
+            if (out.size() + read > maxBytes) throw new FrontReject("body_too_large");
+            out.write(buffer, 0, read);
+        }
     }
 
     private static String decodeUtf8(byte[] bytes) {
