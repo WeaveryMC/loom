@@ -38,6 +38,8 @@ var (
 type Options struct {
 	LeaseTTL     time.Duration
 	SafetyMargin time.Duration
+	// WorldID optionally selects the lab fixture world; empty keeps FixtureWorld.
+	WorldID string
 }
 
 type Store struct {
@@ -49,6 +51,7 @@ type Store struct {
 	now               func() time.Time
 	leaseTTL          time.Duration
 	safetyMargin      time.Duration
+	worldID           string
 	ready             bool
 	lock              *os.File
 	faultAfterSession bool
@@ -105,7 +108,11 @@ func Open(root string, seed []byte, opts Options) (*Store, error) {
 	if margin == 0 && opts.LeaseTTL == 0 {
 		margin = defaultSafetyMargin
 	}
-	return &Store{root: root, db: db, session: sess, signer: signer, now: time.Now, leaseTTL: ttl, safetyMargin: margin, lock: lock}, nil
+	worldID := opts.WorldID
+	if worldID == "" {
+		worldID = FixtureWorld
+	}
+	return &Store{root: root, db: db, session: sess, signer: signer, now: time.Now, leaseTTL: ttl, safetyMargin: margin, lock: lock, worldID: worldID}, nil
 }
 
 func (s *Store) Close() error {
