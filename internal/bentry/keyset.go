@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"sync"
 )
 
 var allowedDomains = map[string]struct{}{
@@ -239,6 +240,7 @@ func VerifyKeyset(signed SignedKeyset, trust TrustRoot, nowMs int64, minRevision
 }
 
 type Verifier struct {
+	mu       sync.RWMutex
 	trust    TrustRoot
 	signed   SignedKeyset
 	payload  KeysetPayload
@@ -259,6 +261,8 @@ func (v *Verifier) UpdateKeyset(signed SignedKeyset, nowMs int64) error {
 	if v == nil {
 		return fmt.Errorf("%w: nil verifier", ErrKeysetInvalid)
 	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	payload, err := decodeSignedKeyset(signed, v.trust, nowMs)
 	if err != nil {
 		return err
@@ -282,6 +286,8 @@ func (v *Verifier) Revision() uint64 {
 	if v == nil {
 		return 0
 	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
 	return v.revision
 }
 
@@ -290,6 +296,8 @@ func (v *Verifier) KeyFor(keyID, domain string) (ed25519.PublicKey, error) {
 	if v == nil {
 		return nil, fmt.Errorf("%w: nil verifier", ErrKeysetInvalid)
 	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
 	for _, key := range v.payload.Keys {
 		if key.KeyID != keyID {
 			continue

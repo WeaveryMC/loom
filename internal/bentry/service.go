@@ -147,7 +147,7 @@ func ttlOrDefault(value, max time.Duration, name string) (time.Duration, error) 
 	if value == 0 {
 		return max, nil
 	}
-	if value < 0 || value > max {
+	if value < time.Millisecond || value > max {
 		return 0, fmt.Errorf("%w: %s must be in (0,%s]", ErrInvalid, name, max)
 	}
 	return value, nil
@@ -397,11 +397,20 @@ func (s *Service) resolveState(ctx context.Context, playerUUID, entryWorld strin
 		route.RouteVersion != dec.RouteVersion {
 		return resolvedState{}, "retry", "stale_route"
 	}
+	if _, ok := s.nodeIDs[dec.OwnerNode]; !ok {
+		return resolvedState{}, "reject", "owner_node_not_allowed"
+	}
+	if _, ok := s.nodeIDs[route.OwnerNode]; !ok {
+		return resolvedState{}, "reject", "owner_node_not_allowed"
+	}
 	if !route.NodeHealthy {
 		return resolvedState{}, "retry", "node_not_ready"
 	}
+	if route.TTLMS <= 0 {
+		return resolvedState{}, "retry", "route_ttl_invalid"
+	}
 	routeTTL := time.Duration(route.TTLMS) * time.Millisecond
-	if remaining := route.StaleAfter.Sub(now); remaining > 0 && (routeTTL <= 0 || remaining < routeTTL) {
+	if remaining := route.StaleAfter.Sub(now); remaining > 0 && remaining < routeTTL {
 		routeTTL = remaining
 	}
 	if routeTTL <= 0 {
@@ -590,6 +599,9 @@ func (s *Service) Admit(ctx context.Context, identity ClientIdentity, req Admiss
 	if grantTTL <= 0 {
 		return reject("retry", "grant_ttl_invalid")
 	}
+	if grantTTL < time.Millisecond {
+		return reject("retry", "grant_ttl_invalid")
+	}
 	grantID, err := randomHex(s.rand, 16)
 	if err != nil {
 		return reject("retry", "random_unavailable")
@@ -603,6 +615,9 @@ func (s *Service) Admit(ctx context.Context, identity ClientIdentity, req Admiss
 		return reject("retry", "store_unavailable")
 	}
 	expiresAt := now.Add(grantTTL).UnixMilli()
+	if expiresAt <= now.UnixMilli() {
+		return reject("retry", "grant_ttl_invalid")
+	}
 	payload := GrantPayload{
 		GrantID: grantID, PlayerUUID: req.PlayerUUID, EntryWorld: req.EntryWorld, PRAWorld: state.prAWorld,
 		MappingRevision: state.mappingRevision, Mode: ModeUnitized, OwnerNode: state.decision.OwnerNode,
@@ -611,6 +626,9 @@ func (s *Service) Admit(ctx context.Context, identity ClientIdentity, req Admiss
 		RouteVersion: state.decision.RouteVersion, SessionEpoch: state.decision.SessionEpoch,
 		IngressEndpointID: identity.ID, Nonce: nonce, ControlEpoch: s.controlEpoch, Revision: revision,
 		GlobalAnchor: state.anchor, IssuedAtMs: now.UnixMilli(), ExpiresAtMs: expiresAt,
+	}
+	if reason, ok := validateGrantPayload(payload, now); !ok {
+		return reject("reject", reason)
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

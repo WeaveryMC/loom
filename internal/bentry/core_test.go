@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -359,5 +360,80 @@ func TestBackendMapBindings(t *testing.T) {
 	}
 	if _, err := NewBackendMap(1, []BackendEntry{e1, e1}); err == nil {
 		t.Fatal("duplicate backend entry accepted")
+	}
+	for _, badPort := range []string{"127.0.0.1:65536", "127.0.0.1:-1", "127.0.0.1:abc", "127.0.0.1:+80", "127.0.0.1: 80"} {
+		bad := e1
+		bad.BackendServer = badPort
+		if _, err := NewBackendMap(1, []BackendEntry{bad}); err == nil {
+			t.Fatalf("backend map accepted invalid port %q", badPort)
+		}
+	}
+}
+
+func TestValidateLoopbackBackend(t *testing.T) {
+	for _, good := range []string{"127.0.0.1:1", "127.0.0.1:65535", "[::1]:443"} {
+		if err := ValidateLoopbackBackend(good); err != nil {
+			t.Fatalf("valid backend %q: %v", good, err)
+		}
+	}
+	for _, bad := range []string{
+		"", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:-1", "127.0.0.1:abc", "127.0.0.1:+80",
+		"127.0.0.1: 80", "127.0.0.1:80 ", " 127.0.0.1:80", "localhost:80", "0.0.0.0:80", "8.8.8.8:80",
+	} {
+		if err := ValidateLoopbackBackend(bad); err == nil {
+			t.Fatalf("invalid backend %q accepted", bad)
+		}
+	}
+}
+
+func TestTTLConfigRejectsSubMillisecond(t *testing.T) {
+	for _, d := range []time.Duration{time.Nanosecond, time.Microsecond, 500 * time.Microsecond} {
+		if _, err := ttlOrDefault(d, MaxGrantTTL, "grant TTL"); err == nil {
+			t.Fatalf("sub-millisecond TTL %s accepted", d)
+		}
+	}
+	if got, err := ttlOrDefault(time.Millisecond, MaxGrantTTL, "grant TTL"); err != nil || got != time.Millisecond {
+		t.Fatalf("1ms TTL rejected: %v %v", got, err)
+	}
+}
+
+func TestVerifierConcurrentRotation(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	root, _ := NewRootKeyFromSeed(bytes.Repeat([]byte{1}, 32))
+	key1, _ := NewSigningKeyFromSeed(DomainSelection, bytes.Repeat([]byte{2}, 32))
+	key2, _ := NewSigningKeyFromSeed(DomainSelection, bytes.Repeat([]byte{3}, 32))
+	routeKey, _ := NewSigningKeyFromSeed(DomainRouteView, bytes.Repeat([]byte{4}, 32))
+	ks1, _ := SignKeyset(root, 1, now.UnixMilli(), []KeysetKey{key1.Entry(), routeKey.Entry()})
+	ks2, _ := SignKeyset(root, 2, now.UnixMilli()+1, []KeysetKey{entryRevoked(key1), key2.Entry(), routeKey.Entry()})
+	trust := TrustRoot{RootKeyID: root.KeyID, RootPublicKey: root.Public, MinRevision: 1}
+	v, err := NewVerifier(trust, *ks1, now.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env2, _ := SignEnvelope(SchemaSelectionGrant, DomainSelection, []byte(`{"x":1}`), key2)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				if err := v.UpdateKeyset(*ks2, now.UnixMilli()+1); err != nil {
+					t.Errorf("concurrent update: %v", err)
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				_ = v.Revision()
+				_, _ = v.VerifyEnvelope(env2, SchemaSelectionGrant, DomainSelection)
+				_, _ = v.KeyFor(key2.KeyID, DomainSelection)
+			}
+		}()
+	}
+	wg.Wait()
+	if _, err := v.VerifyEnvelope(env2, SchemaSelectionGrant, DomainSelection); err != nil {
+		t.Fatalf("final rotated verification: %v", err)
 	}
 }

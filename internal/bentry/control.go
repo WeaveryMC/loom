@@ -68,6 +68,7 @@ type ControlServer struct {
 	server   *http.Server
 	addr     string
 	limiter  *identityRateLimiter
+	serveErr chan error
 	once     sync.Once
 }
 
@@ -169,7 +170,7 @@ func NewControlServer(opts ControlServerOptions) (*ControlServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &ControlServer{service: opts.Service, listener: ln, addr: ln.Addr().String(), limiter: limiter}
+	s := &ControlServer{service: opts.Service, listener: ln, addr: ln.Addr().String(), limiter: limiter, serveErr: make(chan error, 1)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/entry/admit", s.handleAdmit)
 	mux.HandleFunc("/v1/entry/revalidate", s.handleRevalidate)
@@ -201,8 +202,23 @@ func (s *ControlServer) Start() {
 		return
 	}
 	go func() {
-		_ = s.serve()
+		if err := s.serve(); err != nil && s.serveErr != nil {
+			select {
+			case s.serveErr <- err:
+			default:
+			}
+		}
 	}()
+}
+
+// ServeError exposes an unexpected Serve failure (nil channel-safe); normal
+// Shutdown via Close produces no error. This avoids silently ignoring a failed
+// control listener serve loop.
+func (s *ControlServer) ServeError() <-chan error {
+	if s == nil {
+		return nil
+	}
+	return s.serveErr
 }
 
 func (s *ControlServer) serve() error {

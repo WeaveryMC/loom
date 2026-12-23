@@ -293,6 +293,40 @@ func TestControlRestartEpochRevisionAndReplay(t *testing.T) {
 	}
 }
 
+// T199-F2: an owner node from W1/W2 that is not in the approved node identity
+// allowlist must fail closed before AdmissionService signs any grant.
+func TestAdmissionRejectsUnapprovedOwnerNode(t *testing.T) {
+	f := newBFixture(t)
+	f.w6.mu.Lock()
+	f.w6.units[0].Owner = "node-x"
+	r := f.w6.routes["U1"]
+	r.OwnerNode = "node-x"
+	f.w6.routes["U1"] = r
+	s := f.w6.sessions[f.playerUID]
+	s.OwnerNodeID = "node-x"
+	f.w6.sessions[f.playerUID] = s
+	f.w6.mu.Unlock()
+	ar, raw := f.admit("front", "203.0.113.7", "PlayerOne", nil)
+	if ar.Decision != "reject" || ar.Reason != "owner_node_not_allowed" || ar.SelectionGrant != nil {
+		t.Fatalf("unapproved owner node: %+v raw=%s", ar, raw)
+	}
+}
+
+// T199-F4: an explicitly missing/invalid W2 route TTL must fail closed instead
+// of being inferred from StaleAfter.
+func TestAdmissionRejectsZeroRouteTTL(t *testing.T) {
+	f := newBFixture(t)
+	f.w6.mu.Lock()
+	r := f.w6.routes["U1"]
+	r.TTLMS = 0
+	f.w6.routes["U1"] = r
+	f.w6.mu.Unlock()
+	ar, raw := f.admit("front", "203.0.113.7", "PlayerOne", nil)
+	if ar.Decision != "retry" || ar.Reason != "route_ttl_invalid" || ar.SelectionGrant != nil {
+		t.Fatalf("zero route TTL: %+v raw=%s", ar, raw)
+	}
+}
+
 func TestControlBindAndPolicy(t *testing.T) {
 	for _, good := range []string{"127.0.0.1:0", "[::1]:0", "10.0.0.5:0", "[fd00::1]:0", "100.64.0.2:0"} {
 		if err := ValidateControlBind(good); err != nil {

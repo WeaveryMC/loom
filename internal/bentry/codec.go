@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -160,6 +161,9 @@ func validPeerIP(value string) bool {
 // ValidateLoopbackBackend accepts only a literal loopback host:port with a
 // non-zero port; hostnames and wildcard/public addresses fail closed.
 func ValidateLoopbackBackend(value string) error {
+	if value == "" || value != strings.TrimSpace(value) {
+		return fmt.Errorf("%w: backend must be a literal loopback host:port", ErrInvalid)
+	}
 	host, port, err := net.SplitHostPort(value)
 	if err != nil {
 		return fmt.Errorf("%w: backend must be host:port", ErrInvalid)
@@ -168,8 +172,17 @@ func ValidateLoopbackBackend(value string) error {
 	if ip == nil || !ip.IsLoopback() {
 		return fmt.Errorf("%w: backend must use a literal loopback address", ErrInvalid)
 	}
-	if port == "" || port == "0" {
+	if port == "" {
 		return fmt.Errorf("%w: backend port required", ErrInvalid)
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return fmt.Errorf("%w: backend port must be numeric 1..65535", ErrInvalid)
+		}
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return fmt.Errorf("%w: backend port must be numeric 1..65535", ErrInvalid)
 	}
 	return nil
 }
