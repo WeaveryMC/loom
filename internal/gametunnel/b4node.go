@@ -19,9 +19,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/WeaveryMC/loom/internal/bentry"
 	"github.com/WeaveryMC/loom/internal/transport"
@@ -125,9 +128,11 @@ type B4NodeConfig struct {
 	EntryWorld         string
 	PRAWorld           string
 	Backend            string
+	BridgeID           string
 	AllowedBridgePeers map[string]struct{}
 	MaxConcurrent      int
 	HeaderTimeout      time.Duration
+	SafetyMargin       time.Duration
 	DialTimeout        time.Duration
 	GateTimeout        time.Duration
 	Now                func() time.Time
@@ -139,19 +144,26 @@ type B4NodeConfig struct {
 
 // B4AuditEvent contains identifiers only; signed payloads and raw headers are never logged.
 type B4AuditEvent struct {
-	Phase        string `json:"phase"`
-	NodeID       string `json:"node_id,omitempty"`
-	BridgeID     string `json:"bridge_id,omitempty"`
-	ConnectionID string `json:"connection_id,omitempty"`
-	GrantID      string `json:"grant_id,omitempty"`
-	GateID       string `json:"gate_id,omitempty"`
-	UnitID       string `json:"unit_id,omitempty"`
-	OwnerNode    string `json:"owner_node,omitempty"`
-	Backend      string `json:"backend,omitempty"`
-	PeerID       string `json:"peer_id,omitempty"`
-	Reason       string `json:"reason,omitempty"`
-	Error        string `json:"error,omitempty"`
-	DurationMS   int64  `json:"duration_ms,omitempty"`
+	Phase                string `json:"phase"`
+	NodeID               string `json:"node_id,omitempty"`
+	BridgeID             string `json:"bridge_id,omitempty"`
+	ConnectionID         string `json:"connection_id,omitempty"`
+	GrantID              string `json:"grant_id,omitempty"`
+	GateID               string `json:"gate_id,omitempty"`
+	UnitID               string `json:"unit_id,omitempty"`
+	OwnerNode            string `json:"owner_node,omitempty"`
+	Backend              string `json:"backend,omitempty"`
+	PeerID               string `json:"peer_id,omitempty"`
+	RouteVersion         uint64 `json:"route_version,omitempty"`
+	OwnershipEpoch       uint64 `json:"ownership_epoch,omitempty"`
+	AuthorityVersion     uint64 `json:"authority_version,omitempty"`
+	ControlEpoch         string `json:"control_epoch,omitempty"`
+	GateRevision         uint64 `json:"gate_revision,omitempty"`
+	BytesClientToBackend int64  `json:"bytes_client_to_backend,omitempty"`
+	BytesBackendToClient int64  `json:"bytes_backend_to_client,omitempty"`
+	Reason               string `json:"reason,omitempty"`
+	Error                string `json:"error,omitempty"`
+	DurationMS           int64  `json:"duration_ms,omitempty"`
 }
 
 // B4ReplayStore consumes one grant/connection id exactly once. If a path is
@@ -174,6 +186,9 @@ func NewB4ReplayStore(path string) (*B4ReplayStore, error) {
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read B4 replay store: %w", err)
+	}
+	if info, statErr := os.Stat(path); statErr == nil && info.Mode().Perm()&0o077 != 0 {
+		return nil, errors.New("B4 replay store must be mode 0600")
 	}
 	if len(bytes.TrimSpace(raw)) > 0 {
 		if err := json.Unmarshal(raw, &s.entries); err != nil {
@@ -221,10 +236,26 @@ func (s *B4ReplayStore) Consume(keys []string, expiresAtMS int64, now time.Time)
 			return err
 		}
 		tmp := s.path + ".tmp"
-		if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return err
+		}
+		if _, err := f.Write(raw); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return err
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(tmp)
 			return err
 		}
 		if err := os.Rename(tmp, s.path); err != nil {
+			_ = os.Remove(tmp)
 			return err
 		}
 	}
@@ -248,11 +279,11 @@ func NewB4Node(config B4NodeConfig) (*B4Node, error) {
 	if !bentry.ValidWorldName(config.EntryWorld) || !bentry.ValidWorldName(config.PRAWorld) {
 		return nil, errors.New("invalid B4 world")
 	}
-	if err := validateLoopbackBackend(config.Backend); err != nil {
+	if err := validateB4Backend(config.Backend); err != nil {
 		return nil, fmt.Errorf("B4 backend: %w", err)
 	}
-	if _, port, err := net.SplitHostPort(config.Backend); err != nil || port == "25565" {
-		return nil, errors.New("B4 backend must not be 25565")
+	if config.BridgeID != "" && !bentry.ValidControlID(config.BridgeID) {
+		return nil, errors.New("invalid B4 bridge id")
 	}
 	if len(config.AllowedBridgePeers) == 0 {
 		return nil, errors.New("B4 requires at least one trusted bridge peer")
@@ -270,6 +301,9 @@ func NewB4Node(config B4NodeConfig) (*B4Node, error) {
 	}
 	if config.HeaderTimeout <= 0 {
 		config.HeaderTimeout = 5 * time.Second
+	}
+	if config.SafetyMargin <= 0 {
+		config.SafetyMargin = 250 * time.Millisecond
 	}
 	if config.DialTimeout <= 0 {
 		config.DialTimeout = 5 * time.Second
@@ -341,7 +375,7 @@ func (node *B4Node) handle(stream transport.Stream) {
 		node.reject(stream, B4AuditEvent{Phase: "rejected_header", NodeID: node.config.NodeID, PeerID: peerID}, err, start)
 		return
 	}
-	if header.NodeID != node.config.NodeID || header.UnitID != node.config.UnitID || header.EntryWorld != node.config.EntryWorld || header.PRAWorld != node.config.PRAWorld {
+	if header.NodeID != node.config.NodeID || header.UnitID != node.config.UnitID || header.EntryWorld != node.config.EntryWorld || header.PRAWorld != node.config.PRAWorld || (node.config.BridgeID != "" && header.BridgeID != node.config.BridgeID) {
 		node.reject(stream, B4AuditEvent{Phase: "rejected_header", NodeID: node.config.NodeID, BridgeID: header.BridgeID, ConnectionID: header.ConnectionID, UnitID: header.UnitID, PeerID: peerID}, errors.New("header_node_unit_world_binding"), start)
 		return
 	}
@@ -355,8 +389,13 @@ func (node *B4Node) handle(stream transport.Stream) {
 		node.reject(stream, B4AuditEvent{Phase: "rejected_node_gate", NodeID: node.config.NodeID, BridgeID: header.BridgeID, ConnectionID: header.ConnectionID, UnitID: header.UnitID, PeerID: peerID}, err, start)
 		return
 	}
+	freshNow := node.config.Now()
+	if err := validateB4Timing(grant, gate, freshNow, node.config.SafetyMargin); err != nil {
+		node.reject(stream, B4AuditEvent{Phase: "rejected_expiry", NodeID: node.config.NodeID, BridgeID: header.BridgeID, ConnectionID: header.ConnectionID, GrantID: gate.GrantID, GateID: gate.GateID, UnitID: gate.UnitID, OwnerNode: gate.OwnerNode, RouteVersion: gate.RouteVersion, PeerID: peerID}, err, start)
+		return
+	}
 	keys := []string{"grant:" + gate.GrantID, "connection:" + header.ConnectionID}
-	if err := node.config.ReplayStore.Consume(keys, gate.ExpiresAtMs, now); err != nil {
+	if err := node.config.ReplayStore.Consume(keys, gate.ExpiresAtMs, freshNow); err != nil {
 		node.reject(stream, B4AuditEvent{Phase: "rejected_replay", NodeID: node.config.NodeID, BridgeID: header.BridgeID, ConnectionID: header.ConnectionID, GrantID: gate.GrantID, PeerID: peerID}, err, start)
 		return
 	}
@@ -395,7 +434,7 @@ func (node *B4Node) authorize(ctx context.Context, header BDataHeader, now time.
 	if err := bentry.DecodeStrictJSON(grantRaw, &gp); err != nil {
 		return bentry.GrantPayload{}, bentry.NodeGatePayload{}, fmt.Errorf("%w: grant payload: %v", ErrBGrantMalformed, err)
 	}
-	if gp.ExpiresAtMs <= now.UnixMilli() {
+	if gp.ExpiresAtMs <= now.UnixMilli() || gp.ExpiresAtMs <= gp.IssuedAtMs || gp.ExpiresAtMs > gp.GlobalAnchor.LeaseExpiresAtMs {
 		return bentry.GrantPayload{}, bentry.NodeGatePayload{}, ErrBGrantExpired
 	}
 	if gp.IssuedAtMs > now.Add(bentry.MaxClockSkew).UnixMilli() {
@@ -437,7 +476,11 @@ func (node *B4Node) authorize(ctx context.Context, header BDataHeader, now time.
 	if err := bentry.DecodeStrictJSON(gateRaw, &ng); err != nil {
 		return bentry.GrantPayload{}, bentry.NodeGatePayload{}, fmt.Errorf("%w: node_gate json: %v", ErrB4NodeGatePayload, err)
 	}
-	if err := validateB4NodeGate(ng, header, gp, node.config, now); err != nil {
+	freshNow := node.config.Now()
+	if err := validateB4NodeGate(ng, header, gp, node.config, freshNow); err != nil {
+		return bentry.GrantPayload{}, bentry.NodeGatePayload{}, err
+	}
+	if err := validateB4Timing(gp, ng, freshNow, node.config.SafetyMargin); err != nil {
 		return bentry.GrantPayload{}, bentry.NodeGatePayload{}, err
 	}
 	return gp, ng, nil
@@ -463,11 +506,92 @@ func validateB4NodeGate(ng bentry.NodeGatePayload, header BDataHeader, gp bentry
 	if ng.PRAObservedAtMs <= 0 || ng.PRAObservedAtMs > nowMS+bentry.MaxClockSkew.Milliseconds() || ng.PRALastSuccessMs <= 0 || ng.PRALastSuccessMs > nowMS+bentry.MaxClockSkew.Milliseconds() || nowMS-ng.PRALastSuccessMs > bentry.MaxLastSuccessAge.Milliseconds() {
 		return fmt.Errorf("%w: gate PR A freshness", ErrB4NodeGatePayload)
 	}
-	if ng.BackendServer == "" || bentry.ValidateLoopbackBackend(ng.BackendServer) != nil {
+	if ng.BackendServer == "" || validateB4Backend(ng.BackendServer) != nil {
 		return fmt.Errorf("%w: gate backend", ErrB4NodeGatePayload)
 	}
 	if ng.GlobalAnchor.OwnerNode == "" || ng.GlobalAnchor.OwnerEpoch == 0 || ng.GlobalAnchor.LeaseTerm == 0 || ng.GlobalAnchor.LeaseExpiresAtMs <= nowMS {
 		return fmt.Errorf("%w: gate global anchor", ErrB4NodeGatePayload)
+	}
+	if ng.GlobalAnchor.OwnerNode != gp.GlobalAnchor.OwnerNode || ng.GlobalAnchor.OwnerEpoch != gp.GlobalAnchor.OwnerEpoch || ng.GlobalAnchor.LeaseTerm != gp.GlobalAnchor.LeaseTerm || ng.GlobalAnchor.LeaseExpiresAtMs < gp.GlobalAnchor.LeaseExpiresAtMs {
+		return fmt.Errorf("%w: gate/grant anchor mismatch", ErrB4NodeGatePayload)
+	}
+	if ng.ExpiresAtMs > gp.ExpiresAtMs {
+		return fmt.Errorf("%w: gate expiry beyond grant", ErrB4NodeGatePayload)
+	}
+	if gp.ExpiresAtMs > gp.GlobalAnchor.LeaseExpiresAtMs || gp.ExpiresAtMs <= gp.IssuedAtMs {
+		return fmt.Errorf("%w: grant/anchor expiry", ErrB4NodeGatePayload)
+	}
+	return nil
+}
+
+func validateB4Timing(gp bentry.GrantPayload, ng bentry.NodeGatePayload, now time.Time, margin time.Duration) error {
+	if margin < 0 {
+		margin = 0
+	}
+	nowMS := now.Add(margin).UnixMilli()
+	if gp.ExpiresAtMs <= nowMS || gp.ExpiresAtMs <= gp.IssuedAtMs || gp.ExpiresAtMs > gp.GlobalAnchor.LeaseExpiresAtMs {
+		return fmt.Errorf("%w: grant expired or out of margin", ErrB4NodeGatePayload)
+	}
+	if ng.ExpiresAtMs <= nowMS || ng.ExpiresAtMs > gp.ExpiresAtMs {
+		return fmt.Errorf("%w: gate expired or beyond grant", ErrB4NodeGatePayload)
+	}
+	if ng.GlobalAnchor.LeaseExpiresAtMs <= nowMS {
+		return fmt.Errorf("%w: global anchor expired", ErrB4NodeGatePayload)
+	}
+	return nil
+}
+
+func validateB4Backend(value string) error {
+	if err := bentry.ValidateLoopbackBackend(value); err != nil {
+		return err
+	}
+	_, port, err := net.SplitHostPort(value)
+	if err != nil {
+		return err
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 || n == 25565 || strconv.Itoa(n) != port {
+		return errors.New("backend must be a numeric loopback port and not 25565")
+	}
+	return nil
+}
+
+// ValidateB4ListenAddress requires a literal loopback IP and a numeric, non-25565 transport port.
+func ValidateB4ListenAddress(raw string) error {
+	address, err := ma.NewMultiaddr(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("invalid B4 listen multiaddr: %w", err)
+	}
+	parts := ma.Split(address)
+	if len(parts) == 0 {
+		return errors.New("empty B4 listen multiaddr")
+	}
+	loopback := false
+	port := ""
+	transportOK := false
+	for _, part := range parts {
+		switch part.Protocol().Name {
+		case "ip4", "ip6":
+			ip := net.ParseIP(part.Value())
+			if ip == nil || !ip.IsLoopback() {
+				return errors.New("B4 listen address must use a literal loopback IP")
+			}
+			loopback = true
+		case "tcp", "udp":
+			port = part.Value()
+			transportOK = true
+		case "quic-v1":
+			transportOK = true
+		default:
+			return fmt.Errorf("B4 listen protocol %q is not allowed", part.Protocol().Name)
+		}
+	}
+	if !loopback || !transportOK || port == "" {
+		return errors.New("B4 listen address requires loopback IP and transport port")
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 || n == 25565 || strconv.Itoa(n) != port {
+		return errors.New("B4 listen port must be numeric 1..65535 and not 25565")
 	}
 	return nil
 }
@@ -510,7 +634,7 @@ func LoadB4Verifier(keysetPath, rootPublicPath, rootKeyID string, minRevision ui
 	if rootKeyID == "" {
 		rootKeyID = bundle.RootKeyID
 	}
-	if minRevision == 0 && bundle.MinRevision != 0 {
+	if bundle.MinRevision > minRevision {
 		minRevision = bundle.MinRevision
 	}
 	if minRevision == 0 {

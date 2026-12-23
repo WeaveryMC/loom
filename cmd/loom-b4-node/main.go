@@ -43,6 +43,7 @@ func run(arguments []string, out io.Writer) error {
 	rootPublicFile := flags.String("root-public-key", "", "pinned B1 root Ed25519 public key (base64/hex/PEM or JSON)")
 	rootKeyID := flags.String("root-key-id", "", "optional pinned B1 root key ID")
 	keysetMinRevision := flags.Uint64("keyset-min-revision", 1, "minimum keyset revision")
+	bridgeID := flags.String("bridge-id", "", "optional trusted bridge logical ID (e.g. bridge-1); if set, header.bridge_id must match")
 	entryWorld := flags.String("entry-world", "w8-lab", "B4 entry world")
 	prAWorld := flags.String("pr-a-world", "w8-lab", "PR A world")
 	headerTimeoutMS := flags.Int64("header-timeout-ms", 5000, "M4 v2 header read timeout in milliseconds")
@@ -57,8 +58,8 @@ func run(arguments []string, out io.Writer) error {
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
-	if *identity == "" || *nodeID == "" || *unit == "" || *backend == "" || *controlURL == "" || *caFile == "" || *certFile == "" || *keyFile == "" || *keysetFile == "" || len(allowBridges) == 0 {
-		return errors.New("loom-b4-node requires --identity --node-id --unit --backend --allow-bridge --control-url --ca --cert --key --keyset")
+	if *identity == "" || *nodeID == "" || *unit == "" || *backend == "" || *controlURL == "" || *caFile == "" || *certFile == "" || *keyFile == "" || *keysetFile == "" || *replayStore == "" || len(allowBridges) == 0 {
+		return errors.New("loom-b4-node requires --identity --node-id --unit --backend --allow-bridge --control-url --ca --cert --key --keyset --replay-store")
 	}
 	if *headerTimeoutMS < 100 || *dialTimeoutMS < 100 || *gateTimeoutMS < 100 || *maxConcurrent < 1 || *maxConcurrent > 4096 {
 		return errors.New("invalid timeout/concurrency values")
@@ -84,7 +85,7 @@ func run(arguments []string, out io.Writer) error {
 	}
 	node, err := gametunnel.NewB4Node(gametunnel.B4NodeConfig{
 		NodeID: *nodeID, UnitID: *unit, EntryWorld: *entryWorld, PRAWorld: *prAWorld,
-		Backend: *backend, AllowedBridgePeers: allowed, MaxConcurrent: *maxConcurrent,
+		Backend: *backend, BridgeID: *bridgeID, AllowedBridgePeers: allowed, MaxConcurrent: *maxConcurrent,
 		HeaderTimeout: time.Duration(*headerTimeoutMS) * time.Millisecond,
 		DialTimeout:   time.Duration(*dialTimeoutMS) * time.Millisecond,
 		GateTimeout:   time.Duration(*gateTimeoutMS) * time.Millisecond,
@@ -101,6 +102,11 @@ func run(arguments []string, out io.Writer) error {
 	listenAddresses := []string(listen)
 	if len(listenAddresses) == 0 {
 		listenAddresses = []string{"/ip4/127.0.0.1/tcp/18300"}
+	}
+	for _, address := range listenAddresses {
+		if err := gametunnel.ValidateB4ListenAddress(address); err != nil {
+			return err
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

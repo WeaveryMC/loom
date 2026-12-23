@@ -20,7 +20,7 @@ Status: lab only; no 25565, no deployment/VPS/NAS/production/old-evidence change
 ```json
 {"signed_keyset": { ...B1 SignedKeyset... }, "root_public_key_b64": "...", "root_key_id": "...", "min_revision": 1}
 ```
-`--root-public-key` accepts a 32-byte Ed25519 root public key as base64 or hex, an Ed25519 PKIX PEM, or JSON with `root_public_key_b64`/`root_key_id`/`public_key_b64`. `--root-key-id` is optional (computed if absent); `--keyset-min-revision` defaults to 1. The root key is pinned from the lab launcher; no environment/header/request value is trusted as a key or commit.
+`--root-public-key` accepts a 32-byte Ed25519 root public key as base64 or hex, an Ed25519 PKIX PEM, or JSON with `root_public_key_b64`/`root_public_key_hex`/`public_key_b64` (the root key id comes from `--root-key-id` or the keyset bundle). `--root-key-id` is optional (computed if absent); `--keyset-min-revision` defaults to 1. The root key is pinned from the lab launcher; no environment/header/request value is trusted as a key or commit.
 
 ## Lab command
 
