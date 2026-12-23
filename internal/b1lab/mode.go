@@ -49,7 +49,7 @@ func loadModeFile(path string) (modeDocument, error) {
 	if err := bentry.DecodeStrictJSON(raw, &doc); err != nil {
 		return modeDocument{}, fmt.Errorf("mode file malformed: %w", err)
 	}
-	if doc.Authority.WorldID == "" || doc.Marker.WorldID == "" || doc.Authority.CutoverID != doc.Marker.CutoverID {
+	if doc.Authority.WorldID == "" || doc.Authority.WorldID != doc.Marker.WorldID || doc.Authority.CutoverID == "" || doc.Authority.CutoverID != doc.Marker.CutoverID {
 		return modeDocument{}, errors.New("mode authority/marker mismatch")
 	}
 	if doc.Authority.Mode != string(w6entry.ModeUnitized) && doc.Authority.Mode != string(w6entry.ModeLegacy) {
@@ -57,6 +57,12 @@ func loadModeFile(path string) (modeDocument, error) {
 	}
 	if doc.Marker.Mode != string(w6entry.ModeUnitized) && doc.Marker.Mode != string(w6entry.ModeLegacy) {
 		return modeDocument{}, errors.New("mode marker invalid")
+	}
+	if doc.Authority.Mode != doc.Marker.Mode {
+		return modeDocument{}, errors.New("mode authority/marker mode mismatch")
+	}
+	if doc.Authority.Generation == 0 || doc.Authority.AuthorityEpoch == 0 || doc.Marker.Version == 0 {
+		return modeDocument{}, errors.New("mode counters must be nonzero")
 	}
 	return doc, nil
 }

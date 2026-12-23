@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/WeaveryMC/loom/internal/bentry"
@@ -83,18 +84,95 @@ func writeFileMode(path string, data []byte, mode os.FileMode) error {
 	if path == "" {
 		return errors.New("b1lab: empty file path")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, mode); err != nil {
+	tmp := filepath.Join(dir, "."+filepath.Base(path)+".tmp-"+hex.EncodeToString(suffix[:]))
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, mode)
+	if err != nil {
+		return err
+	}
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := f.Chmod(mode); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+func requireRegularFile(path, label string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("b1lab: %s must be a regular non-symlink file: %s", label, path)
+	}
+	return nil
+}
+
+func requirePrivateFile(path, label string) error {
+	if err := requireRegularFile(path, label); err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm() != 0o600 {
+		return fmt.Errorf("b1lab: %s must be mode 0600 (got %o): %s", label, info.Mode().Perm(), path)
+	}
+	return nil
+}
+
+func validateKeyPairCert(certPath, keyPath, label string) error {
+	if err := requireRegularFile(certPath, label+" certificate"); err != nil {
+		return err
+	}
+	if err := requirePrivateFile(keyPath, label+" private key"); err != nil {
+		return err
+	}
+	cert, err := loadCertFile(certPath)
+	if err != nil {
+		return err
+	}
+	key, err := loadKeyFile(keyPath)
+	if err != nil {
+		return err
+	}
+	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || !pub.Equal(&key.PublicKey) {
+		return fmt.Errorf("b1lab: %s certificate and private key do not match", label)
+	}
+	return nil
 }
 
 func serialNumber() (*big.Int, error) {
@@ -118,6 +196,9 @@ func encodeKeyPEM(key *ecdsa.PrivateKey) ([]byte, error) {
 }
 
 func loadCertFile(path string) (*x509.Certificate, error) {
+	if err := requireRegularFile(path, "certificate"); err != nil {
+		return nil, err
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -176,6 +257,9 @@ func issueCert(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, template *x509
 
 func ensureCA(caFile, caKeyFile string) (*x509.Certificate, *ecdsa.PrivateKey, error) {
 	if _, err := os.Stat(caFile); err == nil {
+		if err := validateKeyPairCert(caFile, caKeyFile, "CA"); err != nil {
+			return nil, nil, err
+		}
 		cert, err := loadCertFile(caFile)
 		if err != nil {
 			return nil, nil, fmt.Errorf("load CA cert: %w", err)
@@ -188,6 +272,9 @@ func ensureCA(caFile, caKeyFile string) (*x509.Certificate, *ecdsa.PrivateKey, e
 			return nil, nil, errors.New("CA cert is not a CA")
 		}
 		return cert, key, nil
+	}
+	if _, err := os.Lstat(caKeyFile); err == nil {
+		return nil, nil, errors.New("b1lab: CA key exists without CA certificate")
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -225,10 +312,10 @@ func ensureCA(caFile, caKeyFile string) (*x509.Certificate, *ecdsa.PrivateKey, e
 
 func ensureServerCert(path, keyPath string, caCert *x509.Certificate, caKey *ecdsa.PrivateKey) error {
 	if _, err := os.Stat(path); err == nil {
-		if _, err := os.Stat(keyPath); err != nil {
-			return fmt.Errorf("server cert exists without key: %w", err)
-		}
-		return nil
+		return validateKeyPairCert(path, keyPath, "server")
+	}
+	if _, err := os.Lstat(keyPath); err == nil {
+		return errors.New("b1lab: server key exists without certificate")
 	}
 	tmpl := &x509.Certificate{
 		Subject:     pkix.Name{CommonName: "b1-lab-control"},
@@ -252,10 +339,10 @@ func ensureServerCert(path, keyPath string, caCert *x509.Certificate, caKey *ecd
 
 func ensureClientCert(id, path, keyPath string, caCert *x509.Certificate, caKey *ecdsa.PrivateKey) error {
 	if _, err := os.Stat(path); err == nil {
-		if _, err := os.Stat(keyPath); err != nil {
-			return fmt.Errorf("client cert %s exists without key: %w", id, err)
-		}
-		return nil
+		return validateKeyPairCert(path, keyPath, "client "+id)
+	}
+	if _, err := os.Lstat(keyPath); err == nil {
+		return fmt.Errorf("b1lab: client key %s exists without certificate", id)
 	}
 	tmpl := &x509.Certificate{Subject: pkix.Name{CommonName: id}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
 	der, key, err := issueCert(caCert, caKey, tmpl)
@@ -280,11 +367,14 @@ func initTLS(cfg *Config) ([]TLSIdentityInfo, []TLSIdentityInfo, []TLSIdentityIn
 				return nil, nil, nil, fmt.Errorf("explicit TLS file missing: %w", err)
 			}
 		}
+		if err := validateKeyPairCert(paths.TLS.ServerCert, paths.TLS.ServerKey, "server"); err != nil {
+			return nil, nil, nil, err
+		}
 		build := func(list []TLSIdentityConfig) ([]TLSIdentityInfo, error) {
 			out := make([]TLSIdentityInfo, 0, len(list))
 			for _, id := range list {
-				if _, err := os.Stat(id.CertFile); err != nil {
-					return nil, fmt.Errorf("TLS identity %s cert missing: %w", id.ID, err)
+				if err := validateKeyPairCert(id.CertFile, id.KeyFile, "client "+id.ID); err != nil {
+					return nil, err
 				}
 				fp, err := certFingerprintFile(id.CertFile)
 				if err != nil {
@@ -477,6 +567,9 @@ func initSeed(cfg *Config) error {
 }
 
 func readSeedFile(path string) ([]byte, error) {
+	if err := requirePrivateFile(path, "authority seed"); err != nil {
+		return nil, err
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -486,6 +579,25 @@ func readSeedFile(path string) ([]byte, error) {
 		return nil, errors.New("b1lab: authority seed must be 32-byte hex")
 	}
 	return decoded, nil
+}
+
+func verifyPinnedFile(path, pin, label string) error {
+	if pin == "" {
+		return nil
+	}
+	if err := validateSHA256Pin(pin, label); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("b1lab: %s fixture: %w", label, err)
+	}
+	sum := sha256.Sum256(raw)
+	got := hex.EncodeToString(sum[:])
+	if !strings.EqualFold(got, pin) {
+		return fmt.Errorf("b1lab: %s fixture SHA-256 mismatch: want %s got %s", label, pin, got)
+	}
+	return nil
 }
 
 func initWhitelist(cfg *Config) error {
@@ -601,6 +713,15 @@ func Init(cfg *Config) (*InitInfo, error) {
 	}
 	if err := ensureModeFile(paths.ModeFile, cfg.EntryWorld); err != nil {
 		return nil, err
+	}
+	for _, pinned := range []struct{ path, pin, label string }{
+		{paths.WhitelistFile, cfg.WhitelistSHA256, "whitelist"},
+		{paths.IPAllowlistFile, cfg.IPAllowlistSHA256, "ip_allowlist"},
+		{paths.ModeFile, cfg.ModeSHA256, "mode"},
+	} {
+		if err := verifyPinnedFile(pinned.path, pinned.pin, pinned.label); err != nil {
+			return nil, err
+		}
 	}
 	info := &InitInfo{
 		StateDir: paths.StateDir, CAFile: paths.TLS.CAFile, ServerCert: paths.TLS.ServerCert, ServerKey: paths.TLS.ServerKey,

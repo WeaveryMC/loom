@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/WeaveryMC/loom/internal/bentry"
@@ -54,8 +55,9 @@ type ReadyInfo struct {
 }
 
 type auditWriter struct {
-	mu sync.Mutex
-	f  *os.File
+	mu       sync.Mutex
+	f        *os.File
+	writeErr error
 }
 
 type auditRecord struct {
@@ -70,7 +72,14 @@ func openAudit(path string) (*auditWriter, error) {
 	if err := ensureDir0700(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+			return nil, fmt.Errorf("b1lab: audit file must be a regular 0600 non-symlink file: %s", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -87,22 +96,32 @@ func (w *auditWriter) write(event bentry.AuditEvent) {
 	}
 	raw, err := json.Marshal(auditRecord{TS: time.Now().UTC().UnixMilli(), Event: event})
 	if err != nil {
+		w.mu.Lock()
+		w.writeErr = errors.Join(w.writeErr, err)
+		w.mu.Unlock()
+		fmt.Fprintf(os.Stderr, "B1_LAB_AUDIT_ERROR marshal=%q\n", err.Error())
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	_, _ = w.f.Write(append(raw, '\n'))
+	if _, err := w.f.Write(append(raw, '\n')); err != nil {
+		w.writeErr = errors.Join(w.writeErr, err)
+		fmt.Fprintf(os.Stderr, "B1_LAB_AUDIT_ERROR write=%q\n", err.Error())
+	}
 }
 
 func (w *auditWriter) Close() error {
 	if w == nil || w.f == nil {
+		if w != nil {
+			return w.writeErr
+		}
 		return nil
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	err := w.f.Close()
 	w.f = nil
-	return err
+	return errors.Join(err, w.writeErr)
 }
 
 type Launcher struct {
@@ -125,11 +144,8 @@ func describeTLS(cfg *Config) ([]TLSIdentityInfo, []TLSIdentityInfo, []TLSIdenti
 			if id.ID == "" || id.CertFile == "" || id.KeyFile == "" {
 				return nil, errors.New("b1lab: TLS identity requires id/cert/key")
 			}
-			if _, err := os.Stat(id.CertFile); err != nil {
-				return nil, fmt.Errorf("b1lab: cert for %s unavailable: %w", id.ID, err)
-			}
-			if _, err := os.Stat(id.KeyFile); err != nil {
-				return nil, fmt.Errorf("b1lab: key for %s unavailable: %w", id.ID, err)
+			if err := validateKeyPairCert(id.CertFile, id.KeyFile, "client "+id.ID); err != nil {
+				return nil, fmt.Errorf("b1lab: TLS identity %s: %w", id.ID, err)
 			}
 			fp, err := certFingerprintFile(id.CertFile)
 			if err != nil {
@@ -165,6 +181,9 @@ func identityMaps(items []TLSIdentityInfo) map[string]string {
 func buildBackendMap(cfg *Config, observed []observedUnit) (*bentry.BackendMap, error) {
 	entries := make([]bentry.BackendEntry, 0, len(observed))
 	for _, obs := range observed {
+		if err := validateBridgeEntry(obs.BackendServer); err != nil {
+			return nil, fmt.Errorf("unit %s bridge entry: %w", obs.Unit.UnitID, err)
+		}
 		entries = append(entries, bentry.BackendEntry{
 			OwnerNode: obs.Unit.Owner, UnitID: obs.Unit.UnitID,
 			EntryWorld: cfg.EntryWorld, PRAWorld: cfg.PRAWorld,
@@ -215,6 +234,15 @@ func Start(cfg *Config) (*Launcher, error) {
 	cancel()
 	if err != nil {
 		return nil, err
+	}
+	nodeAllowlist := make(map[string]struct{}, len(nodes))
+	for _, node := range nodes {
+		nodeAllowlist[node.ID] = struct{}{}
+	}
+	for _, obs := range observed {
+		if _, ok := nodeAllowlist[obs.Unit.Owner]; !ok {
+			return nil, fmt.Errorf("b1lab: observed unit %s owner %q is not in the configured TLS node allowlist; refusing to serve", obs.Unit.UnitID, obs.Unit.Owner)
+		}
 	}
 	backends, err := buildBackendMap(cfg, observed)
 	if err != nil {
@@ -377,11 +405,21 @@ func (l *Launcher) ReloadAllowlists() error {
 	if l == nil {
 		return errors.New("b1lab: nil launcher")
 	}
+	paths := l.cfg.paths
+	if paths == nil {
+		return errors.New("b1lab: config paths unavailable")
+	}
 	var errs []error
-	if err := l.whitelist.Reload(); err != nil {
+	// Published fixture pins are checked before reload; a modified pinned fixture
+	// is refused (the operator must restore it or restart; startup re-checks pins).
+	if err := verifyPinnedFile(paths.WhitelistFile, l.cfg.WhitelistSHA256, "whitelist"); err != nil {
+		errs = append(errs, fmt.Errorf("whitelist reload refused: %w", err))
+	} else if err := l.whitelist.Reload(); err != nil {
 		errs = append(errs, fmt.Errorf("whitelist reload: %w", err))
 	}
-	if err := l.allowlist.Reload(); err != nil {
+	if err := verifyPinnedFile(paths.IPAllowlistFile, l.cfg.IPAllowlistSHA256, "ip_allowlist"); err != nil {
+		errs = append(errs, fmt.Errorf("IP allowlist reload refused: %w", err))
+	} else if err := l.allowlist.Reload(); err != nil {
 		errs = append(errs, fmt.Errorf("IP allowlist reload: %w", err))
 	}
 	return errors.Join(errs...)

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,30 +19,33 @@ import (
 const maxConfigBytes = 1 << 20
 
 type Config struct {
-	StateDir         string          `json:"state_dir"`
-	EntryWorld       string          `json:"entry_world"`
-	PRAWorld         string          `json:"pr_a_world"`
-	MappingRevision  uint64          `json:"mapping_revision"`
-	BackendsRevision uint64          `json:"backends_revision"`
-	Control          ControlConfig   `json:"control"`
-	Authority        AuthorityConfig `json:"authority"`
-	PRA              PRAConfig       `json:"pra"`
-	TLS              TLSConfig       `json:"tls"`
-	Players          []string        `json:"players"`
-	SourceCIDRs      []string        `json:"source_cidrs"`
-	AllowedProtocols []int           `json:"allowed_protocols"`
-	WhitelistFile    string          `json:"whitelist_file"`
-	IPAllowlistFile  string          `json:"ip_allowlist_file"`
-	ModeFile         string          `json:"mode_file"`
-	SigningFile      string          `json:"signing_file"`
-	TrustFile        string          `json:"trust_file"`
-	AuditFile        string          `json:"audit_file"`
-	ReadyFile        string          `json:"ready_file"`
-	GrantTTLMS       int64           `json:"grant_ttl_ms"`
-	RouteTTLMS       int64           `json:"route_ttl_ms"`
-	AdmissionTTLMS   int64           `json:"admission_ttl_ms"`
-	RatePerSec       float64         `json:"rate_per_sec"`
-	RateBurst        int             `json:"rate_burst"`
+	StateDir          string          `json:"state_dir"`
+	EntryWorld        string          `json:"entry_world"`
+	PRAWorld          string          `json:"pr_a_world"`
+	MappingRevision   uint64          `json:"mapping_revision"`
+	BackendsRevision  uint64          `json:"backends_revision"`
+	Control           ControlConfig   `json:"control"`
+	Authority         AuthorityConfig `json:"authority"`
+	PRA               PRAConfig       `json:"pra"`
+	TLS               TLSConfig       `json:"tls"`
+	Players           []string        `json:"players"`
+	SourceCIDRs       []string        `json:"source_cidrs"`
+	AllowedProtocols  []int           `json:"allowed_protocols"`
+	WhitelistFile     string          `json:"whitelist_file"`
+	IPAllowlistFile   string          `json:"ip_allowlist_file"`
+	ModeFile          string          `json:"mode_file"`
+	WhitelistSHA256   string          `json:"whitelist_sha256"`
+	IPAllowlistSHA256 string          `json:"ip_allowlist_sha256"`
+	ModeSHA256        string          `json:"mode_sha256"`
+	SigningFile       string          `json:"signing_file"`
+	TrustFile         string          `json:"trust_file"`
+	AuditFile         string          `json:"audit_file"`
+	ReadyFile         string          `json:"ready_file"`
+	GrantTTLMS        int64           `json:"grant_ttl_ms"`
+	RouteTTLMS        int64           `json:"route_ttl_ms"`
+	AdmissionTTLMS    int64           `json:"admission_ttl_ms"`
+	RatePerSec        float64         `json:"rate_per_sec"`
+	RateBurst         int             `json:"rate_burst"`
 
 	paths *resolvedPaths
 }
@@ -106,22 +110,117 @@ type resolvedPaths struct {
 	TokenFile       string
 }
 
-func labStateAllowed(path string) bool {
-	clean := filepath.Clean(path)
-	if clean == "/" || clean == "/home" || clean == "/home/wuyi" {
-		return false
-	}
-	for _, bad := range []string{"/home/wuyi/nas-chishi"} {
-		if clean == bad || strings.HasPrefix(clean, bad+"/") {
-			return false
+func allowedRoots() []string {
+	roots := []string{"/home/wuyi/b1-w8-lab", os.TempDir()}
+	out := make([]string, 0, len(roots))
+	for _, root := range roots {
+		real, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			real = root
 		}
+		out = append(out, filepath.Clean(real))
 	}
-	for _, prefix := range []string{"/home/wuyi/b1-w8-lab", filepath.Clean(os.TempDir())} {
-		if clean == prefix || strings.HasPrefix(clean, prefix+"/") {
+	return out
+}
+
+func pathUnderAnyRoot(path string, roots []string) bool {
+	for _, root := range roots {
+		if path == root || strings.HasPrefix(path, root+string(filepath.Separator)) {
 			return true
 		}
 	}
 	return false
+}
+
+func resolveExistingPath(abs string) (string, error) {
+	cur := filepath.Clean(abs)
+	var suffix []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			real, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", err
+			}
+			for i := len(suffix) - 1; i >= 0; i-- {
+				real = filepath.Join(real, suffix[i])
+			}
+			return filepath.Clean(real), nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("b1lab: no existing parent for %q", abs)
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// resolveLabPath resolves relative paths against the config directory, follows
+// existing symlinks (including parent components), and requires the final path
+// to remain under the lab root (/home/wuyi/b1-w8-lab) or the OS temp dir.
+func resolveLabPath(base, value, label string) (string, error) {
+	if value == "" {
+		return "", fmt.Errorf("b1lab: %s path required", label)
+	}
+	abs := value
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(base, abs)
+	}
+	resolved, err := resolveExistingPath(abs)
+	if err != nil {
+		return "", fmt.Errorf("b1lab: %s: %w", label, err)
+	}
+	if !pathUnderAnyRoot(resolved, allowedRoots()) {
+		return "", fmt.Errorf("b1lab: %s writes outside approved lab/temp roots: %q (resolved %q)", label, value, resolved)
+	}
+	return resolved, nil
+}
+
+// resolveReadOnlyPath resolves a read-only input (the PR A token) without the
+// write-root restriction. It is never created or modified by this launcher.
+func resolveReadOnlyPath(base, value, label string) (string, error) {
+	if value == "" {
+		return "", fmt.Errorf("b1lab: %s path required", label)
+	}
+	abs := value
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(base, abs)
+	}
+	resolved, err := resolveExistingPath(abs)
+	if err != nil {
+		// A missing token is reported later by the PR A client; preserve the clean path.
+		if os.IsNotExist(errors.Unwrap(err)) || strings.Contains(err.Error(), "no such file") {
+			return filepath.Clean(abs), nil
+		}
+		return "", fmt.Errorf("b1lab: %s: %w", label, err)
+	}
+	return resolved, nil
+}
+
+func validateSHA256Pin(value, label string) error {
+	if value == "" {
+		return nil
+	}
+	if len(value) != 64 || strings.Trim(strings.ToLower(value), "0123456789abcdef") != "" {
+		return fmt.Errorf("b1lab: %s pin must be 64 lowercase hex characters", label)
+	}
+	return nil
+}
+
+func validateBridgeEntry(addr string) error {
+	if err := bentry.ValidateLoopbackBackend(addr); err != nil {
+		return err
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("b1lab: backend %q: %w", addr, err)
+	}
+	if port == "25565" {
+		return fmt.Errorf("b1lab: backend %q must not use port 25565", addr)
+	}
+	return nil
 }
 
 func resolvePath(base, value string) string {
@@ -194,10 +293,14 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("b1lab: config: %w", err)
 	}
 	base := filepath.Dir(abs)
-	cfg.StateDir = resolvePath(base, cfg.StateDir)
-	if cfg.StateDir == "" || !labStateAllowed(cfg.StateDir) {
-		return nil, fmt.Errorf("b1lab: state_dir must be under /home/wuyi/b1-w8-lab or temp: %q", cfg.StateDir)
+	if cfg.StateDir == "" {
+		return nil, errors.New("b1lab: state_dir required")
 	}
+	stateDir, err := resolveLabPath(base, cfg.StateDir, "state_dir")
+	if err != nil {
+		return nil, err
+	}
+	cfg.StateDir = stateDir
 	if cfg.EntryWorld == "" || cfg.PRAWorld == "" {
 		return nil, errors.New("b1lab: entry_world and pr_a_world required")
 	}
@@ -237,7 +340,7 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("b1lab: unit %s requires owner_node and backends", u.UnitID)
 		}
 		for node, addr := range u.Backends {
-			if err := bentry.ValidateLoopbackBackend(addr); err != nil {
+			if err := validateBridgeEntry(addr); err != nil {
 				return nil, fmt.Errorf("b1lab: unit %s backend %s: %w", u.UnitID, node, err)
 			}
 		}
@@ -267,37 +370,101 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("b1lab: source_cidrs: %w", err)
 		}
 	}
+	for label, pin := range map[string]string{
+		"whitelist_sha256": cfg.WhitelistSHA256, "ip_allowlist_sha256": cfg.IPAllowlistSHA256, "mode_sha256": cfg.ModeSHA256,
+	} {
+		if err := validateSHA256Pin(pin, label); err != nil {
+			return nil, err
+		}
+	}
+	writePath := func(value, fallback, label string) (string, error) {
+		return resolveLabPath(base, valueOr(value, fallback), label)
+	}
+	seedFile, err := writePath(cfg.Authority.SeedFile, filepath.Join(cfg.StateDir, "authority", "seed"), "authority.seed_file")
+	if err != nil {
+		return nil, err
+	}
+	whitelistFile, err := writePath(cfg.WhitelistFile, filepath.Join(cfg.StateDir, "whitelist.json"), "whitelist_file")
+	if err != nil {
+		return nil, err
+	}
+	ipAllowlistFile, err := writePath(cfg.IPAllowlistFile, filepath.Join(cfg.StateDir, "ip-allowlist.json"), "ip_allowlist_file")
+	if err != nil {
+		return nil, err
+	}
+	modeFile, err := writePath(cfg.ModeFile, filepath.Join(cfg.StateDir, "mode.json"), "mode_file")
+	if err != nil {
+		return nil, err
+	}
+	signingFile, err := writePath(cfg.SigningFile, filepath.Join(cfg.StateDir, "keys", "signing.json"), "signing_file")
+	if err != nil {
+		return nil, err
+	}
+	trustFile, err := writePath(cfg.TrustFile, filepath.Join(cfg.StateDir, "keys", "trust.json"), "trust_file")
+	if err != nil {
+		return nil, err
+	}
+	auditFile, err := writePath(cfg.AuditFile, filepath.Join(cfg.StateDir, "audit.jsonl"), "audit_file")
+	if err != nil {
+		return nil, err
+	}
+	readyFile, err := writePath(cfg.ReadyFile, filepath.Join(cfg.StateDir, "ready.json"), "ready_file")
+	if err != nil {
+		return nil, err
+	}
+	tokenFile, err := resolveReadOnlyPath(base, cfg.PRA.TokenFile, "pra.token_file")
+	if err != nil {
+		return nil, err
+	}
 	paths := &resolvedPaths{
 		StateDir:        cfg.StateDir,
 		AuthorityDir:    filepath.Join(cfg.StateDir, "authority"),
-		SeedFile:        resolvePath(base, valueOr(cfg.Authority.SeedFile, filepath.Join(cfg.StateDir, "authority", "seed"))),
-		WhitelistFile:   resolvePath(base, valueOr(cfg.WhitelistFile, filepath.Join(cfg.StateDir, "whitelist.json"))),
-		IPAllowlistFile: resolvePath(base, valueOr(cfg.IPAllowlistFile, filepath.Join(cfg.StateDir, "ip-allowlist.json"))),
-		ModeFile:        resolvePath(base, valueOr(cfg.ModeFile, filepath.Join(cfg.StateDir, "mode.json"))),
-		SigningFile:     resolvePath(base, valueOr(cfg.SigningFile, filepath.Join(cfg.StateDir, "keys", "signing.json"))),
-		TrustFile:       resolvePath(base, valueOr(cfg.TrustFile, filepath.Join(cfg.StateDir, "keys", "trust.json"))),
-		AuditFile:       resolvePath(base, valueOr(cfg.AuditFile, filepath.Join(cfg.StateDir, "audit.jsonl"))),
-		ReadyFile:       resolvePath(base, valueOr(cfg.ReadyFile, filepath.Join(cfg.StateDir, "ready.json"))),
-		TokenFile:       resolvePath(base, cfg.PRA.TokenFile),
+		SeedFile:        seedFile,
+		WhitelistFile:   whitelistFile,
+		IPAllowlistFile: ipAllowlistFile,
+		ModeFile:        modeFile,
+		SigningFile:     signingFile,
+		TrustFile:       trustFile,
+		AuditFile:       auditFile,
+		ReadyFile:       readyFile,
+		TokenFile:       tokenFile,
 	}
 	if cfg.TLS.CAFile == "" {
 		cfg.TLS = defaultTLSConfig(cfg.StateDir, cfg.Authority.Units)
 		paths.TLSGenerated = true
-	} else {
-		cfg.TLS.CAFile = resolvePath(base, cfg.TLS.CAFile)
-		cfg.TLS.ServerCert = resolvePath(base, cfg.TLS.ServerCert)
-		cfg.TLS.ServerKey = resolvePath(base, cfg.TLS.ServerKey)
-		if len(cfg.TLS.Fronts) == 0 || len(cfg.TLS.Bridges) == 0 || len(cfg.TLS.Nodes) == 0 {
-			return nil, errors.New("b1lab: explicit TLS requires fronts/bridges/nodes")
+	} else if len(cfg.TLS.Fronts) == 0 || len(cfg.TLS.Bridges) == 0 || len(cfg.TLS.Nodes) == 0 {
+		return nil, errors.New("b1lab: explicit TLS requires fronts/bridges/nodes")
+	}
+	resolveTLS := func(path, label string) (string, error) {
+		if path == "" {
+			return "", nil
 		}
-		for _, list := range [][]TLSIdentityConfig{cfg.TLS.Fronts, cfg.TLS.Bridges, cfg.TLS.Nodes} {
-			for i := range list {
-				list[i].CertFile = resolvePath(base, list[i].CertFile)
-				list[i].KeyFile = resolvePath(base, list[i].KeyFile)
+		return resolveLabPath(base, path, label)
+	}
+	if cfg.TLS.CAFile, err = resolveTLS(cfg.TLS.CAFile, "tls.ca_file"); err != nil {
+		return nil, err
+	}
+	if cfg.TLS.ServerCert, err = resolveTLS(cfg.TLS.ServerCert, "tls.server_cert"); err != nil {
+		return nil, err
+	}
+	if cfg.TLS.ServerKey, err = resolveTLS(cfg.TLS.ServerKey, "tls.server_key"); err != nil {
+		return nil, err
+	}
+	for _, list := range []*[]TLSIdentityConfig{&cfg.TLS.Fronts, &cfg.TLS.Bridges, &cfg.TLS.Nodes} {
+		for i := range *list {
+			if (*list)[i].CertFile, err = resolveTLS((*list)[i].CertFile, "tls identity cert"); err != nil {
+				return nil, err
+			}
+			if (*list)[i].KeyFile, err = resolveTLS((*list)[i].KeyFile, "tls identity key"); err != nil {
+				return nil, err
 			}
 		}
-		cfg.TLS.RogueCert = resolvePath(base, cfg.TLS.RogueCert)
-		cfg.TLS.RogueKey = resolvePath(base, cfg.TLS.RogueKey)
+	}
+	if cfg.TLS.RogueCert, err = resolveTLS(cfg.TLS.RogueCert, "tls.rogue_cert"); err != nil {
+		return nil, err
+	}
+	if cfg.TLS.RogueKey, err = resolveTLS(cfg.TLS.RogueKey, "tls.rogue_key"); err != nil {
+		return nil, err
 	}
 	paths.TLS = cfg.TLS
 	cfg.paths = paths

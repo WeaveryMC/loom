@@ -2,6 +2,7 @@ package b1lab
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/WeaveryMC/loom/internal/bentry"
 	"github.com/WeaveryMC/loom/internal/praglobal"
+	"github.com/WeaveryMC/loom/internal/unitauthority"
+	"github.com/WeaveryMC/loom/internal/w8lab"
 )
 
 const testPRAToken = "0123456789abcdef0123456789abcdef"
@@ -298,7 +301,98 @@ func TestLauncherRealWiringAdmissionRevalidateNodeGate(t *testing.T) {
 	if resp := testAdmission(t, launcher, front, "P2"); resp.Decision != "route" {
 		t.Fatalf("admission after restore: %+v", resp)
 	}
+
+	// Rogue client certificates are signed by the lab CA but are not in any role
+	// allowlist and must be rejected at the control boundary.
+	rogue := httpClientFor(t, ready.CAFile, ready.RogueCert, ready.RogueKey)
+	rogueResp := bentry.AdmissionResponse{}
+	if status := postJSON(t, rogue, ready.ControlURL+"/v1/entry/admit", admissionRequestFor("P2"), &rogueResp); status != http.StatusForbidden {
+		t.Fatalf("rogue client status=%d resp=%+v (want 403)", status, rogueResp)
+	}
+
+	// Wrong ALPN and TLS 1.2 clients must fail the handshake/HTTP/2 requirement.
+	assertTransportRejected := func(label string, mutate func(*tls.Config)) {
+		t.Helper()
+		client := httpClientFor(t, ready.CAFile, ready.Fronts[0].CertFile, ready.Fronts[0].KeyFile)
+		tr := client.Transport.(*http.Transport)
+		tr.ForceAttemptHTTP2 = false
+		mutate(tr.TLSClientConfig)
+		raw, _ := json.Marshal(admissionRequestFor("P2"))
+		req, _ := http.NewRequest(http.MethodPost, ready.ControlURL+"/v1/entry/admit", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK || (label == "wrong ALPN http/1.1" && resp.StatusCode != http.StatusBadRequest) {
+				t.Fatalf("%s unexpectedly accepted with HTTP %d", label, resp.StatusCode)
+			}
+		}
+	}
+	assertTransportRejected("wrong ALPN http/1.1", func(c *tls.Config) { c.NextProtos = []string{"http/1.1"} })
+	assertTransportRejected("TLS 1.2", func(c *tls.Config) { c.MaxVersion = tls.VersionTLS12; c.MinVersion = tls.VersionTLS12 })
+
+	// Authoritative mode legacy must fail closed immediately (file read per request).
+	modeOriginal, err := os.ReadFile(ready.ModeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := defaultModeDocument("w8-lab")
+	legacy.Authority.Mode = "legacy"
+	legacy.Marker.Mode = "legacy"
+	legacyRaw, _ := json.MarshalIndent(legacy, "", "  ")
+	if err := os.WriteFile(ready.ModeFile, legacyRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var modeDenied bentry.AdmissionResponse
+	if status := postJSON(t, front, ready.ControlURL+"/v1/entry/admit", admissionRequestFor("P2"), &modeDenied); status != http.StatusOK || modeDenied.Decision != "reject" || modeDenied.Reason != "mode_mismatch" || modeDenied.SelectionGrant != nil {
+		t.Fatalf("mode legacy fail-closed: status=%d resp=%+v", status, modeDenied)
+	}
+	if err := os.WriteFile(ready.ModeFile, modeOriginal, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if resp := testAdmission(t, launcher, front, "P2"); resp.Decision != "route" {
+		t.Fatalf("admission after mode restore: %+v", resp)
+	}
+
+	// Lab source-CIDR deny (10/8 only) rejects 127.0.0.1; reloading an allow
+	// list recovers without restart.
+	ipOriginal, err := os.ReadFile(ready.IPAllowlistFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	denyIP := []byte(`{"schema":"loom.entry.b.ip-allowlist/v1","scope":"lab","cidrs":["10.0.0.0/8"]}`)
+	if err := os.WriteFile(ready.IPAllowlistFile, denyIP, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := launcher.ReloadAllowlists(); err != nil {
+		t.Fatalf("IP allowlist reload: %v", err)
+	}
+	var ipDenied bentry.AdmissionResponse
+	if status := postJSON(t, front, ready.ControlURL+"/v1/entry/admit", admissionRequestFor("P2"), &ipDenied); status != http.StatusOK || ipDenied.Decision != "reject" || ipDenied.Reason != "source_ip_denied" || ipDenied.SelectionGrant != nil {
+		t.Fatalf("IP deny fail-closed: status=%d resp=%+v", status, ipDenied)
+	}
+	if err := os.WriteFile(ready.IPAllowlistFile, ipOriginal, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := launcher.ReloadAllowlists(); err != nil {
+		t.Fatalf("IP restore reload: %v", err)
+	}
+	if resp := testAdmission(t, launcher, front, "P2"); resp.Decision != "route" {
+		t.Fatalf("admission after IP restore: %+v", resp)
+	}
 }
+
+func admissionRequestFor(name string) bentry.AdmissionRequest {
+	now := time.Now().UTC()
+	uuid, _ := bentry.OfflineUUID(name)
+	return bentry.AdmissionRequest{
+		Schema: bentry.SchemaAdmissionRequest, RequestID: fmt.Sprintf("req-%s-%d", name, now.UnixNano()),
+		FrontID: "front-1", RequestNonce: fmt.Sprintf("%032x", now.UnixNano()), PlayerUUID: uuid, PlayerName: name,
+		EntryWorld: "w8-lab", Mode: "unitized", ClientProtocol: 777, PeerIP: "127.0.0.1",
+		IssuedAtMs: now.UnixMilli(), ExpiresAtMs: now.Add(time.Second).UnixMilli(),
+	}
+}
+
 func TestInitPreservesExternalWhitelistAndIPAllowlist(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "b1lab-external")
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
@@ -346,5 +440,252 @@ func TestInitPreservesExternalWhitelistAndIPAllowlist(t *testing.T) {
 	}
 	if w, err := bentry.LoadWhitelistFile(wlPath); err != nil || !w.AllowedForMode(bentry.IdentityOffline, "99f7b67d-ff4a-3921-ab18-55d7abaafc82", "w8-lab") {
 		t.Fatalf("external whitelist load: %v", err)
+	}
+}
+func baseTestConfig(stateDir, praURL, tokenFile string) Config {
+	return Config{
+		StateDir: stateDir, EntryWorld: "w8-lab", PRAWorld: "w8-lab", MappingRevision: 1, BackendsRevision: 1,
+		Control: ControlConfig{Listen: "127.0.0.1:0"},
+		Authority: AuthorityConfig{Listen: "127.0.0.1:0", LeaseTTLMS: 30000, Units: []UnitConfig{
+			{UnitID: "U1", OwnerNode: "node-a", Players: []string{"P1"}, Backends: map[string]string{"node-a": "127.0.0.1:18201"}},
+			{UnitID: "U2", OwnerNode: "node-b", Players: []string{"P2"}, Backends: map[string]string{"node-b": "127.0.0.1:18202"}},
+		}},
+		PRA:     PRAConfig{URL: praURL, TokenFile: tokenFile, ExpectedWorld: "w8-lab", ExpectedCommit: strings.Repeat("a", 40), ExpectedNode: "node-a"},
+		Players: []string{"P1", "P2"}, SourceCIDRs: []string{"127.0.0.0/8", "::1/128"}, AllowedProtocols: []int{777},
+	}
+}
+
+func writeAndLoadConfig(t *testing.T, path string, cfg Config) (*Config, error) {
+	t.Helper()
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return LoadConfig(path)
+}
+
+func TestLauncherPathNo25565PinsAndPermissions(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(stateDir, "pra.token")
+	if err := os.WriteFile(tokenFile, []byte(testPRAToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pra := fakePRAServer(t)
+	defer pra.Close()
+	praURL := pra.URL + praglobal.Path
+
+	// Writable paths outside the lab/temp roots are rejected, including via symlink.
+	cfg := baseTestConfig(stateDir, praURL, tokenFile)
+	cfg.AuditFile = "/home/wuyi/nas-chishi/t213-evil-audit.jsonl"
+	if _, err := writeAndLoadConfig(t, filepath.Join(base, "bad-audit.json"), cfg); err == nil {
+		t.Fatal("outside audit_file was accepted")
+	}
+	cfg = baseTestConfig(stateDir, praURL, tokenFile)
+	cfg.SigningFile = "/home/wuyi/nas-chishi/t213-evil-signing.json"
+	if _, err := writeAndLoadConfig(t, filepath.Join(base, "bad-signing.json"), cfg); err == nil {
+		t.Fatal("outside signing_file was accepted")
+	}
+	linkDir := filepath.Join(base, "state-link")
+	if err := os.Symlink("/home/wuyi/nas-chishi", linkDir); err != nil {
+		t.Fatal(err)
+	}
+	cfg = baseTestConfig(linkDir, praURL, tokenFile)
+	if _, err := writeAndLoadConfig(t, filepath.Join(base, "bad-symlink.json"), cfg); err == nil {
+		t.Fatal("state_dir symlink outside lab root was accepted")
+	}
+
+	// A bridge entry on 25565 is forbidden even though it is loopback.
+	cfg = baseTestConfig(stateDir, praURL, tokenFile)
+	cfg.Authority.Units[0].Backends["node-a"] = "127.0.0.1:25565"
+	if _, err := writeAndLoadConfig(t, filepath.Join(base, "bad-25565.json"), cfg); err == nil {
+		t.Fatal("bridge entry on 25565 was accepted")
+	}
+
+	valid := baseTestConfig(stateDir, praURL, tokenFile)
+	loaded, err := writeAndLoadConfig(t, filepath.Join(base, "valid.json"), valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths, err := loaded.resolved()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Init(loaded); err != nil {
+		t.Fatalf("valid init: %v", err)
+	}
+	// Seed and private keys must be regular non-symlink 0600 files.
+	if err := os.Chmod(paths.SeedFile, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Init(loaded); err == nil {
+		t.Fatal("seed with 0644 was accepted")
+	}
+	if err := os.Chmod(paths.SeedFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	frontKey := paths.TLS.Fronts[0].KeyFile
+	if err := os.Chmod(frontKey, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Init(loaded); err == nil {
+		t.Fatal("client key with 0644 was accepted")
+	}
+	if err := os.Chmod(frontKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Optional fixture SHA pins must match byte-for-byte.
+	loaded.WhitelistSHA256 = strings.Repeat("0", 64)
+	if _, err := Init(loaded); err == nil {
+		t.Fatal("whitelist SHA pin mismatch was accepted")
+	}
+	loaded.WhitelistSHA256 = ""
+	if _, err := Init(loaded); err != nil {
+		t.Fatalf("init after pin reset: %v", err)
+	}
+}
+
+func TestLauncherRejectsUnlistedObservedOwner(t *testing.T) {
+	pra := fakePRAServer(t)
+	defer pra.Close()
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "b1lab")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(stateDir, "pra.token")
+	if err := os.WriteFile(tokenFile, []byte(testPRAToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := baseTestConfig(stateDir, pra.URL+praglobal.Path, tokenFile)
+	loaded, err := writeAndLoadConfig(t, filepath.Join(base, "launcher.json"), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := Start(loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := first.Ready()
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Restart with an explicit TLS node allowlist containing only node-a; U2 is
+	// owned by node-b, so startup must refuse rather than report READY.
+	explicit := baseTestConfig(stateDir, pra.URL+praglobal.Path, tokenFile)
+	explicit.TLS = TLSConfig{
+		CAFile: ready.CAFile, ServerCert: ready.ServerCert, ServerKey: ready.ServerKey,
+		Fronts:  []TLSIdentityConfig{{ID: ready.Fronts[0].ID, CertFile: ready.Fronts[0].CertFile, KeyFile: ready.Fronts[0].KeyFile}},
+		Bridges: []TLSIdentityConfig{{ID: ready.Bridges[0].ID, CertFile: ready.Bridges[0].CertFile, KeyFile: ready.Bridges[0].KeyFile}},
+		Nodes:   []TLSIdentityConfig{{ID: "node-a", CertFile: ready.Nodes[0].CertFile, KeyFile: ready.Nodes[0].KeyFile}},
+	}
+	loaded2, err := writeAndLoadConfig(t, filepath.Join(base, "explicit.json"), explicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Start(loaded2); err == nil || !strings.Contains(err.Error(), "not in the configured TLS node allowlist") {
+		t.Fatalf("unlisted observed owner startup error=%v", err)
+	}
+}
+
+func TestLauncherTakeoverRestartStaticBackendMap(t *testing.T) {
+	pra := fakePRAServer(t)
+	defer pra.Close()
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "b1lab")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(stateDir, "pra.token")
+	if err := os.WriteFile(tokenFile, []byte(testPRAToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgJSON := baseTestConfig(stateDir, pra.URL+praglobal.Path, tokenFile)
+	cfgJSON.Authority.LeaseTTLMS = 1000 // short lease so force takeover can follow expiry
+	cfg, err := writeAndLoadConfig(t, filepath.Join(base, "launcher.json"), cfgJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher, err := Start(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := launcher.Ready()
+	front := httpClientFor(t, ready.CAFile, ready.Fronts[0].CertFile, ready.Fronts[0].KeyFile)
+	bridge := httpClientFor(t, ready.CAFile, ready.Bridges[0].CertFile, ready.Bridges[0].KeyFile)
+	oldResp := testAdmission(t, launcher, front, "P1")
+	if oldResp.OwnerNode != "node-a" || oldResp.UnitID != "U1" {
+		t.Fatalf("pre-takeover admission: %+v", oldResp)
+	}
+	oldGrant := *oldResp.SelectionGrant
+	oldEpoch := ready.Units[0].OwnershipEpoch
+	oldRoute := ready.Units[0].RouteVersion
+
+	// Perform a real W1 force takeover of U1 from node-a to node-b through the
+	// lab authority RPC after the old lease expires (revoking clears LeaseID,
+	// which force takeover rejects as an expired lease).
+	time.Sleep(1500 * time.Millisecond)
+	rpc := w8lab.NewLoopbackClient(ready.AuthorityURL, 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var unit unitauthority.Unit
+	if err := rpc.Call(ctx, "get_unit", map[string]any{"unit_id": "U1"}, &unit); err != nil {
+		t.Fatalf("get_unit: %v", err)
+	}
+	var sealed unitauthority.Unit
+	if err := rpc.Call(ctx, "seal_boundary", map[string]any{"unit_id": "U1", "caller": "authority", "epoch": unit.OwnershipEpoch, "seq": 1, "checksum": "takeover-boundary"}, &sealed); err != nil {
+		t.Fatalf("seal_boundary: %v", err)
+	}
+	var taken unitauthority.Unit
+	if err := rpc.Call(ctx, "force_takeover", map[string]any{"unit_id": "U1", "target": "node-b", "expected_epoch": unit.OwnershipEpoch, "required_seq": sealed.SealedSeq, "required_checksum": sealed.SealedChecksum, "target_caught_up_seq": sealed.SealedSeq, "target_caught_up_checksum": sealed.SealedChecksum}, &taken); err != nil {
+		t.Fatalf("force_takeover: %v", err)
+	}
+	if taken.Owner != "node-b" || taken.OwnershipEpoch != oldEpoch+1 {
+		t.Fatalf("takeover unit: %+v", taken)
+	}
+	if err := rpc.Call(ctx, "acquire_lease", map[string]any{"unit_id": "U1", "node": "node-b", "ttl_ms": 30000}, &map[string]any{}); err != nil {
+		t.Fatalf("acquire_lease after takeover: %v", err)
+	}
+
+	// Static BackendMap still has U1/node-a only: admission must not route.
+	var staleResp bentry.AdmissionResponse
+	if status := postJSON(t, front, ready.ControlURL+"/v1/entry/admit", admissionRequestFor("P1"), &staleResp); status != http.StatusOK || staleResp.Decision == "route" || staleResp.SelectionGrant != nil {
+		t.Fatalf("static BackendMap after takeover: status=%d resp=%+v", status, staleResp)
+	}
+	var oldGrantResp bentry.RevalidateResponse
+	if status := postJSON(t, bridge, ready.ControlURL+"/v1/entry/revalidate", bentry.RevalidateRequest{RequestID: "reval-old-owner", BridgeID: "bridge-1", Grant: oldGrant, NodeID: "node-a", ConnectionID: strings.Repeat("c", 32), ObservedAtMs: time.Now().UnixMilli()}, &oldGrantResp); status != http.StatusOK || oldGrantResp.OK {
+		t.Fatalf("old grant revalidate after takeover: status=%d resp=%+v", status, oldGrantResp)
+	}
+	if err := launcher.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rebuild/restart the launcher with an explicit backend entry for node-b.
+	cfg.Authority.Units[0].Backends["node-b"] = "127.0.0.1:18211"
+	cfg.Authority.LeaseTTLMS = 30000
+	restarted, err := Start(cfg)
+	if err != nil {
+		t.Fatalf("restart after takeover: %v", err)
+	}
+	defer func() { _ = restarted.Close() }()
+	ready2 := restarted.Ready()
+	if len(ready2.Units) != 2 || ready2.Units[0].OwnerNode != "node-b" || ready2.Units[0].BackendServer != "127.0.0.1:18211" || ready2.Units[0].OwnershipEpoch != oldEpoch+1 || ready2.Units[0].RouteVersion <= oldRoute {
+		t.Fatalf("restarted ready units: %+v", ready2.Units)
+	}
+	front2 := httpClientFor(t, ready2.CAFile, ready2.Fronts[0].CertFile, ready2.Fronts[0].KeyFile)
+	bridge2 := httpClientFor(t, ready2.CAFile, ready2.Bridges[0].CertFile, ready2.Bridges[0].KeyFile)
+	newResp := testAdmission(t, restarted, front2, "P1")
+	if newResp.OwnerNode != "node-b" || newResp.UnitID != "U1" || newResp.BackendServer != "127.0.0.1:18211" {
+		t.Fatalf("post-restart admission: %+v", newResp)
+	}
+	var oldGrantResp2 bentry.RevalidateResponse
+	if status := postJSON(t, bridge2, ready2.ControlURL+"/v1/entry/revalidate", bentry.RevalidateRequest{RequestID: "reval-old-owner-2", BridgeID: "bridge-1", Grant: oldGrant, NodeID: "node-b", ConnectionID: strings.Repeat("d", 32), ObservedAtMs: time.Now().UnixMilli()}, &oldGrantResp2); status != http.StatusOK || oldGrantResp2.OK {
+		t.Fatalf("old grant revalidate after restart: status=%d resp=%+v", status, oldGrantResp2)
 	}
 }
