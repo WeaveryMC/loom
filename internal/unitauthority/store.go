@@ -114,6 +114,7 @@ func (s *Store) Close() error {
 	if s.db == nil {
 		return nil
 	}
+	s.ready = false
 	err := s.db.Close()
 	s.db = nil
 	if s.lock != nil {

@@ -419,3 +419,82 @@ func TestT134DuplicateMembershipFailsClosed(t *testing.T) {
 		t.Fatalf("duplicate membership query err=%v", err)
 	}
 }
+
+func TestT134FacadeLifecycleOpenRejectedAuthorityClose(t *testing.T) {
+	root := t.TempDir()
+	svc, err := OpenPlayerSessionService(root, []byte("lifecycle-seed"), Options{LeaseTTL: 30 * time.Second, SafetyMargin: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Open("legacy.db"); !errors.Is(err, session.ErrUnitizedBypass) {
+		t.Fatalf("facade Open err=%v", err)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("repeated facade Close: %v", err)
+	}
+	if _, err := svc.Query(context.Background(), "node-a", Player1); !errors.Is(err, session.ErrClosed) {
+		t.Fatalf("closed facade query err=%v", err)
+	}
+	// Authority Close is the only DB close point; a live facade must then return closed/not-ready, never panic.
+	live := svc.authority.PlayerSessions()
+	if err := svc.authority.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := live.Query(context.Background(), "node-a", Player1); !errors.Is(err, ErrNotReady) && !errors.Is(err, session.ErrClosed) {
+		t.Fatalf("after authority close query err=%v", err)
+	}
+	if _, err := live.authority.GetUnit("U1"); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("after authority close GetUnit err=%v", err)
+	}
+}
+
+func TestT134ClaimFacadeAndAbsentPlayerData(t *testing.T) {
+	s, c, _, _ := setupUnits(t)
+	svc := s.PlayerSessions()
+	ctx := context.Background()
+	r := region.ID{World: "minecraft:overworld", X: 100, Z: 100}
+	// Absent player-data reads fail closed; invalid checksum/size writes are rejected.
+	if _, _, err := svc.GetPlayerData(ctx, "node-a", Player1, 1); err == nil {
+		t.Fatal("GetPlayerData on absent data succeeded")
+	}
+	bad := bytes.Repeat([]byte{0x64}, 64)
+	if _, err := svc.PutPlayerData(ctx, "node-a", Player1, 1, 0, bad, strings.Repeat("0", 64), r); !errors.Is(err, session.ErrInvalidRequest) {
+		t.Fatalf("bad checksum err=%v", err)
+	}
+	big := make([]byte, 16*1024*1024+1)
+	if _, err := svc.PutPlayerData(ctx, "node-a", Player1, 1, 0, big, checksumOf(big), r); !errors.Is(err, session.ErrInvalidRequest) {
+		t.Fatalf("oversize put err=%v", err)
+	}
+	if _, _, err := svc.GetPreviousPlayerData(ctx, "node-a", Player1, 1); err == nil {
+		t.Fatal("GetPrevious on no prior data succeeded")
+	}
+	// Claim: seed a published player-data record without a session (migration state), then claim through the facade with region lease.
+	snap := bytes.Repeat([]byte{0x65}, 2048)
+	cs := checksumOf(snap)
+	if _, err := svc.PutPlayerData(ctx, "node-b", Player3, 1, 0, snap, cs, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Update(func(tx *bolt.Tx) error { return tx.Bucket([]byte("records")).Delete([]byte(Player3)) }); err != nil {
+		t.Fatal(err)
+	}
+	lease := session.RegionLeasePrecondition{Epoch: 1, Owner: "node-a", State: region.Leader, ExpiresAt: time.Now().Add(time.Minute)}
+	rec, err := svc.Claim(ctx, "node-a", Player3, r, lease)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if rec.OwnerNodeID != "node-a" || rec.SessionEpoch != 1 || rec.State != "ACTIVE" {
+		t.Fatalf("claim record: %+v", rec)
+	}
+	if err := s.db.View(func(tx *bolt.Tx) error {
+		if tx.Bucket([]byte("records")).Get([]byte(Player3)) == nil {
+			t.Fatal("claimed session not persisted")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = c
+}

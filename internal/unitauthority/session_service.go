@@ -21,6 +21,27 @@ type PlayerSessionService struct {
 // PlayerSessions returns the unitized public PlayerSessionService facade.
 func (s *Store) PlayerSessions() *PlayerSessionService { return &PlayerSessionService{authority: s} }
 
+// OpenPlayerSessionService opens a unitized authority-owned store and returns
+// its facade. Authority.Close remains the only DB close point; after it the
+// facade returns ErrNotReady. Legacy standalone DB open is session.Open and is
+// not offered through this unitized facade.
+func OpenPlayerSessionService(root string, seed []byte, opts Options) (*PlayerSessionService, error) {
+	a, err := Open(root, seed, opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.Recover(); err != nil {
+		_ = a.Close()
+		return nil, err
+	}
+	return a.PlayerSessions(), nil
+}
+
+// Open is rejected on the unitized facade; only authority-owned OpenAtDB (via
+// Open/OpenPlayerSessionService) is a valid unitized constructor. Legacy
+// callers must use session.Open on a standalone sessions.db.
+func (svc *PlayerSessionService) Open(root string) error { return session.ErrUnitizedBypass }
+
 // Close closes only this facade handle; it must never close the shared authority DB.
 func (svc *PlayerSessionService) Close() error {
 	svc.mu.Lock()
