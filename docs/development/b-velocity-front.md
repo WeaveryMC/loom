@@ -32,7 +32,7 @@ Logs from plugin id `loom-velocity-front`: `LOOM_FRONT_INIT` (no cert/key conten
 ## B4 lab ports/config alignment (network/runtime/acceptance)
 
 - B1 control 127.0.0.1:18101 (mTLS TLS1.3/h2, front cert front-1); bridge API/entry 127.0.0.1:18201; bridge one-time endpoints ephemeral; node libp2p 18300/18301; SP backends 25603/25604; Velocity bind 127.0.0.1:25578 (or 25579), never 25565.
-- Launch: t207 `loom-b1-lab init` creates CA/server/front/bridge/node-* certs and `front-1` identity; copy/create `front.properties` from sample; put `loom-velocity-front.jar` in Velocity plugins; Velocity offline-mode=false, modern forwarding, `servers/try` empty, forwarding.secret 0600; do not open 25565.
+- Launch: t207 `loom-b1-lab init` creates CA/server/front/bridge/node-* certs and `front-1` identity; copy/create `front.properties` from sample; put `loom-velocity-front.jar` in Velocity plugins. First version is offline mode: Velocity uses **`online-mode=false`** (the key is `online-mode`, **not** `offline-mode`), `player-info-forwarding-mode=modern`, `servers/try` empty, and a shared `forwarding.secret` file (0600) matching the backend's modern-forwarding secret; the ShreddedPaper backend also uses `online-mode=false` with modern forwarding enabled. **Do not set Velocity `online-mode=true`** in this lab; do not open 25565.
 - The bridge must return a one-time loopback endpoint and implement the frozen register API; front does not implement bridge/revalidate/node-gate/M4. B4 waits launcher+bridge(t209)+node(t210)+front review and captain GO.
 
 ## Tests
