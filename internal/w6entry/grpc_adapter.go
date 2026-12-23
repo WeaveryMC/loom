@@ -20,8 +20,8 @@ func NewUnitizedGRPCSessionAdapter(mode Mode, authority *unitauthority.Store, me
 	if err := (&ModeGuard{}).ValidateFacade(mode, FacadeUnitizedGRPC); err != nil {
 		return nil, err
 	}
-	if authority == nil || members == nil {
-		return nil, fmt.Errorf("%w: authority store and membership allowlist are required", ErrInvalidRequest)
+	if authority == nil || members == nil || authorizer == nil {
+		return nil, fmt.Errorf("%w: authority store, membership allowlist and production authorizer are required", ErrInvalidRequest)
 	}
 	svc, err := sidecar.NewAuthorityPlayerSession(authority, members, authorizer)
 	if err != nil {

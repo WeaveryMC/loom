@@ -237,20 +237,26 @@ func TestW6EntryRejectsMalformedGlobalStatus(t *testing.T) {
 	ctx := context.Background()
 	base := GlobalWorldDataStatus{Ready: true, ConfigOK: true, StartupState: StartupReady, OwnerNode: "node-a", OwnerEpoch: 1, LeaseTerm: 1, Source: "test"}
 	cases := map[string]func(*GlobalWorldDataStatus){
-		"config":      func(s *GlobalWorldDataStatus) { s.ConfigOK = false },
-		"startup":     func(s *GlobalWorldDataStatus) { s.StartupState = StartupRestoring },
-		"pending":     func(s *GlobalWorldDataStatus) { s.Pending = 1 },
-		"redirty":     func(s *GlobalWorldDataStatus) { s.Redirty = 1 },
-		"unconfirmed": func(s *GlobalWorldDataStatus) { s.Unconfirmed = 1 },
-		"owner":       func(s *GlobalWorldDataStatus) { s.OwnerNode = "" },
-		"owner_epoch": func(s *GlobalWorldDataStatus) { s.OwnerEpoch = 0 },
-		"lease_term":  func(s *GlobalWorldDataStatus) { s.LeaseTerm = 0 },
-		"ready":       func(s *GlobalWorldDataStatus) { s.Ready = false },
+		"config":               func(s *GlobalWorldDataStatus) { s.ConfigOK = false },
+		"startup":              func(s *GlobalWorldDataStatus) { s.StartupState = StartupRestoring },
+		"pending":              func(s *GlobalWorldDataStatus) { s.Pending = 1 },
+		"redirty":              func(s *GlobalWorldDataStatus) { s.Redirty = 1 },
+		"unconfirmed":          func(s *GlobalWorldDataStatus) { s.Unconfirmed = 1 },
+		"owner":                func(s *GlobalWorldDataStatus) { s.OwnerNode = "" },
+		"owner_epoch":          func(s *GlobalWorldDataStatus) { s.OwnerEpoch = 0 },
+		"lease_term":           func(s *GlobalWorldDataStatus) { s.LeaseTerm = 0 },
+		"lease_expired":        func(s *GlobalWorldDataStatus) { s.LeaseExpiresAtMs = 1 },
+		"last_success_old":     func(s *GlobalWorldDataStatus) { s.LastSuccessMs = 1 },
+		"last_success_missing": func(s *GlobalWorldDataStatus) { s.LastSuccessMs = 0 },
+		"last_success_future":  func(s *GlobalWorldDataStatus) { s.LastSuccessMs = time.Now().Add(time.Hour).UnixMilli() },
+		"ready":                func(s *GlobalWorldDataStatus) { s.Ready = false },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
 			f := newEntryFixture(t)
 			s := base
+			s.LeaseExpiresAtMs = f.clock.Now().Add(time.Hour).UnixMilli()
+			s.LastSuccessMs = f.clock.Now().UnixMilli()
 			mutate(&s)
 			f.global.Status = s
 			dec, err := f.router.Resolve(ctx, f.baseRequest())

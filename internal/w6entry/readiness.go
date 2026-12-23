@@ -28,6 +28,11 @@ type ReadinessSample struct {
 
 const readinessSkew = 2 * time.Second
 
+// DefaultReadinessTTL is shared by ReadinessManager's cap and the W1/W3/
+// heartbeat/subscription providers. Providers must not report a TTL above the
+// manager cap (fail-closed).
+const DefaultReadinessTTL = 2 * time.Second
+
 func (s ReadinessSample) fresh(now time.Time) bool {
 	if !s.Ready || s.Source == "" || s.TTL <= 0 || s.ObservedAt.IsZero() {
 		return false
@@ -75,6 +80,10 @@ type ReadinessManager struct {
 	HealthRegistry *unitroute.NodeHealthRegistry
 	Now            func() time.Time
 	TTL            time.Duration
+
+	mu         sync.Mutex
+	seenUnits  map[string]struct{}
+	seenOwners map[string]struct{}
 }
 
 func (m *ReadinessManager) now() time.Time {
@@ -88,7 +97,7 @@ func (m *ReadinessManager) maxTTL() time.Duration {
 	if m.TTL > 0 {
 		return m.TTL
 	}
-	return 2 * time.Second
+	return DefaultReadinessTTL
 }
 
 func (m *ReadinessManager) sampleFresh(s ReadinessSample, now time.Time) bool {
@@ -132,6 +141,8 @@ func (m *ReadinessManager) Refresh(ctx context.Context) error {
 	if m == nil || m.Units == nil || m.Registry == nil || m.HealthRegistry == nil {
 		return ErrReadinessUnavailable
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	units, err := m.Units.ListUnits()
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrReadinessUnavailable, err)
@@ -141,7 +152,7 @@ func (m *ReadinessManager) Refresh(ctx context.Context) error {
 	if m.Global != nil {
 		gs, err := m.Global.GlobalWorldDataReady()
 		if err == nil {
-			globalOK = globalStatusReady(gs)
+			globalOK = globalStatusReady(gs, now)
 		}
 	}
 	results := make([]unitReadiness, 0, len(units))
@@ -200,6 +211,27 @@ func (m *ReadinessManager) Refresh(ctx context.Context) error {
 	for owner, healthy := range ownerHealth {
 		m.HealthRegistry.SetAt(owner, healthy, now)
 	}
+	// Clear entries for units/owners that are no longer active/held, so a
+	// removed unit or an owner with no remaining unit cannot leave stale
+	// health/readiness in W2.
+	currentUnits := make(map[string]struct{}, len(results))
+	currentOwners := make(map[string]struct{}, len(ownerHealth))
+	for _, r := range results {
+		currentUnits[r.unit.UnitID] = struct{}{}
+		currentOwners[r.unit.Owner] = struct{}{}
+	}
+	for unitID := range m.seenUnits {
+		if _, ok := currentUnits[unitID]; !ok {
+			m.Registry.Clear(unitID)
+		}
+	}
+	for owner := range m.seenOwners {
+		if _, ok := currentOwners[owner]; !ok {
+			m.HealthRegistry.Clear(owner)
+		}
+	}
+	m.seenUnits = currentUnits
+	m.seenOwners = currentOwners
 	return nil
 }
 
@@ -239,7 +271,7 @@ func (a *AuthorityTickSource) UnitTickReady(unitID string) (ReadinessSample, err
 	}
 	ttl := a.TTL
 	if ttl <= 0 {
-		ttl = 2 * time.Second
+		ttl = DefaultReadinessTTL
 	}
 	return ReadinessSample{UnitID: u.UnitID, NodeID: u.Owner, World: u.World, OwnerNode: u.Owner, OwnershipEpoch: u.OwnershipEpoch, AuthorityVersion: u.AuthorityVersion, Source: "w1-authority-tick", ObservedAt: a.now(), TTL: ttl, Ready: ready}, nil
 }
@@ -272,7 +304,7 @@ func (a *AuthorityLeaseSource) ValidateUnitLease(unitID, node string) (Readiness
 	}
 	ttl := a.TTL
 	if ttl <= 0 {
-		ttl = 2 * time.Second
+		ttl = DefaultReadinessTTL
 	}
 	return ReadinessSample{UnitID: u.UnitID, NodeID: node, World: u.World, OwnerNode: node, OwnershipEpoch: u.OwnershipEpoch, AuthorityVersion: u.AuthorityVersion, Source: "w1-authority-lease", ObservedAt: a.now(), TTL: ttl, Ready: ready}, nil
 }
@@ -330,7 +362,7 @@ func (d *UnitstoreDataSource) UnitDataReady(unitID string) (ReadinessSample, err
 	id := rec.Identity
 	ttl := d.TTL
 	if ttl <= 0 {
-		ttl = 2 * time.Second
+		ttl = DefaultReadinessTTL
 	}
 	ready := id.UnitID == unitID && owner != "" && auth != 0
 	return ReadinessSample{UnitID: id.UnitID, World: id.World, OwnerNode: owner, OwnershipEpoch: id.OwnershipEpoch, AuthorityVersion: auth, Source: "w3-unitstore-recovery", ObservedAt: d.now(), TTL: ttl, Ready: ready}, nil
@@ -350,7 +382,7 @@ func NewHeartbeatHealthSource(now func() time.Time, ttl time.Duration) *Heartbea
 		now = time.Now
 	}
 	if ttl <= 0 {
-		ttl = 2 * time.Second
+		ttl = DefaultReadinessTTL
 	}
 	return &HeartbeatHealthSource{now: now, ttl: ttl, beats: map[string]time.Time{}}
 }
@@ -383,7 +415,7 @@ func NewSubscriptionHealthSource(now func() time.Time, ttl time.Duration) *Subsc
 		now = time.Now
 	}
 	if ttl <= 0 {
-		ttl = 2 * time.Second
+		ttl = DefaultReadinessTTL
 	}
 	return &SubscriptionHealthSource{now: now, ttl: ttl, reports: map[string]ReadinessSample{}}
 }
