@@ -1,0 +1,28 @@
+{
+  "listen": "127.0.0.1:18201",
+  "bridge_id": "bridge-1",
+  "control_url": "https://127.0.0.1:18101",
+  "ca_file": "/home/wuyi/b1-w8-lab/b1-lab/tls/ca.crt",
+  "server_cert": "/home/wuyi/b1-w8-lab/b1-lab/tls/server.crt",
+  "server_key": "/home/wuyi/b1-w8-lab/b1-lab/tls/server.key",
+  "fronts": [
+    {"id": "front-1", "cert_file": "/home/wuyi/b1-w8-lab/b1-lab/tls/front-1.crt"}
+  ],
+  "bridge_cert_file": "/home/wuyi/b1-w8-lab/b1-lab/tls/bridge-1.crt",
+  "bridge_key_file": "/home/wuyi/b1-w8-lab/b1-lab/tls/bridge-1.key",
+  "trust_file": "/home/wuyi/b1-w8-lab/b1-lab/keys/trust.json",
+  "nodes": [
+    {"node_id": "node-a", "peer_id": "<NODE_A_PEER_ID>", "listen_address": "/ip4/127.0.0.1/tcp/18300", "cert_file": "/home/wuyi/b1-w8-lab/b1-lab/tls/node-a.crt", "key_file": "/home/wuyi/b1-w8-lab/b1-lab/tls/node-a.key"},
+    {"node_id": "node-b", "peer_id": "<NODE_B_PEER_ID>", "listen_address": "/ip4/127.0.0.1/tcp/18301", "cert_file": "/home/wuyi/b1-w8-lab/b1-lab/tls/node-b.crt", "key_file": "/home/wuyi/b1-w8-lab/b1-lab/tls/node-b.key"}
+  ],
+  "identity_file": "/home/wuyi/b1-w8-lab/b1-bridge/identity.key",
+  "replay_store": "/home/wuyi/b1-w8-lab/b1-bridge/replay.json",
+  "audit_file": "/home/wuyi/b1-w8-lab/b1-bridge/audit.jsonl",
+  "ready_file": "/home/wuyi/b1-w8-lab/b1-bridge/ready.json",
+  "entry_world": "w8-lab",
+  "pr_a_world": "w8-lab",
+  "endpoint_ttl_ms": 1000,
+  "node_gate_timeout_ms": 3000,
+  "revalidate_timeout_ms": 2000,
+  "tunnel_open_timeout_ms": 5000
+}
