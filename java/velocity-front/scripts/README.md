@@ -6,6 +6,6 @@
 `/tmp/t208-fake-bridge -mode init -dir /tmp/t208-lab/certs`
 `/tmp/t208-fake-bridge -mode serve -dir /tmp/t208-lab/certs -port 0`
 
-The fake writes `front.crt`, `front.key` (EC PRIVATE KEY 0600), `ca.crt`, `server.crt`/`server.key` and `front.fingerprint`. Configure `front.properties` with its port and cert paths; run Velocity 4.4.1 with empty `servers/try`, offline-mode and modern forwarding. It returns a fake grant and a one-time TCP endpoint; it does not implement Revalidate/NodeGate/M4 v2.
+The fake writes `front.crt`, `front.key` (EC PRIVATE KEY 0600), `ca.crt`, `server.crt`/`server.key` and `front.fingerprint`. Configure `front.properties` with its port and cert paths; run Velocity 4.4.1 with empty `servers/try`, **`online-mode=false`** (offline mode; the key is not `offline-mode`), a shared 0600 `forwarding.secret` matching the backend, and modern forwarding. It returns a fake grant and a one-time TCP endpoint; it does not implement Revalidate/NodeGate/M4 v2.
 
 Real B4 uses `cmd/loom-b1-lab` (t207), the network bridge (t209), node (t210) and runtime ShreddedPaper; never use this fake as acceptance evidence.
