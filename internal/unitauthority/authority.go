@@ -203,6 +203,12 @@ func (s *Store) BindEntity(caller, opID, unitID, node, entityID string) (Unit, e
 			if u.State != StateActive || u.Owner != node {
 				return ErrNotOwner
 			}
+			if err := unresolvedEntityHandoffTx(tx, unitID, entityID); err != nil {
+				return err
+			}
+			if err := entityExistsElsewhereTx(tx, unitID, entityID); err != nil {
+				return err
+			}
 			found := false
 			for _, e := range u.Entities {
 				if e == entityID {
@@ -559,6 +565,9 @@ func (s *Store) PrepareUnitTransfer(caller, opID, transferID, unitID, source, ta
 			if _, err := getTransfer(tx, transferID); err == nil {
 				return ErrConflict
 			} else if err != ErrNotFound {
+				return err
+			}
+			if err := unresolvedHandoffForUnitTx(tx, unitID); err != nil {
 				return err
 			}
 			tr := Transfer{TransferID: transferID, UnitID: unitID, Source: source, Target: target, SourceEpoch: expectedEpoch, TargetEpoch: expectedEpoch + 1,

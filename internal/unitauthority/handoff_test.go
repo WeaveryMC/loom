@@ -3,6 +3,7 @@ package unitauthority
 import (
 	"errors"
 	"github.com/WeaveryMC/loom/internal/session"
+	"strings"
 	"testing"
 	"time"
 )
@@ -205,11 +206,39 @@ func TestHandoffFencesCASAndIdempotencyErrors(t *testing.T) {
 }
 
 func handoffTransferIDForTest(opID string) string { return session.HandoffTransferID(opID) }
-func containsMember(list []string, v string) bool {
-	for _, m := range list {
-		if m == v {
-			return true
-		}
+
+func TestT129HandoffMembershipUnresolvedEntitiesAndCaller(t *testing.T) {
+	s, _, _, _ := setupUnits(t)
+	// F1: player must belong to source unit; P3 belongs to U2, not U1.
+	fake := HandoffRequest{Kind: HandoffKindPlayer, UUID: Player3, SourceUnit: "U1", TargetUnit: "U2", SourceOwner: "node-a", TargetOwner: "node-b", SourceEpoch: 1, TargetEpoch: 1, ExpectedSessionEpoch: 1}
+	if _, err := s.PrepareHandoff("node-a", "fake-p3", fake); !errors.Is(err, ErrConflict) {
+		t.Fatalf("source membership not enforced: %v", err)
 	}
-	return false
+	// F5: caller must bind to source/target owner.
+	req := handoffPlayerReq()
+	if _, err := s.PrepareHandoff("node-c", "bad-caller", req); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("caller owner binding err=%v", err)
+	}
+	// Prepare entity, then F2: unit transfer must fail-closed on unresolved W5 ledger.
+	ereq := HandoffRequest{Kind: HandoffKindEntity, UUID: "E1", SourceUnit: "U1", TargetUnit: "U2", SourceOwner: "node-a", TargetOwner: "node-b", SourceEpoch: 1, TargetEpoch: 1}
+	if _, err := s.PrepareHandoff("node-a", "handoff-e1-t129", ereq); err != nil {
+		t.Fatal(err)
+	}
+	tf := strings.Repeat("c", 32)
+	if _, err := s.PrepareUnitTransfer("node-a", "unit-try", tf, "U1", "node-a", "node-b", 1, 5, "seal-checksum"); !errors.Is(err, ErrUnresolvedHandoff) {
+		t.Fatalf("unit transfer did not reject unresolved handoff: %v", err)
+	}
+	// F3: target must not bind the same entity while handoff is unresolved (or while source owns it).
+	if _, err := s.BindEntity("node-b", "bind-target-e1", "U2", "node-b", "E1"); !errors.Is(err, ErrUnresolvedHandoff) {
+		t.Fatalf("target bind during prepared handoff err=%v", err)
+	}
+	if _, err := s.AbortHandoff("node-a", "handoff-e1-t129", HandoffKindEntity, "E1", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BindEntity("node-b", "bind-target-e1-after", "U2", "node-b", "E1"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate active entity bind err=%v", err)
+	}
+	if f, err := s.GetEntityFence("U1", "E1"); err != nil || f.State != "ACTIVE" || f.Owner != "node-a" {
+		t.Fatalf("source entity after abort: %+v %v", f, err)
+	}
 }

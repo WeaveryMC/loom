@@ -151,14 +151,25 @@ func (store *Store) ActivateOwnerTx(tx *bolt.Tx, playerUUID, sourceNode, targetN
 	if !found {
 		return Record{}, ErrNotFound
 	}
-	if current.State != Sealing || current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch ||
-		current.TransferID != transferID || current.TargetNodeID != targetNode || expectedEpoch == maxEpoch {
+	if current.SourceNodeID != sourceNode || current.TargetNodeID != targetNode || current.TransferID != transferID || current.TransferSourceEpoch == 0 || current.TransferSourceEpoch == maxEpoch {
+		return Record{}, ErrConflict
+	}
+	switch current.State {
+	case Sealing:
+		if current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch || current.TransferSourceEpoch != expectedEpoch {
+			return Record{}, ErrConflict
+		}
+	case Sealed, TargetReady, Committed:
+		if current.SessionEpoch != expectedEpoch || current.SessionEpoch != current.TransferSourceEpoch+1 {
+			return Record{}, ErrConflict
+		}
+	default:
 		return Record{}, ErrConflict
 	}
 	next := current
 	next.State = Active
 	next.OwnerNodeID = targetNode
-	next.SessionEpoch = expectedEpoch + 1
+	next.SessionEpoch = current.TransferSourceEpoch + 1
 	next.SourceNodeID = ""
 	next.TargetNodeID = ""
 	next.TransferID = ""
@@ -278,6 +289,9 @@ func (store *Store) HandoffPrepareTx(tx *bolt.Tx, playerUUID, sourceNode, target
 	next.SnapshotChecksum = ""
 	next.SnapshotSize = 0
 	next.TransferSent = false
+	if err := tx.Bucket(snapshotBucket).Delete([]byte(playerUUID)); err != nil {
+		return Record{}, err
+	}
 	if err := putRecordTx(tx, next); err != nil {
 		return Record{}, err
 	}

@@ -42,8 +42,12 @@ func (s *Store) serviceUnitForCallTx(tx *bolt.Tx, node, player string, create, a
 	}); err != nil {
 		return Unit{}, err
 	}
-	if hasFound && found.State == StateActive && found.Owner == node {
-		if _, _, err := s.validateLeaseTx(tx, found.LeaseID, node); err != nil {
+	if hasFound && found.Owner == node && (found.State == StateActive || found.State == StateDraining) {
+		if found.State == StateActive {
+			if _, _, err := s.validateLeaseTx(tx, found.LeaseID, node); err != nil {
+				return Unit{}, err
+			}
+		} else if err := s.validateDrainingLeaseTx(tx, found.LeaseID, node); err != nil {
 			return Unit{}, err
 		}
 		return found, nil
@@ -288,4 +292,38 @@ func (svc *PlayerSessionService) Claim(ctx context.Context, nodeID, playerUUID s
 		return err
 	})
 	return out, err
+}
+
+func (s *Store) validateDrainingLeaseTx(tx *bolt.Tx, leaseID, node string) error {
+	l, err := getLease(tx, leaseID)
+	if err != nil {
+		return err
+	}
+	if l.Revoked {
+		return ErrLeaseRevoked
+	}
+	u, err := getUnit(tx, l.UnitID)
+	if err != nil {
+		return err
+	}
+	if u.State != StateDraining || l.Owner != node || l.Epoch != u.OwnershipEpoch || u.Owner != node || u.LeaseID != leaseID || u.HighWaterEpoch != l.Epoch {
+		return ErrOldEpoch
+	}
+	claims, err := s.signer.Verify(l.Token, s.nowTime())
+	if err != nil {
+		return err
+	}
+	if claims.LeaseID != leaseID || claims.UnitID != u.UnitID || claims.OwnerNode != node || claims.OwnershipEpoch != u.OwnershipEpoch || claims.ExpiresAtMs != l.ExpiresAt.UnixMilli() || claims.AuthorityVersion != l.AuthorityVersion {
+		return ErrTokenInvalid
+	}
+	if !s.nowTime().Before(l.ExpiresAt) || !s.nowTime().Add(s.safetyMargin).Before(l.ExpiresAt) {
+		return ErrLeaseExpired
+	}
+	for _, r := range u.CoreRegions {
+		f, err := getRegionFence(tx, u.World, r)
+		if err != nil || f.UnitID != u.UnitID || f.Owner != node || f.OwnershipEpoch != u.OwnershipEpoch || f.HighWaterEpoch != u.HighWaterEpoch {
+			return ErrOldEpoch
+		}
+	}
+	return nil
 }
