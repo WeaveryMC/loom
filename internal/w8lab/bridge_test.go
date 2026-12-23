@@ -710,6 +710,22 @@ func TestBridgeRejectsUnsafeLabPaths(t *testing.T) {
 		_ = b.Close(context.Background())
 		t.Fatalf("invalid authority binary accepted")
 	}
+	// Arbitrary system binary and unsafe PR A status path rejected.
+	o = base
+	o.LabRoot = filepath.Join(t.TempDir(), "lab")
+	o.RunID = "r1"
+	o.WorldID = "w8-lab-overworld-r1"
+	o.AuthorityBinary = "/bin/true"
+	if b, err := NewBridge(o); err == nil {
+		_ = b.Close(context.Background())
+		t.Fatalf("system binary /bin/true accepted")
+	}
+	o.AuthorityBinary = testBins.authority
+	o.PRAStatusFile = "/home/wuyi/nas-chishi/status.json"
+	if b, err := NewBridge(o); err == nil {
+		_ = b.Close(context.Background())
+		t.Fatalf("unsafe PR A status path accepted")
+	}
 	// Valid lab under temp root.
 	o = base
 	o.LabRoot = filepath.Join(t.TempDir(), "lab")
