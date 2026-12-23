@@ -1,6 +1,9 @@
 package session
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 
@@ -29,7 +32,7 @@ func OpenAtDB(db *bolt.DB) (*Store, error) {
 	}); err != nil {
 		return nil, err
 	}
-	return &Store{db: db, shared: true}, nil
+	return &Store{db: db, shared: true, unitized: true}, nil
 }
 
 func putRecordTx(tx *bolt.Tx, record Record) error {
@@ -148,14 +151,25 @@ func (store *Store) ActivateOwnerTx(tx *bolt.Tx, playerUUID, sourceNode, targetN
 	if !found {
 		return Record{}, ErrNotFound
 	}
-	if current.State != Sealing || current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch ||
-		current.TransferID != transferID || current.TargetNodeID != targetNode || expectedEpoch == maxEpoch {
+	if current.SourceNodeID != sourceNode || current.TargetNodeID != targetNode || current.TransferID != transferID || current.TransferSourceEpoch == 0 || current.TransferSourceEpoch == maxEpoch {
+		return Record{}, ErrConflict
+	}
+	switch current.State {
+	case Sealing:
+		if current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch || current.TransferSourceEpoch != expectedEpoch {
+			return Record{}, ErrConflict
+		}
+	case Sealed, TargetReady, Committed:
+		if current.SessionEpoch != expectedEpoch || current.SessionEpoch != current.TransferSourceEpoch+1 {
+			return Record{}, ErrConflict
+		}
+	default:
 		return Record{}, ErrConflict
 	}
 	next := current
 	next.State = Active
 	next.OwnerNodeID = targetNode
-	next.SessionEpoch = expectedEpoch + 1
+	next.SessionEpoch = current.TransferSourceEpoch + 1
 	next.SourceNodeID = ""
 	next.TargetNodeID = ""
 	next.TransferID = ""
@@ -163,6 +177,9 @@ func (store *Store) ActivateOwnerTx(tx *bolt.Tx, playerUUID, sourceNode, targetN
 	next.SnapshotChecksum = ""
 	next.SnapshotSize = 0
 	next.TransferSent = false
+	if err := tx.Bucket(snapshotBucket).Delete([]byte(playerUUID)); err != nil {
+		return Record{}, err
+	}
 	if err := putRecordTx(tx, next); err != nil {
 		return Record{}, err
 	}
@@ -182,14 +199,28 @@ func (store *Store) AbortTransferTx(tx *bolt.Tx, playerUUID, sourceNode, targetN
 	if !found {
 		return Record{}, ErrNotFound
 	}
-	if current.State != Sealing || current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch ||
-		current.TransferID != transferID || current.TargetNodeID != targetNode || expectedEpoch == maxEpoch {
+	if current.TransferID != transferID || current.SourceNodeID != sourceNode || current.TargetNodeID != targetNode {
+		return Record{}, ErrConflict
+	}
+	switch current.State {
+	case Sealing:
+		if current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch || current.TransferSourceEpoch != expectedEpoch {
+			return Record{}, ErrConflict
+		}
+	case Sealed, TargetReady, Committed:
+		if current.SessionEpoch != expectedEpoch || current.SessionEpoch != current.TransferSourceEpoch+1 {
+			return Record{}, ErrConflict
+		}
+	default:
+		return Record{}, ErrConflict
+	}
+	if expectedEpoch == maxEpoch {
 		return Record{}, ErrConflict
 	}
 	next := current
 	next.State = Active
 	next.OwnerNodeID = sourceNode
-	next.SessionEpoch = expectedEpoch + 1
+	next.SessionEpoch = current.SessionEpoch + 1
 	next.SourceNodeID = ""
 	next.TargetNodeID = ""
 	next.TransferID = ""
@@ -197,6 +228,9 @@ func (store *Store) AbortTransferTx(tx *bolt.Tx, playerUUID, sourceNode, targetN
 	next.SnapshotChecksum = ""
 	next.SnapshotSize = 0
 	next.TransferSent = false
+	if err := tx.Bucket(snapshotBucket).Delete([]byte(playerUUID)); err != nil {
+		return Record{}, err
+	}
 	if err := putRecordTx(tx, next); err != nil {
 		return Record{}, err
 	}
@@ -220,19 +254,246 @@ func (store *Store) ForceTakeoverTx(tx *bolt.Tx, playerUUID, sourceNode, targetN
 	if !found {
 		return Record{}, ErrNotFound
 	}
-	if current.State != Active || current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch || expectedEpoch == maxEpoch {
+	switch current.State {
+	case Active:
+		if current.TransferID != "" {
+			// Completed-handoff tombstone: force may finalize it for the transfer target.
+			if current.SourceNodeID != sourceNode || current.TargetNodeID != targetNode || current.OwnerNodeID != targetNode || current.SessionEpoch != expectedEpoch || expectedEpoch == maxEpoch {
+				return Record{}, ErrConflict
+			}
+			next := current
+			next.OwnerNodeID = targetNode
+			next.SessionEpoch = current.SessionEpoch + 1
+			next.SourceNodeID = ""
+			next.TargetNodeID = ""
+			next.TransferID = ""
+			next.TransferSourceEpoch = 0
+			next.TransferSent = false
+			next.SnapshotChecksum = ""
+			next.SnapshotSize = 0
+			if err := tx.Bucket(snapshotBucket).Delete([]byte(playerUUID)); err != nil {
+				return Record{}, err
+			}
+			if err := putRecordTx(tx, next); err != nil {
+				return Record{}, err
+			}
+			return next, nil
+		}
+		if current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch || expectedEpoch == maxEpoch {
+			return Record{}, ErrConflict
+		}
+		next := current
+		next.OwnerNodeID = targetNode
+		next.SessionEpoch = expectedEpoch + 1
+		next.SourceNodeID = ""
+		next.TargetNodeID = ""
+		next.TransferID = ""
+		next.TransferSourceEpoch = 0
+		next.TransferSent = false
+		next.SnapshotChecksum = ""
+		next.SnapshotSize = 0
+		if err := tx.Bucket(snapshotBucket).Delete([]byte(playerUUID)); err != nil {
+			return Record{}, err
+		}
+		if err := putRecordTx(tx, next); err != nil {
+			return Record{}, err
+		}
+		return next, nil
+	case Sealed, TargetReady, Committed:
+		if current.SourceNodeID != sourceNode || current.TargetNodeID != targetNode || current.SnapshotChecksum == "" || current.SessionEpoch != current.TransferSourceEpoch+1 {
+			return Record{}, ErrConflict
+		}
+		stored := tx.Bucket(snapshotBucket).Get([]byte(playerUUID))
+		if stored == nil || int64(len(stored)) != current.SnapshotSize {
+			return Record{}, ErrConflict
+		}
+		sum := sha256.Sum256(stored)
+		if hex.EncodeToString(sum[:]) != current.SnapshotChecksum {
+			return Record{}, ErrConflict
+		}
+		next := current
+		next.State = Active
+		next.OwnerNodeID = targetNode
+		next.TransferSourceEpoch = current.SessionEpoch
+		next.SessionEpoch = current.SessionEpoch + 1
+		if err := putRecordTx(tx, next); err != nil {
+			return Record{}, err
+		}
+		return next, nil
+	default:
+		return Record{}, ErrConflict
+	}
+}
+
+// HandoffTransferID derives the 32-hex transfer token used by a cross-unit
+// handoff session fence from the caller op_id. W5 handoff op ids may be any
+// stable operation id; the session record requires a 32-hex transfer id.
+func HandoffTransferID(opID string) string {
+	sum := sha256.Sum256([]byte("loom.handoff:" + opID))
+	return hex.EncodeToString(sum[:16])
+}
+
+// HandoffPrepareTx fences an ACTIVE source session for a cross-unit handoff in
+// the caller's authority transaction. The source owner/epoch is checked; the
+// session moves to SEALING with the source/target/handoff fence, so old-owner
+// writes stop at this commit.
+func (store *Store) HandoffPrepareTx(tx *bolt.Tx, playerUUID, sourceNode, targetNode, opID string, expectedEpoch uint64) (Record, error) {
+	if tx == nil {
+		return Record{}, ErrInvalidRequest
+	}
+	if err := validatePlayer(sourceNode, playerUUID); err != nil || !validNodeID(targetNode) || opID == "" || !validEpoch(expectedEpoch) || expectedEpoch == maxEpoch {
+		return Record{}, ErrInvalidRequest
+	}
+	current, found, err := loadRecord(tx.Bucket(recordsBucket), []byte(playerUUID))
+	if err != nil {
+		return Record{}, err
+	}
+	if !found {
+		return Record{}, ErrNotFound
+	}
+	if current.State != Active || current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch {
+		return Record{}, ErrConflict
+	}
+	if sourceNode == targetNode {
+		next := current
+		next.SessionEpoch = expectedEpoch + 1
+		next.SourceNodeID = ""
+		next.TargetNodeID = ""
+		next.TransferID = ""
+		next.TransferSourceEpoch = 0
+		next.SnapshotChecksum = ""
+		next.SnapshotSize = 0
+		next.TransferSent = false
+		if err := tx.Bucket(snapshotBucket).Delete([]byte(playerUUID)); err != nil {
+			return Record{}, err
+		}
+		if err := putRecordTx(tx, next); err != nil {
+			return Record{}, err
+		}
+		return next, nil
+	}
+	next := current
+	next.State = Sealing
+	next.SourceNodeID = sourceNode
+	next.TargetNodeID = targetNode
+	next.TransferID = HandoffTransferID(opID)
+	next.TransferSourceEpoch = expectedEpoch
+	next.SnapshotChecksum = ""
+	next.SnapshotSize = 0
+	next.TransferSent = false
+	if err := tx.Bucket(snapshotBucket).Delete([]byte(playerUUID)); err != nil {
+		return Record{}, err
+	}
+	if err := putRecordTx(tx, next); err != nil {
+		return Record{}, err
+	}
+	return next, nil
+}
+
+// HandoffCommitTx commits a prepared cross-unit handoff session to the target
+// owner with session_epoch+1, ACTIVE, and cleared transfer fence in the same
+// authority transaction as the handoff ledger. It accepts only the exact
+// SEALING source/target/handoff state.
+func (store *Store) HandoffCommitTx(tx *bolt.Tx, playerUUID, sourceNode, targetNode, opID string, expectedEpoch uint64) (Record, error) {
+	if tx == nil {
+		return Record{}, ErrInvalidRequest
+	}
+	current, found, err := loadRecord(tx.Bucket(recordsBucket), []byte(playerUUID))
+	if err != nil {
+		return Record{}, err
+	}
+	if !found {
+		return Record{}, ErrNotFound
+	}
+	if sourceNode == targetNode {
+		if current.State != Active || current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch+1 {
+			return Record{}, ErrConflict
+		}
+		return current, nil
+	}
+	if current.State != Sealing || current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch ||
+		current.SourceNodeID != sourceNode || current.TargetNodeID != targetNode || current.TransferID != HandoffTransferID(opID) {
 		return Record{}, ErrConflict
 	}
 	next := current
+	next.State = Active
 	next.OwnerNodeID = targetNode
 	next.SessionEpoch = expectedEpoch + 1
 	next.SourceNodeID = ""
 	next.TargetNodeID = ""
 	next.TransferID = ""
 	next.TransferSourceEpoch = 0
+	next.SnapshotChecksum = ""
+	next.SnapshotSize = 0
 	next.TransferSent = false
 	if err := putRecordTx(tx, next); err != nil {
 		return Record{}, err
 	}
 	return next, nil
+}
+
+// HandoffAbortTx restores a prepared cross-unit handoff session to its source
+// with session_epoch+1 so old source tokens cannot be replayed.
+func (store *Store) HandoffAbortTx(tx *bolt.Tx, playerUUID, sourceNode, targetNode, opID string, expectedEpoch uint64) (Record, error) {
+	if tx == nil {
+		return Record{}, ErrInvalidRequest
+	}
+	current, found, err := loadRecord(tx.Bucket(recordsBucket), []byte(playerUUID))
+	if err != nil {
+		return Record{}, err
+	}
+	if !found {
+		return Record{}, ErrNotFound
+	}
+	if sourceNode == targetNode {
+		if current.State != Active || current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch+1 {
+			return Record{}, ErrConflict
+		}
+		next := current
+		next.SessionEpoch = current.SessionEpoch + 1
+		if err := putRecordTx(tx, next); err != nil {
+			return Record{}, err
+		}
+		return next, nil
+	}
+	if current.State != Sealing || current.OwnerNodeID != sourceNode || current.SessionEpoch != expectedEpoch ||
+		current.SourceNodeID != sourceNode || current.TargetNodeID != targetNode || current.TransferID != HandoffTransferID(opID) {
+		return Record{}, ErrConflict
+	}
+	next := current
+	next.State = Active
+	next.OwnerNodeID = sourceNode
+	next.SessionEpoch = expectedEpoch + 1
+	next.SourceNodeID = ""
+	next.TargetNodeID = ""
+	next.TransferID = ""
+	next.TransferSourceEpoch = 0
+	next.SnapshotChecksum = ""
+	next.SnapshotSize = 0
+	next.TransferSent = false
+	if err := putRecordTx(tx, next); err != nil {
+		return Record{}, err
+	}
+	return next, nil
+}
+
+type injectedTxKey struct{}
+
+// WithTx returns a context carrying an already-open authority transaction. W5
+// authority facade methods invoke the public session API with this context so
+// every session read/write and payload/snapshot/3-file mutation participates in
+// the caller's single bbolt transaction instead of opening a nested tx.
+func WithTx(ctx context.Context, tx *bolt.Tx) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, injectedTxKey{}, tx)
+}
+
+func injectedTx(ctx context.Context) (*bolt.Tx, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	tx, ok := ctx.Value(injectedTxKey{}).(*bolt.Tx)
+	return tx, ok && tx != nil
 }

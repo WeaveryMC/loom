@@ -203,6 +203,12 @@ func (s *Store) BindEntity(caller, opID, unitID, node, entityID string) (Unit, e
 			if u.State != StateActive || u.Owner != node {
 				return ErrNotOwner
 			}
+			if err := unresolvedEntityHandoffTx(tx, unitID, entityID); err != nil {
+				return err
+			}
+			if err := entityExistsElsewhereTx(tx, unitID, entityID); err != nil {
+				return err
+			}
 			found := false
 			for _, e := range u.Entities {
 				if e == entityID {
@@ -561,6 +567,9 @@ func (s *Store) PrepareUnitTransfer(caller, opID, transferID, unitID, source, ta
 			} else if err != ErrNotFound {
 				return err
 			}
+			if err := unresolvedHandoffForUnitTx(tx, unitID); err != nil {
+				return err
+			}
 			tr := Transfer{TransferID: transferID, UnitID: unitID, Source: source, Target: target, SourceEpoch: expectedEpoch, TargetEpoch: expectedEpoch + 1,
 				Phase: TransferPrepared, SealedSeq: sealedSeq, SealedChecksum: sealedChecksum, AuthorityVersion: u.AuthorityVersion + 1}
 			for _, player := range u.Players {
@@ -691,6 +700,14 @@ func (s *Store) ActivateUnitTransfer(caller, opID, transferID, target string) (U
 				}
 				if !ok {
 					return ErrNotFound
+				}
+				// W5: a sealed session may not activate until the target loaded the payload
+				// (TARGET_READY/COMMITTED); legacy sealing sessions keep W1 behavior.
+				if rec.State == session.Sealed {
+					return ErrTargetNotJoined
+				}
+				if rec.State != session.Sealing && rec.State != session.TargetReady && rec.State != session.Committed {
+					return ErrConflict
 				}
 				if _, err := s.session.ActivateOwnerTx(tx, player, tr.Source, target, transferID, rec.SessionEpoch); err != nil {
 					return err

@@ -42,6 +42,7 @@ var (
 	ErrUnsupportedPlayerData     = errors.New("unsupported player data record format")
 	ErrPlayerDataWithoutSession  = errors.New("player data exists without a player session")
 	ErrRegionLease               = errors.New("player session operation requires a live leader Region lease owned by the caller")
+	ErrUnitizedBypass            = errors.New("unitized player session store requires authority tx-scoped access")
 )
 
 // State is the durable player handoff lifecycle.
@@ -188,11 +189,12 @@ func (e *PlayerDataVersionConflictError) Unwrap() error { return ErrPlayerDataVe
 
 // Store owns one bbolt file. mu excludes Close from every transaction.
 type Store struct {
-	mu     sync.RWMutex
-	db     *bolt.DB
-	path   string
-	lock   *os.File
-	shared bool
+	mu       sync.RWMutex
+	db       *bolt.DB
+	path     string
+	lock     *os.File
+	shared   bool
+	unitized bool
 }
 
 // Open opens or creates root/sessions.db and both independent buckets.
@@ -838,6 +840,9 @@ func (store *Store) Seal(ctx context.Context, nodeID, playerUUID, transferID str
 		len(snapshot) == 0 || len(snapshot) > MaxSnapshotBytes {
 		return Record{}, ErrInvalidRequest
 	}
+	if err := ValidatePlayerFilesSnapshot(snapshot); err != nil {
+		return Record{}, err
+	}
 	sum := sha256.Sum256(snapshot)
 	if hex.EncodeToString(sum[:]) != checksum {
 		return Record{}, ErrInvalidRequest
@@ -1033,6 +1038,14 @@ func (store *Store) JoinComplete(ctx context.Context, nodeID, playerUUID, transf
 			}
 			return next, true, nil
 		case Active:
+			// Keep the completed-handoff tombstone metadata for legacy
+			// compatibility/idempotent retries, but release the snapshot bytes
+			// (including after a W5 force takeover that retained them).
+			if current.TransferID != "" {
+				if err := snapshots.Delete(key); err != nil {
+					return Record{}, false, err
+				}
+			}
 			return current, false, nil
 		default:
 			return Record{}, false, ErrConflict
@@ -1079,6 +1092,13 @@ func (store *Store) update(ctx context.Context, playerUUID string, change func(R
 }
 
 func (store *Store) withTx(ctx context.Context, writable bool, use func(*bolt.Tx) error) error {
+	// W5 authority facade injects its single bbolt tx; never open a nested tx.
+	if tx, ok := injectedTx(ctx); ok {
+		return use(tx)
+	}
+	if store.unitized && writable {
+		return ErrUnitizedBypass
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
