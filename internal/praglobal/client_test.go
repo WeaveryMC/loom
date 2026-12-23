@@ -26,7 +26,7 @@ func testStatus(now time.Time) map[string]any {
 		"owner_node": "node-a", "owner_epoch": 7, "lease_term": 7, "lease_epoch": 7, "lease_sequence": 70,
 		"lease_state": "LEADER", "lease_expires_at_ms": now.Add(time.Minute).UnixMilli(), "lease_lost_count": 0,
 		"pending": 0, "redirty": 0, "unconfirmed": 0, "queue_depth": 0, "pending_bytes": 0, "in_flight_publishes": 0, "queued_flush_publishes": 0, "rejected_publishes": 0, "coalesced_publishes": 0, "last_success_ms": now.UnixMilli(), "last_error": "",
-		"config": map[string]any{"world_data_enabled": true}, "compat": compat,
+		"config": map[string]any{"world_data_enabled": true, "saveddata_enabled": true, "restore_fallback_enabled": false, "world_data_world": "w8-lab", "node_id": "node-a", "publish_threads": 4, "renewal_margin_ms": 2000}, "compat": compat,
 	}
 }
 
@@ -118,6 +118,11 @@ func TestFetchFailClosedCases(t *testing.T) {
 		{"last_error", func(m map[string]any) { m["last_error"] = "x" }},
 		{"compat", func(m map[string]any) { m["compat"].(map[string]any)["strict"] = false }},
 		{"identity", func(m map[string]any) { m["instance_id"] = "" }},
+		{"owner_mismatch", func(m map[string]any) { m["owner_node"] = "node-b" }},
+		{"lease_inside_margin", func(m map[string]any) { m["lease_expires_at_ms"] = now.Add(1000 * time.Millisecond).UnixMilli() }},
+		{"config_world", func(m map[string]any) { m["config"].(map[string]any)["world_data_world"] = "minecraft:overworld" }},
+		{"config_node", func(m map[string]any) { m["config"].(map[string]any)["node_id"] = "node-b" }},
+		{"config_margin_missing", func(m map[string]any) { delete(m["config"].(map[string]any), "renewal_margin_ms") }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -191,6 +196,15 @@ func TestNewRejectsUnsafeConfiguration(t *testing.T) {
 	if _, err := New(bad); err == nil {
 		t.Fatal("world-accessible token accepted")
 	}
+	if err := os.Chmod(token, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(good); err == nil {
+		t.Fatal("owner-executable 0700 token accepted")
+	}
+	if err := os.Chmod(token, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestFetchHTTPFailures(t *testing.T) {
@@ -226,5 +240,17 @@ func TestFetchHTTPFailures(t *testing.T) {
 	}
 	if _, _, err := c3.Fetch(context.Background()); err == nil {
 		t.Fatal("oversized accepted")
+	}
+	trailing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("{\"schema\":\"x\"} {\"schema\":\"x\"}"))
+	}))
+	defer trailing.Close()
+	c4, err := New(Options{URL: trailing.URL + Path, TokenFile: tokenFile(t), ExpectedWorld: "w8-lab", ExpectedCommit: testCommit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c4.Fetch(context.Background()); err == nil {
+		t.Fatal("trailing JSON accepted")
 	}
 }

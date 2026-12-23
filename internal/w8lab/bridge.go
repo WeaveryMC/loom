@@ -70,6 +70,15 @@ type fixtureUnit struct {
 	Core, Halo    [][2]int
 }
 
+func scenarioRequiresRuntimePRA(scenario string) bool {
+	switch strings.ToUpper(strings.TrimSpace(scenario)) {
+	case "W8-S10", "W8-S11", "W8-S13":
+		return true
+	default:
+		return false
+	}
+}
+
 func NewBridge(opts BridgeOptions) (*Bridge, error) {
 	if opts.LabRoot == "" || opts.RunID == "" {
 		return nil, errors.New("lab root and run id required")
@@ -131,6 +140,9 @@ func NewBridge(opts BridgeOptions) (*Bridge, error) {
 	}
 	if opts.PRAStatusMode != "file" && opts.PRAStatusMode != "http" {
 		return nil, fmt.Errorf("unsupported PR A status mode %q (file|http)", opts.PRAStatusMode)
+	}
+	if scenarioRequiresRuntimePRA(opts.Scenario) && opts.PRAStatusMode != "http" {
+		return nil, fmt.Errorf("scenario %q requires real PR A runtime http mode (status-file/self-attestation rejected)", opts.Scenario)
 	}
 	var statusFile string
 	var praClient *praglobal.Client

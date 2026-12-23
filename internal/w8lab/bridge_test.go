@@ -934,7 +934,7 @@ func TestBridgePRAHTTPRuntimeMode(t *testing.T) {
 	if err := os.WriteFile(tokenPath, []byte(token), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	status := map[string]any{"schema": "loom.pr-a.global-world-data-readiness/v1", "source": "shreddedpaper-runtime", "instance_id": "pr-a-test", "pid": 1234, "runtime_commit": commit, "world": "w8-lab-http", "node_id": "node-A", "observed_at_ms": time.Now().UnixMilli(), "ready": true, "config_ok": true, "startup_state": "READY", "startup_attempts": 1, "startup_error": "", "owner_node": "node-A", "owner_epoch": 7, "lease_term": 7, "lease_epoch": 7, "lease_sequence": 70, "lease_state": "LEADER", "lease_expires_at_ms": time.Now().Add(time.Hour).UnixMilli(), "lease_lost_count": 0, "pending": 0, "redirty": 0, "unconfirmed": 0, "queue_depth": 0, "pending_bytes": 0, "in_flight_publishes": 0, "queued_flush_publishes": 0, "rejected_publishes": 0, "coalesced_publishes": 0, "last_success_ms": time.Now().UnixMilli(), "last_error": "", "config": map[string]any{"world_data_enabled": true}, "compat": map[string]any{"saveddata_enabled": true, "strict": true, "require_saved_data": true, "check_world_data": true, "parallel_publish": true, "batch_publish": true, "lease_fast_path": true, "startup_retry": true}}
+	status := map[string]any{"schema": "loom.pr-a.global-world-data-readiness/v1", "source": "shreddedpaper-runtime", "instance_id": "pr-a-test", "pid": 1234, "runtime_commit": commit, "world": "w8-lab-http", "node_id": "node-A", "observed_at_ms": time.Now().UnixMilli(), "ready": true, "config_ok": true, "startup_state": "READY", "startup_attempts": 1, "startup_error": "", "owner_node": "node-A", "owner_epoch": 7, "lease_term": 7, "lease_epoch": 7, "lease_sequence": 70, "lease_state": "LEADER", "lease_expires_at_ms": time.Now().Add(time.Hour).UnixMilli(), "lease_lost_count": 0, "pending": 0, "redirty": 0, "unconfirmed": 0, "queue_depth": 0, "pending_bytes": 0, "in_flight_publishes": 0, "queued_flush_publishes": 0, "rejected_publishes": 0, "coalesced_publishes": 0, "last_success_ms": time.Now().UnixMilli(), "last_error": "", "config": map[string]any{"world_data_enabled": true, "saveddata_enabled": true, "restore_fallback_enabled": false, "world_data_world": "w8-lab-http", "node_id": "node-A", "publish_threads": 4, "renewal_margin_ms": 2000}, "compat": map[string]any{"saveddata_enabled": true, "strict": true, "require_saved_data": true, "check_world_data": true, "parallel_publish": true, "batch_publish": true, "lease_fast_path": true, "startup_retry": true}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/loom/v1/global-world-data-readiness" {
 			http.NotFound(w, r)
@@ -1007,5 +1007,17 @@ func TestBridgePRAModeValidation(t *testing.T) {
 	bad.PRAStatusMode = "bogus"
 	if _, err := NewBridge(bad); err == nil {
 		t.Fatal("unknown mode accepted")
+	}
+	for _, sc := range []string{"W8-S10", "W8-S11", "W8-S13"} {
+		bad = base
+		bad.Scenario = sc
+		if _, err := NewBridge(bad); err == nil {
+			t.Fatalf("file mode accepted for %s", sc)
+		}
+	}
+	bad = base
+	bad.Scenario = "W8-S12"
+	if _, err := NewBridge(bad); err != nil {
+		t.Fatalf("lab scenario W8-S12 should allow file mode: %v", err)
 	}
 }

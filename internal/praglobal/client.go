@@ -184,8 +184,8 @@ func readTokenFile(path string) ([]byte, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return nil, errors.New("praglobal: token file must be a regular non-symlink file")
 	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return nil, errors.New("praglobal: token file must not be group/other accessible")
+	if info.Mode().Perm() != 0o600 {
+		return nil, errors.New("praglobal: token file must be exactly 0600")
 	}
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok && int(stat.Uid) != os.Getuid() {
 		return nil, errors.New("praglobal: token file must be owned by current user")
@@ -228,11 +228,13 @@ func (c *Client) Fetch(ctx context.Context) (map[string]any, w6entry.GlobalWorld
 	if err := decoder.Decode(&wire); err != nil {
 		return nil, w6entry.GlobalWorldDataStatus{}, errors.New("praglobal: malformed readiness response")
 	}
-	if decoder.More() {
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
 		return nil, w6entry.GlobalWorldDataStatus{}, errors.New("praglobal: trailing readiness data")
 	}
 	var raw map[string]any
-	if err := json.Unmarshal(body, &raw); err != nil {
+	rawDecoder := json.NewDecoder(bytes.NewReader(body))
+	rawDecoder.UseNumber()
+	if err := rawDecoder.Decode(&raw); err != nil {
 		return nil, w6entry.GlobalWorldDataStatus{}, errors.New("praglobal: malformed readiness raw fields")
 	}
 	for _, key := range []string{"queue_depth", "pending_bytes", "in_flight_publishes", "queued_flush_publishes", "rejected_publishes", "coalesced_publishes"} {
@@ -281,6 +283,34 @@ func (c *Client) validate(w *WireStatus) error {
 	if w.NodeID == "" || (c.expectedNode != "" && w.NodeID != c.expectedNode) {
 		return errors.New("praglobal: node mismatch")
 	}
+	if w.OwnerNode != w.NodeID || (c.expectedNode != "" && w.OwnerNode != c.expectedNode) {
+		return errors.New("praglobal: global anchor owner mismatch")
+	}
+	if w.Config == nil {
+		return errors.New("praglobal: config missing")
+	}
+	if value, ok := w.Config["world_data_enabled"].(bool); !ok || !value {
+		return errors.New("praglobal: config world_data_enabled")
+	}
+	if value, ok := w.Config["saveddata_enabled"].(bool); !ok || !value {
+		return errors.New("praglobal: config saveddata_enabled")
+	}
+	if value, ok := w.Config["restore_fallback_enabled"].(bool); !ok || value {
+		return errors.New("praglobal: config restore_fallback_enabled")
+	}
+	if value, ok := w.Config["world_data_world"].(string); !ok || value != w.World {
+		return errors.New("praglobal: config world mismatch")
+	}
+	if value, ok := w.Config["node_id"].(string); !ok || value != w.NodeID {
+		return errors.New("praglobal: config node mismatch")
+	}
+	if threads, ok := numberValue(w.Config["publish_threads"]); !ok || threads < 1 {
+		return errors.New("praglobal: config publish_threads")
+	}
+	marginMs, ok := numberValue(w.Config["renewal_margin_ms"])
+	if !ok || marginMs < 0 {
+		return errors.New("praglobal: config renewal_margin_ms")
+	}
 	if w.InstanceID == "" || w.PID <= 0 {
 		return errors.New("praglobal: missing runtime identity")
 	}
@@ -294,8 +324,8 @@ func (c *Client) validate(w *WireStatus) error {
 	if w.OwnerNode == "" || w.OwnerEpoch == 0 || w.LeaseTerm == 0 || w.LeaseEpoch == 0 || w.LeaseState != "LEADER" {
 		return errors.New("praglobal: incomplete or non-leader global lease")
 	}
-	if w.LeaseExpiresAtMs <= nowMs {
-		return errors.New("praglobal: global lease expired")
+	if w.LeaseExpiresAtMs <= nowMs+marginMs {
+		return errors.New("praglobal: global lease expired or inside renewal margin")
 	}
 	if w.Pending != 0 || w.Redirty != 0 || w.Unconfirmed != 0 || w.LastError != "" {
 		return errors.New("praglobal: global WorldData has pending/redirty/unconfirmed/failure")
@@ -313,6 +343,25 @@ func (c *Client) validate(w *WireStatus) error {
 		}
 	}
 	return nil
+}
+
+func numberValue(value any) (int64, bool) {
+	switch number := value.(type) {
+	case float64:
+		if number != float64(int64(number)) {
+			return 0, false
+		}
+		return int64(number), true
+	case json.Number:
+		parsed, err := number.Int64()
+		return parsed, err == nil
+	case int:
+		return int64(number), true
+	case int64:
+		return number, true
+	default:
+		return 0, false
+	}
 }
 
 func validCommit(value string) bool {
